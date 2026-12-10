@@ -128,9 +128,9 @@ function buildCookieAttributes(req: Request, maxAgeSec: number): string[] {
     return ['Path=/', 'HttpOnly', `Max-Age=${maxAgeSec}`, 'Secure', 'SameSite=None', 'Partitioned'];
   }
   if (isHttps) {
-    return ['Path=/', 'HttpOnly', `Max-Age=${maxAgeSec}`, 'Secure', 'SameSite=Strict'];
+    return ['Path=/', 'HttpOnly', `Max-Age=${maxAgeSec}`, 'Secure', 'SameSite=Lax'];
   }
-  return ['Path=/', 'HttpOnly', `Max-Age=${maxAgeSec}`, 'SameSite=Strict'];
+  return ['Path=/', 'HttpOnly', `Max-Age=${maxAgeSec}`, 'SameSite=Lax'];
 }
 
 export function createSessionCookieForUser(

@@ -13,16 +13,25 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
   Trash2,
   X,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
-import type { Conversation, Project, ThemeMode, UiLanguage, UserPublic } from '../../shared/types';
+import type {
+  BillingStatusResponse,
+  Conversation,
+  Project,
+  ThemeMode,
+  UiLanguage,
+  UserPublic,
+} from '../../shared/types';
 import { MarcoLogo } from './MarcoLogo';
 
 interface SidebarProps {
   currentUser: UserPublic | null;
+  billing: BillingStatusResponse | null;
   conversations: Conversation[];
   activeConversationId: string | null;
   projects: Project[];
@@ -39,6 +48,7 @@ interface SidebarProps {
   onSelectProject: (id: string | null) => void;
   onOpenProjects: () => void;
   onOpenPrompts: () => void;
+  onOpenPricing: () => void;
   onOpenSettings: () => void;
   onOpenAdmin: () => void;
   onOpenSignIn: () => void;
@@ -62,6 +72,7 @@ function getDateBucket(iso: string): 'today' | 'yesterday' | 'last7Days' | 'olde
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentUser,
+  billing,
   conversations,
   activeConversationId,
   projects,
@@ -78,6 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectProject,
   onOpenProjects,
   onOpenPrompts,
+  onOpenPricing,
   onOpenSettings,
   onOpenAdmin,
   onOpenSignIn,
@@ -207,7 +219,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Header */}
       <div className="p-3.5 flex items-center justify-between border-b border-stone-200/80 dark:border-stone-800/80">
         <div className="flex items-center gap-2.5">
-          <MarcoLogo size={30} />
+          <MarcoLogo variant="compact" className="w-[28px] h-[28px]" />
           <div>
             <div className="font-serif-display text-base font-medium tracking-tight text-stone-900 dark:text-[#F5EFE6]">
               MARCO AI
@@ -347,6 +359,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="truncate">{strings.promptLibrary}</span>
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenPricing();
+            onCloseMobile();
+          }}
+          className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
+        >
+          <span className="flex items-center gap-2">
+            <Sparkles className="w-3.5 h-3.5 text-[#E07A5F]" />
+            <span>{strings.plansAndPricing}</span>
+          </span>
+          {currentUser && billing && (
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                billing.plan === 'pro'
+                  ? 'bg-[#E07A5F] text-white'
+                  : 'bg-stone-200 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              {billing.plan}
+            </span>
+          )}
+        </button>
 
         <button
           type="button"

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Eye, Image as ImageIcon, RefreshCw, Search, Sparkles } from 'lucide-react';
+import { isChatCapableModel } from '../../shared/modelClassifier';
 import type { ClassifiedModel, LlmProviderId, ModelCapability, ProviderSummary } from '../../shared/types';
 import { ProviderLogo } from './ProviderLogo';
 
@@ -169,7 +170,8 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
             )}
 
             {providers.map((provider) => {
-              const filteredModels = provider.models.filter(
+              const chatModels = provider.models.filter(isChatCapableModel);
+              const filteredModels = chatModels.filter(
                 (m) => !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
               );
               const filteredHidden = provider.hiddenModels.filter(
@@ -194,7 +196,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                       </span>
                     </div>
                     <span className="text-[11px] text-stone-400">
-                      {provider.connected ? `${provider.models.length} ready` : 'Not connected'}
+                      {provider.connected ? `${chatModels.length} ready` : 'Not connected'}
                     </span>
                   </div>
 

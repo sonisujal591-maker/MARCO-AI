@@ -1,3 +1,5 @@
+import type { PlanFeatures, PlanId, SubscriptionStatus } from './plans';
+
 export type LlmProviderId = 'groq' | 'openai' | 'anthropic' | 'gemini';
 export type IntegrationKeyId =
   | LlmProviderId
@@ -11,6 +13,27 @@ export type ThemeMode = 'dark' | 'light';
 export type UiLanguage = 'en' | 'gu';
 export type UserRole = 'admin' | 'user';
 
+export interface UserSubscriptionSummary {
+  plan: PlanId;
+  status: SubscriptionStatus;
+  currentPeriodEnd: string | null;
+  manualGrantReason?: string | null;
+}
+
+export interface BillingStatusResponse {
+  plan: PlanId;
+  status: SubscriptionStatus;
+  currentPeriodEnd: string | null;
+  manualGrantReason?: string | null;
+  usageToday: number;
+  dailyLimit: number;
+  maxUploadBytes: number;
+  canUseImageGen: boolean;
+  canUseWebSearch: boolean;
+  hasStripeCustomer: boolean;
+  features: PlanFeatures;
+}
+
 export interface UserPublic {
   id: string;
   email: string;
@@ -19,6 +42,7 @@ export interface UserPublic {
   disabled: boolean;
   createdAt: string;
   lastLoginAt: string | null;
+  subscription?: UserSubscriptionSummary;
 }
 
 export interface AllowedEmailEntry {

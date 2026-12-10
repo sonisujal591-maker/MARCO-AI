@@ -32,9 +32,16 @@ import {
   X,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
-import { estimateMessageCostUsd, estimateTokens } from '../../shared/modelClassifier';
+import {
+  classifyModel,
+  estimateMessageCostUsd,
+  estimateTokens,
+  isChatCapableModel,
+} from '../../shared/modelClassifier';
+import { FREE_MAX_UPLOAD_BYTES } from '../../shared/plans';
 import type {
   ArtifactPayload,
+  BillingStatusResponse,
   ChatMessage,
   Conversation,
   GuestConfig,
@@ -57,6 +64,7 @@ import {
   uploadAndExtractFiles,
 } from '../services/api';
 import { ArtifactPanel } from './ArtifactPanel';
+import { MarcoLogo } from './MarcoLogo';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelDropdown } from './ModelDropdown';
 import { ProviderLogo } from './ProviderLogo';
@@ -64,6 +72,7 @@ import { WireframeTorus } from './WireframeTorus';
 
 interface ChatViewProps {
   currentUser: UserPublic | null;
+  billing: BillingStatusResponse | null;
   guestConfig: GuestConfig;
   guestByokKeys: Partial<Record<LlmProviderId, string>>;
   conversation: Conversation;
@@ -76,6 +85,9 @@ interface ChatViewProps {
   onUpdateConversation: (conv: Conversation) => void;
   onModelChange: (providerId: LlmProviderId, modelId: string) => void;
   onSyncModels: () => Promise<void>;
+  onRefreshBilling: () => void;
+  onReturnHome: () => void;
+  onOpenPricing: () => void;
   onOpenSettings: () => void;
   onOpenSignIn: () => void;
   onOpenMobileMenu: () => void;
@@ -111,6 +123,7 @@ interface SpeechRecognitionLike {
 
 export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
+  billing,
   guestConfig,
   guestByokKeys,
   conversation,
@@ -123,6 +136,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onUpdateConversation,
   onModelChange,
   onSyncModels,
+  onRefreshBilling,
+  onReturnHome,
+  onOpenPricing,
   onOpenSettings,
   onOpenSignIn,
   onOpenMobileMenu,
@@ -136,6 +152,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [hasFirstToken, setHasFirstToken] = useState(false);
   const [thinkingElapsedMs, setThinkingElapsedMs] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorUpgradeCta, setErrorUpgradeCta] = useState(false);
+  const [modelSwitchNotice, setModelSwitchNotice] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [compareTarget, setCompareTarget] = useState<{
     providerId: LlmProviderId;
@@ -175,15 +193,27 @@ export const ChatView: React.FC<ChatViewProps> = ({
   convRef.current = conversation;
 
   const isGuest = !currentUser;
+  const isSignedFreePlan = Boolean(currentUser && billing?.plan === 'free');
+  const maxUploadLimitBytes = isGuest
+    ? guestConfig.maxUploadBytes
+    : billing?.maxUploadBytes ?? FREE_MAX_UPLOAD_BYTES;
+  const canUseProWebSearch = !isSignedFreePlan;
+  const canUseProImageGen = !isSignedFreePlan;
   const hasSearchKey = isGuest
     ? guestConfig.allowWebSearch
-    : keys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected);
+    : canUseProWebSearch && keys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected);
   const hasImageKey = isGuest
     ? guestConfig.allowImageGen
-    : keys.some((k) => (k.id === 'openai' || k.id === 'gemini') && k.connected);
+    : canUseProImageGen && keys.some((k) => (k.id === 'openai' || k.id === 'gemini') && k.connected);
   const hasWeatherKey = !isGuest && keys.some((k) => k.id === 'openweather' && k.connected);
   const hasPlacesKey = !isGuest && keys.some((k) => k.id === 'google_places' && k.connected);
   const anyConnectedProvider = providers.some((p) => p.connected && p.models.length > 0);
+  const showUsageMeter = Boolean(
+    currentUser &&
+      billing &&
+      billing.dailyLimit > 0 &&
+      billing.usageToday >= Math.ceil(billing.dailyLimit * 0.8)
+  );
 
   // Sync draft prompt insertion from Prompt Library
   useEffect(() => {
@@ -200,7 +230,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   // Pick a second connected model automatically for Compare Mode
   useEffect(() => {
-    const allModels = providers.flatMap((p) => (p.connected ? p.models : []));
+    const allModels = providers.flatMap((p) => (p.connected ? p.models.filter(isChatCapableModel) : []));
     const alternate =
       allModels.find(
         (m) => m.providerId !== conversation.providerId || m.id !== conversation.modelId
@@ -209,6 +239,40 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setCompareTarget({ providerId: alternate.providerId, modelId: alternate.id });
     }
   }, [providers, conversation.providerId, conversation.modelId]);
+
+  // Auto-switch away from non-chat-capable models and notify the user
+  useEffect(() => {
+    const selectedProv = providers.find((p) => p.id === conversation.providerId);
+    if (!selectedProv?.connected) return;
+    const chatModels = selectedProv.models.filter(isChatCapableModel);
+    if (chatModels.some((m) => m.id === conversation.modelId)) return;
+
+    const isNonChatModel =
+      selectedProv.models.some((m) => m.id === conversation.modelId && !isChatCapableModel(m)) ||
+      selectedProv.hiddenModels.some((m) => m.id === conversation.modelId) ||
+      !isChatCapableModel(classifyModel(conversation.providerId, conversation.modelId));
+
+    if (!isNonChatModel) return;
+
+    const fallback =
+      (selectedProv.id === 'openai'
+        ? chatModels.find((m) => m.id === 'gpt-4o-mini')
+        : undefined) ||
+      chatModels[0] ||
+      providers
+        .filter((p) => p.connected)
+        .flatMap((p) => p.models.filter(isChatCapableModel))[0];
+
+    if (
+      fallback &&
+      (fallback.providerId !== conversation.providerId || fallback.id !== conversation.modelId)
+    ) {
+      onModelChange(fallback.providerId, fallback.id);
+      setModelSwitchNotice(
+        `Switched to ${fallback.label} — "${conversation.modelId}" is not a chat-capable model.`
+      );
+    }
+  }, [providers, conversation.providerId, conversation.modelId, onModelChange]);
 
   // Live "Thinking... (Xs)" elapsed timer until first token
   useEffect(() => {
@@ -246,18 +310,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (isGuest) {
       const oversized = files.find((f) => f.size > guestConfig.maxUploadBytes);
       if (oversized) {
+        setErrorUpgradeCta(false);
         setErrorBanner(
-          'Guest file uploads are limited to 5 MB. Sign in to upload files up to 20 MB.'
+          'Guest file uploads are limited to 5 MB. Sign in to unlock higher upload limits.'
+        );
+        return;
+      }
+    } else if (isSignedFreePlan) {
+      const oversized = files.find((f) => f.size > maxUploadLimitBytes);
+      if (oversized) {
+        setErrorUpgradeCta(true);
+        setErrorBanner(
+          'Free plan file uploads are limited to 5 MB. Upgrade to Pro for uploads up to 20 MB.'
         );
         return;
       }
     }
     setUploadingFiles(true);
     setErrorBanner(null);
+    setErrorUpgradeCta(false);
     try {
       const processed = await uploadAndExtractFiles(files);
       setAttachments((prev) => [...prev, ...processed].slice(0, 6));
     } catch (err) {
+      const upgradeNeeded =
+        err instanceof ApiClientError &&
+        (err.code === 'FREE_FILE_TOO_LARGE' || err.code === 'PRO_PLAN_REQUIRED');
+      setErrorUpgradeCta(upgradeNeeded);
       setErrorBanner(err instanceof Error ? err.message : 'Unable to process uploaded file.');
     } finally {
       setUploadingFiles(false);
@@ -411,14 +490,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (isGenerating) return;
 
     setErrorBanner(null);
+    setErrorUpgradeCta(false);
 
     // Image generation mode
     if (imageModeActive && !overridePrompt) {
       if (isGuest && !guestConfig.allowImageGen) {
+        setErrorUpgradeCta(false);
         setErrorBanner('Sign in to use image generation.');
         return;
       }
+      if (isSignedFreePlan) {
+        setErrorUpgradeCta(true);
+        setErrorBanner('Image generation requires a Pro plan. Upgrade to Pro to create images.');
+        return;
+      }
       if (!hasImageKey) {
+        setErrorUpgradeCta(false);
         setErrorBanner(
           'No image generation key connected. Add an OpenAI or Google Gemini API key in Settings to generate images.'
         );
@@ -478,21 +565,59 @@ export const ChatView: React.FC<ChatViewProps> = ({
           messages: [...nextConv.messages, assistantMsg],
         });
       } catch (err) {
+        const upgradeNeeded =
+          err instanceof ApiClientError &&
+          (err.code === 'PRO_PLAN_REQUIRED' ||
+            err.code === 'DAILY_LIMIT_REACHED' ||
+            err.status === 429);
+        setErrorUpgradeCta(upgradeNeeded);
         setErrorBanner(
           err instanceof Error ? err.message : 'Unable to generate an image right now.'
         );
       } finally {
         setIsGenerating(false);
+        onRefreshBilling();
       }
       return;
     }
 
-    if (
-      isGuest &&
-      (guestConfig.mode === 'none' ||
-        (guestConfig.mode === 'byok' && !guestByokKeys[conversation.providerId]))
-    ) {
+    let activeProviderId = conversation.providerId;
+    let activeModelId = conversation.modelId;
+
+    const currentClassified =
+      findModelMeta(activeProviderId, activeModelId) ||
+      classifyModel(activeProviderId, activeModelId);
+    if (!isChatCapableModel(currentClassified)) {
+      const selectedProv = providers.find((p) => p.id === activeProviderId);
+      const sameProvChat = selectedProv?.connected
+        ? selectedProv.models.filter(isChatCapableModel)
+        : [];
+      const anyChat = providers
+        .filter((p) => p.connected)
+        .flatMap((p) => p.models.filter(isChatCapableModel));
+      const fallback =
+        (activeProviderId === 'openai'
+          ? sameProvChat.find((m) => m.id === 'gpt-4o-mini')
+          : undefined) ||
+        sameProvChat[0] ||
+        anyChat[0];
+
+      if (fallback) {
+        activeProviderId = fallback.providerId;
+        activeModelId = fallback.id;
+        onModelChange(fallback.providerId, fallback.id);
+        setModelSwitchNotice(
+          `Switched to ${fallback.label} — "${conversation.modelId}" is not a chat-capable model.`
+        );
+      }
+    }
+
+    if (isGuest && guestConfig.mode === 'none') {
       setErrorBanner('Sign in or add your own API key in Settings to chat.');
+      return;
+    }
+    if (isGuest && guestConfig.mode === 'byok' && !guestByokKeys[activeProviderId]) {
+      setErrorBanner('Add your API key in Settings to chat');
       return;
     }
 
@@ -528,8 +653,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         id: primaryAssistantId,
         role: 'assistant',
         content: '',
-        providerId: conversation.providerId,
-        modelId: conversation.modelId,
+        providerId: activeProviderId,
+        modelId: activeModelId,
         comparePeerId: secondaryAssistantId,
         createdAt: new Date().toISOString(),
       },
@@ -549,6 +674,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const historyForModel = replaceHistory ? replaceHistory : [...baseMessages, userMsg];
     let workingConv: Conversation = {
       ...conversation,
+      providerId: activeProviderId,
+      modelId: activeModelId,
       title:
         conversation.messages.length === 0
           ? (rawPrompt || attachments[0]?.name || 'New chat').slice(0, 48)
@@ -581,8 +708,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         runSingleStream({
           targetConv: workingConv,
           historyMessages: historyForModel,
-          providerId: conversation.providerId,
-          modelId: conversation.modelId,
+          providerId: activeProviderId,
+          modelId: activeModelId,
           assistantMsgId: primaryAssistantId,
           comparePeerId: secondaryAssistantId,
           signal: controller.signal,
@@ -611,6 +738,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (err instanceof ApiClientError && err.modelHidden) {
           onSyncModels().catch(() => undefined);
         }
+        const upgradeNeeded =
+          err instanceof ApiClientError &&
+          (err.code === 'DAILY_LIMIT_REACHED' ||
+            err.code === 'PRO_PLAN_REQUIRED' ||
+            err.status === 429);
+        setErrorUpgradeCta(upgradeNeeded);
         setErrorBanner(
           err instanceof Error
             ? err.message
@@ -629,6 +762,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     } finally {
       setIsGenerating(false);
       abortRef.current = null;
+      if (currentUser) {
+        onRefreshBilling();
+      }
     }
   };
 
@@ -989,6 +1125,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <Menu className="w-4 h-4" />
             </button>
 
+            <button
+              type="button"
+              onClick={onReturnHome}
+              title="MARCO AI Home"
+              aria-label="MARCO AI Home"
+              className="inline-flex items-center rounded-xl hover:opacity-90 transition-opacity cursor-pointer"
+            >
+              <MarcoLogo
+                variant="compact"
+                priority
+                className="w-[28px] h-[28px] sm:w-[32px] sm:h-[32px]"
+              />
+            </button>
+
             <ModelDropdown
               providers={providers}
               selectedProviderId={conversation.providerId}
@@ -1088,6 +1238,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
             <button
               type="button"
+              onClick={onOpenPricing}
+              className="inline-flex items-center gap-1 rounded-xl border border-stone-300/80 dark:border-stone-700 px-2.5 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#E07A5F]" />
+              <span className="hidden sm:inline">
+                {currentUser && billing?.plan === 'pro' ? 'Pro' : strings.pricing}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={onOpenSettings}
               title="Settings & API Keys"
               className="p-2 rounded-xl border border-stone-300/80 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
@@ -1123,6 +1284,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         )}
 
+        {modelSwitchNotice && (
+          <div className="px-4 sm:px-6 py-2 border-b border-amber-500/25 bg-amber-500/10 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+            <span>{modelSwitchNotice}</span>
+            <button
+              type="button"
+              onClick={() => setModelSwitchNotice(null)}
+              className="p-0.5 opacity-75 hover:opacity-100 cursor-pointer"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {showSystemPromptBar && (
           <div className="px-4 sm:px-6 py-3 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#15120F] flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
             <input
@@ -1148,7 +1323,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {/* Messages or Empty Hero State */}
         <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
           {conversation.messages.length === 0 ? (
-            <div className="max-w-3xl mx-auto flex flex-col items-center text-center pt-4 sm:pt-8 pb-8 space-y-6">
+            <div className="max-w-3xl mx-auto flex flex-col items-center text-center pt-3 sm:pt-6 pb-8 space-y-5">
+              <MarcoLogo variant="full" heroGlow className="w-44 sm:w-[220px]" />
+
               <WireframeTorus size={160} />
 
               <div className="space-y-2 max-w-xl">
@@ -1184,7 +1361,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   type="button"
                   onClick={() => {
                     if (isGuest && !guestConfig.allowImageGen) {
+                      setErrorUpgradeCta(false);
                       setErrorBanner('Sign in to use image generation.');
+                      return;
+                    }
+                    if (isSignedFreePlan) {
+                      setErrorUpgradeCta(true);
+                      setErrorBanner('Image generation requires a Pro plan. Upgrade to Pro to create images.');
                       return;
                     }
                     setImageModeActive(true);
@@ -1199,7 +1382,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   type="button"
                   onClick={() => {
                     if (isGuest && !guestConfig.allowWebSearch) {
+                      setErrorUpgradeCta(false);
                       setErrorBanner('Sign in to use web search.');
+                      return;
+                    }
+                    if (isSignedFreePlan) {
+                      setErrorUpgradeCta(true);
+                      setErrorBanner('Web search grounding requires a Pro plan. Upgrade to Pro to enable live search.');
                       return;
                     }
                     setWebSearchActive(true);
@@ -1226,7 +1415,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
               {isGuest && !anyConnectedProvider && (
                 <div className="w-full rounded-xl border border-stone-200 dark:border-stone-800 bg-white/80 dark:bg-[#171411] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-700 dark:text-stone-300">
-                  <span>Sign in or add your own API key in Settings to chat.</span>
+                  <span>
+                    {guestConfig.mode === 'byok'
+                      ? 'Add your API key in Settings to chat'
+                      : 'Sign in or add your own API key in Settings to chat.'}
+                  </span>
                   <div className="flex items-center gap-2">
                     {guestConfig.mode === 'byok' && (
                       <button
@@ -1404,7 +1597,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
             >
               <span>{errorBanner}</span>
               <div className="flex items-center gap-2">
-                {conversation.messages.some((m) => m.role === 'user') && (
+                {errorUpgradeCta && (
+                  <button
+                    type="button"
+                    onClick={onOpenPricing}
+                    className="inline-flex items-center gap-1 rounded-lg bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-2.5 py-1 font-medium cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>{strings.upgradeToPro}</span>
+                  </button>
+                )}
+                {conversation.messages.some((m) => m.role === 'user') && !errorUpgradeCta && (
                   <button
                     type="button"
                     onClick={handleRegenerate}
@@ -1422,7 +1625,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setErrorBanner(null)}
+                  onClick={() => {
+                    setErrorBanner(null);
+                    setErrorUpgradeCta(false);
+                  }}
                   className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -1433,7 +1639,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         {/* Composer */}
-        <div className="px-3 sm:px-6 pb-3 sm:pb-5 pt-1">
+        <div className="px-3 sm:px-6 pb-2 pt-1 space-y-2">
+          {showUsageMeter && billing && (
+            <div className="max-w-4xl mx-auto rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+              <div className="flex items-center gap-3 flex-1 min-w-[200px]">
+                <span className="font-medium shrink-0">{strings.dailyUsageNearLimit}:</span>
+                <div className="flex-1 max-w-xs h-1.5 rounded-full bg-amber-500/20 overflow-hidden">
+                  <div
+                    className="h-full bg-[#E07A5F] transition-all"
+                    style={{
+                      width: `${Math.min(100, Math.round((billing.usageToday / billing.dailyLimit) * 100))}%`,
+                    }}
+                  />
+                </div>
+                <span className="font-mono-code tabular-nums shrink-0">
+                  {billing.usageToday} / {billing.dailyLimit} {strings.messagesLabel}
+                </span>
+              </div>
+              {billing.plan === 'free' && (
+                <button
+                  type="button"
+                  onClick={onOpenPricing}
+                  className="font-semibold text-[#E07A5F] hover:underline cursor-pointer shrink-0"
+                >
+                  {strings.upgradeToPro} →
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="max-w-4xl mx-auto rounded-2xl border border-stone-300/90 dark:border-stone-700/90 bg-white dark:bg-[#181512] shadow-lg p-2.5 space-y-2">
             {editingLastUser && (
               <div className="px-2 text-[11px] text-[#E07A5F] font-medium">
@@ -1507,8 +1741,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   onClick={() => fileInputRef.current?.click()}
                   disabled={uploadingFiles}
                   title={
-                    isGuest
-                      ? 'Attach PDF, DOCX, XLSX, CSV, TXT, MD, JSON, or images (max 5 MB as guest)'
+                    isGuest || isSignedFreePlan
+                      ? 'Attach PDF, DOCX, XLSX, CSV, TXT, MD, JSON, or images (max 5 MB on Free/Guest; 20 MB on Pro)'
                       : 'Attach PDF, DOCX, XLSX, CSV, TXT, MD, JSON, or images (max 20 MB)'
                   }
                   className="inline-flex items-center gap-1 rounded-xl border border-stone-200 dark:border-stone-700 px-2.5 py-1.5 text-xs text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
@@ -1524,10 +1758,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     type="button"
                     onClick={() => {
                       if (isGuest && !guestConfig.allowWebSearch) {
+                        setErrorUpgradeCta(false);
                         setErrorBanner('Sign in to use web search.');
                         return;
                       }
+                      if (isSignedFreePlan) {
+                        setErrorUpgradeCta(true);
+                        setErrorBanner(
+                          'Web search grounding requires a Pro plan. Upgrade to Pro to enable live search.'
+                        );
+                        return;
+                      }
                       if (!hasSearchKey) {
+                        setErrorUpgradeCta(false);
                         setErrorBanner(
                           'Connect a Tavily or Brave Search key in Settings to ground answers with live web search.'
                         );
@@ -1551,7 +1794,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     type="button"
                     onClick={() => {
                       if (isGuest && !guestConfig.allowImageGen) {
+                        setErrorUpgradeCta(false);
                         setErrorBanner('Sign in to use image generation.');
+                        return;
+                      }
+                      if (isSignedFreePlan) {
+                        setErrorUpgradeCta(true);
+                        setErrorBanner(
+                          'Image generation requires a Pro plan. Upgrade to Pro to create images.'
+                        );
                         return;
                       }
                       setImageModeActive((v) => !v);
@@ -1611,6 +1862,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
           </div>
+          <footer className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-stone-500 dark:text-stone-400">
+            <div className="flex items-center gap-2">
+              <MarcoLogo variant="full" className="w-16" />
+              <span>Multi-Model AI Studio</span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenPricing}
+              className="hover:text-[#E07A5F] transition-colors cursor-pointer"
+            >
+              {strings.plansAndPricing}
+            </button>
+          </footer>
         </div>
       </div>
 

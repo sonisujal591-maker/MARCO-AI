@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { INTEGRATIONS } from '../shared/modelClassifier';
+import { getServerPlanLimit, type PlanId, type SubscriptionStatus } from '../shared/plans';
 import type {
   AllowedEmailEntry,
   AuditLogEntry,
@@ -15,6 +16,7 @@ import type {
   PromptTemplate,
   UserPublic,
   UserRole,
+  UserSubscriptionSummary,
 } from '../shared/types';
 import { decryptApiKey, encryptApiKey, type EncryptedBlob } from './cryptoVault';
 
@@ -187,6 +189,36 @@ function createSchema(db: Database.Database): void {
       content TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      plan TEXT NOT NULL DEFAULT 'free' CHECK(plan IN ('free', 'pro')),
+      status TEXT NOT NULL DEFAULT 'free',
+      stripe_customer_id TEXT,
+      stripe_subscription_id TEXT,
+      current_period_end TEXT,
+      manual_grant_reason TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_stripe_customer
+      ON subscriptions(stripe_customer_id);
+
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_stripe_sub
+      ON subscriptions(stripe_subscription_id);
+
+    CREATE TABLE IF NOT EXISTS usage (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      date TEXT NOT NULL,
+      message_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (user_id, date)
+    );
+
+    CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+      event_id TEXT PRIMARY KEY,
+      event_type TEXT NOT NULL,
+      processed_at TEXT NOT NULL
+    );
   `);
 }
 
@@ -336,7 +368,12 @@ export function createUserRecord(opts: {
 export function listUsersPublic(): UserPublic[] {
   const rows = getDb()
     .prepare(
-      'SELECT id, email, password_hash, role, disabled, created_at, last_login_at FROM users ORDER BY created_at ASC'
+      `SELECT u.id, u.email, u.password_hash, u.role, u.disabled, u.created_at, u.last_login_at,
+              s.plan AS sub_plan, s.status AS sub_status, s.current_period_end AS sub_period_end,
+              s.manual_grant_reason AS sub_manual_reason
+       FROM users u
+       LEFT JOIN subscriptions s ON s.user_id = u.id
+       ORDER BY u.created_at ASC`
     )
     .all() as Array<{
     id: string;
@@ -346,17 +383,33 @@ export function listUsersPublic(): UserPublic[] {
     disabled: number;
     created_at: string;
     last_login_at: string | null;
+    sub_plan: PlanId | null;
+    sub_status: SubscriptionStatus | null;
+    sub_period_end: string | null;
+    sub_manual_reason: string | null;
   }>;
 
-  return rows.map((r) => ({
-    id: r.id,
-    email: normalizeEmail(r.email),
-    role: r.role,
-    hasPassword: Boolean(r.password_hash),
-    disabled: Boolean(r.disabled),
-    createdAt: r.created_at,
-    lastLoginAt: r.last_login_at,
-  }));
+  return rows.map((r) => {
+    const rawPlan = r.sub_plan || 'free';
+    const rawStatus = r.sub_status || 'free';
+    const effectivePlan: PlanId =
+      rawPlan === 'pro' && (rawStatus === 'active' || rawStatus === 'trialing') ? 'pro' : 'free';
+    return {
+      id: r.id,
+      email: normalizeEmail(r.email),
+      role: r.role,
+      hasPassword: Boolean(r.password_hash),
+      disabled: Boolean(r.disabled),
+      createdAt: r.created_at,
+      lastLoginAt: r.last_login_at,
+      subscription: {
+        plan: effectivePlan,
+        status: rawStatus,
+        currentPeriodEnd: r.sub_period_end,
+        manualGrantReason: r.sub_manual_reason,
+      },
+    };
+  });
 }
 
 export function updateUserLastLogin(userId: string): void {
@@ -720,7 +773,7 @@ export function resolveUserIntegrationKey(
     }
   }
 
-  if (isSharedApiKeysEnabled()) {
+  if (isSharedApiKeysEnabled() && getUserEffectivePlan(userId).plan === 'pro') {
     const sharedRow = db
       .prepare(
         'SELECT iv, tag, ciphertext, last4, updated_at FROM api_keys WHERE provider_id = ? AND is_shared = 1'
@@ -1149,3 +1202,205 @@ export function upsertUserPromptTemplate(
 export function deleteUserPromptTemplate(userId: string, id: string): void {
   getDb().prepare('DELETE FROM prompts WHERE id = ? AND user_id = ?').run(id, userId);
 }
+
+/* ------------------------ Subscriptions & Daily Usage ----------------------- */
+
+export interface SubscriptionRawRecord extends UserSubscriptionSummary {
+  userId: string;
+  stripeCustomerId: string | null;
+  stripeSubscriptionId: string | null;
+  updatedAt: string;
+}
+
+export function getUtcDateKey(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+export function getUserSubscriptionRaw(userId: string): SubscriptionRawRecord | null {
+  const row = getDb()
+    .prepare(
+      `SELECT user_id, plan, status, stripe_customer_id, stripe_subscription_id,
+              current_period_end, manual_grant_reason, updated_at
+       FROM subscriptions WHERE user_id = ?`
+    )
+    .get(userId) as
+    | {
+        user_id: string;
+        plan: PlanId;
+        status: SubscriptionStatus;
+        stripe_customer_id: string | null;
+        stripe_subscription_id: string | null;
+        current_period_end: string | null;
+        manual_grant_reason: string | null;
+        updated_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+  return {
+    userId: row.user_id,
+    plan: row.plan,
+    status: row.status,
+    stripeCustomerId: row.stripe_customer_id,
+    stripeSubscriptionId: row.stripe_subscription_id,
+    currentPeriodEnd: row.current_period_end,
+    manualGrantReason: row.manual_grant_reason,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function getUserEffectivePlan(userId: string): UserSubscriptionSummary & {
+  hasStripeCustomer: boolean;
+} {
+  const raw = getUserSubscriptionRaw(userId);
+  if (!raw) {
+    return {
+      plan: 'free',
+      status: 'free',
+      currentPeriodEnd: null,
+      manualGrantReason: null,
+      hasStripeCustomer: false,
+    };
+  }
+  const activePro =
+    raw.plan === 'pro' && (raw.status === 'active' || raw.status === 'trialing');
+  return {
+    plan: activePro ? 'pro' : 'free',
+    status: raw.status,
+    currentPeriodEnd: raw.currentPeriodEnd,
+    manualGrantReason: raw.manualGrantReason ?? null,
+    hasStripeCustomer: Boolean(raw.stripeCustomerId),
+  };
+}
+
+export function upsertUserSubscription(opts: {
+  userId: string;
+  plan: PlanId;
+  status: SubscriptionStatus;
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  currentPeriodEnd?: string | null;
+  manualGrantReason?: string | null;
+}): void {
+  const existing = getUserSubscriptionRaw(opts.userId);
+  const nowIso = new Date().toISOString();
+  getDb()
+    .prepare(
+      `INSERT INTO subscriptions (
+         user_id, plan, status, stripe_customer_id, stripe_subscription_id,
+         current_period_end, manual_grant_reason, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         plan = excluded.plan,
+         status = excluded.status,
+         stripe_customer_id = excluded.stripe_customer_id,
+         stripe_subscription_id = excluded.stripe_subscription_id,
+         current_period_end = excluded.current_period_end,
+         manual_grant_reason = excluded.manual_grant_reason,
+         updated_at = excluded.updated_at`
+    )
+    .run(
+      opts.userId,
+      opts.plan,
+      opts.status,
+      opts.stripeCustomerId !== undefined
+        ? opts.stripeCustomerId
+        : (existing?.stripeCustomerId ?? null),
+      opts.stripeSubscriptionId !== undefined
+        ? opts.stripeSubscriptionId
+        : (existing?.stripeSubscriptionId ?? null),
+      opts.currentPeriodEnd !== undefined
+        ? opts.currentPeriodEnd
+        : (existing?.currentPeriodEnd ?? null),
+      opts.manualGrantReason !== undefined
+        ? opts.manualGrantReason
+        : (existing?.manualGrantReason ?? null),
+      nowIso
+    );
+}
+
+export function findUserIdByStripeIdentifiers(
+  customerId?: string | null,
+  subscriptionId?: string | null
+): string | null {
+  const db = getDb();
+  if (subscriptionId) {
+    const bySub = db
+      .prepare('SELECT user_id FROM subscriptions WHERE stripe_subscription_id = ?')
+      .get(subscriptionId) as { user_id: string } | undefined;
+    if (bySub) return bySub.user_id;
+  }
+  if (customerId) {
+    const byCust = db
+      .prepare('SELECT user_id FROM subscriptions WHERE stripe_customer_id = ?')
+      .get(customerId) as { user_id: string } | undefined;
+    if (byCust) return byCust.user_id;
+  }
+  return null;
+}
+
+export function recordStripeWebhookEventIfNew(eventId: string, eventType: string): boolean {
+  const res = getDb()
+    .prepare(
+      `INSERT OR IGNORE INTO stripe_webhook_events (event_id, event_type, processed_at)
+       VALUES (?, ?, ?)`
+    )
+    .run(eventId, eventType, new Date().toISOString());
+  return res.changes > 0;
+}
+
+export function getUserDailyUsage(userId: string, dateKey: string = getUtcDateKey()): number {
+  const row = getDb()
+    .prepare('SELECT message_count FROM usage WHERE user_id = ? AND date = ?')
+    .get(userId, dateKey) as { message_count: number } | undefined;
+  return row?.message_count ?? 0;
+}
+
+export function checkUserDailyQuota(
+  userId: string,
+  dateKey: string = getUtcDateKey()
+): { allowed: boolean; usageToday: number; dailyLimit: number; plan: PlanId } {
+  const sub = getUserEffectivePlan(userId);
+  const dailyLimit = getServerPlanLimit(sub.plan);
+  const usageToday = getUserDailyUsage(userId, dateKey);
+  return {
+    allowed: usageToday < dailyLimit,
+    usageToday,
+    dailyLimit,
+    plan: sub.plan,
+  };
+}
+
+export function consumeUserDailyMessageQuota(
+  userId: string,
+  dateKey: string = getUtcDateKey()
+): { allowed: boolean; usageToday: number; dailyLimit: number; plan: PlanId } {
+  const db = getDb();
+  const tx = db.transaction(() => {
+    const sub = getUserEffectivePlan(userId);
+    const dailyLimit = getServerPlanLimit(sub.plan);
+    const current = getUserDailyUsage(userId, dateKey);
+    if (current >= dailyLimit) {
+      return {
+        allowed: false,
+        usageToday: current,
+        dailyLimit,
+        plan: sub.plan,
+      };
+    }
+    db.prepare(
+      `INSERT INTO usage (user_id, date, message_count)
+       VALUES (?, ?, 1)
+       ON CONFLICT(user_id, date) DO UPDATE SET
+         message_count = message_count + 1`
+    ).run(userId, dateKey);
+    return {
+      allowed: true,
+      usageToday: current + 1,
+      dailyLimit,
+      plan: sub.plan,
+    };
+  });
+  return tx();
+}
+

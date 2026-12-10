@@ -26,8 +26,18 @@ export const SharedView: React.FC<SharedViewProps> = ({ shareId, onExitShare }) 
     <div className="min-h-screen bg-[#F9F6F2] dark:bg-[#11100E] text-stone-900 dark:text-[#F5EFE6]">
       <header className="border-b border-stone-200 dark:border-stone-800 px-4 sm:px-8 py-3.5 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <MarcoLogo size={28} />
-          <span className="font-serif-display text-lg font-medium">MARCO AI</span>
+          <button
+            type="button"
+            onClick={onExitShare}
+            className="inline-flex items-center gap-2 cursor-pointer"
+            title="MARCO AI Home"
+          >
+            <MarcoLogo
+              variant="compact"
+              priority
+              className="w-[28px] h-[28px] sm:w-[32px] sm:h-[32px]"
+            />
+          </button>
           <span className="inline-flex items-center gap-1 rounded-md bg-stone-200/70 dark:bg-stone-800 px-2 py-0.5 text-[11px] text-stone-600 dark:text-stone-300">
             <Lock className="w-3 h-3 text-[#E07A5F]" />
             Read-only shared chat
@@ -73,6 +83,11 @@ export const SharedView: React.FC<SharedViewProps> = ({ shareId, onExitShare }) 
           </>
         )}
       </main>
+
+      <footer className="border-t border-stone-200 dark:border-stone-800 py-5 px-4 flex flex-col items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
+        <MarcoLogo variant="full" className="w-28" />
+        <span>MARCO AI — Multi-Model AI Studio</span>
+      </footer>
     </div>
   );
 };

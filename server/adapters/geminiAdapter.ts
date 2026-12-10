@@ -1,14 +1,20 @@
 import { classifyModel } from '../../shared/modelClassifier';
 import type { ClassifiedModel } from '../../shared/types';
 import {
+  type AdapterStreamEvent,
   type AdapterStreamResult,
   buildAttachmentTextContext,
-  consumeSseStream,
+  createUpstreamTimeoutSignal,
   isNonStreamingErrorMessage,
+  iterateSseStream,
   type ModelDiscoveryResult,
   parseDataUrlImage,
+  type ProviderChatInputMessage,
   ProviderFriendlyError,
+  type ProviderStreamOptions,
+  runStreamWithCallbacks,
   type StreamChatOptions,
+  toFriendlyNetworkError,
   toFriendlyProviderError,
 } from './types';
 
@@ -28,10 +34,16 @@ export async function discoverGeminiModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined
 ): Promise<ModelDiscoveryResult> {
-  const res = await fetch(`${getGeminiBaseUrl()}/models?pageSize=100`, {
-    headers: { 'x-goog-api-key': apiKey },
-    signal: AbortSignal.timeout(15_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getGeminiBaseUrl()}/models?pageSize=100`, {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw toFriendlyNetworkError('gemini');
+  }
+
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, body);
@@ -62,8 +74,8 @@ export async function discoverGeminiModels(
   return { models, hiddenModels };
 }
 
-function buildGeminiContents(opts: StreamChatOptions) {
-  return opts.messages.map((m) => {
+function buildGeminiContents(messagesInput: ProviderChatInputMessage[]) {
+  return messagesInput.map((m) => {
     const textCtx = buildAttachmentTextContext(m.attachments);
     const parts: Array<Record<string, unknown>> = [{ text: `${m.content}${textCtx}` }];
     if (m.role === 'user' && m.attachments) {
@@ -88,139 +100,142 @@ function buildGeminiContents(opts: StreamChatOptions) {
   });
 }
 
-export async function streamGeminiChat(opts: StreamChatOptions): Promise<AdapterStreamResult> {
+export async function* streamGeminiEvents(
+  messagesInput: ProviderChatInputMessage[],
+  model: string,
+  options: ProviderStreamOptions
+): AsyncGenerator<AdapterStreamEvent> {
   const base = getGeminiBaseUrl();
-  const modelName = opts.modelId.replace(/^models\//, '');
+  const modelName = model.replace(/^models\//, '');
   const payloadBody: Record<string, unknown> = {
-    contents: buildGeminiContents(opts),
+    contents: buildGeminiContents(messagesInput),
     generationConfig: {
-      temperature: opts.temperature,
-      maxOutputTokens: opts.maxTokens,
-      topP: opts.topP,
+      temperature: options.temperature,
+      maxOutputTokens: options.maxTokens,
+      topP: options.topP,
     },
   };
-  if (opts.systemPrompt?.trim()) {
-    payloadBody.systemInstruction = { parts: [{ text: opts.systemPrompt.trim() }] };
+  if (options.systemPrompt?.trim()) {
+    payloadBody.systemInstruction = { parts: [{ text: options.systemPrompt.trim() }] };
   }
+
+  const upstream = createUpstreamTimeoutSignal(options.signal, 55_000);
 
   const attemptRequest = async (stream: boolean) => {
     const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
     return fetch(`${base}/models/${encodeURIComponent(modelName)}:${method}`, {
       method: 'POST',
       headers: {
-        'x-goog-api-key': opts.apiKey,
+        'x-goog-api-key': options.apiKey,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payloadBody),
-      signal: opts.signal,
+      signal: upstream.signal,
     });
   };
 
-  let res = await attemptRequest(true);
-  let usedNonStreamingFallback = false;
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    if (isNonStreamingErrorMessage(errText)) {
-      usedNonStreamingFallback = true;
-      res = await attemptRequest(false);
-      if (!res.ok) {
-        const retryErr = await res.text().catch(() => '');
-        throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, retryErr);
-      }
-    } else {
-      throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, errText);
-    }
-  }
-
-  const extractParts = (
-    parts: Array<{ text?: string; thought?: boolean }> | undefined,
-    onThought: (t: string) => void,
-    onText: (t: string) => void
-  ) => {
-    if (!parts) return;
-    for (const part of parts) {
-      if (!part.text) continue;
-      if (part.thought) onThought(part.text);
-      else onText(part.text);
-    }
-  };
-
-  if (usedNonStreamingFallback || !res.body) {
-    const json = (await res.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
-      usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
-    };
-    let fullText = '';
-    let fullReasoning = '';
-    extractParts(
-      json.candidates?.[0]?.content?.parts,
-      (t) => {
-        fullReasoning += t;
-        opts.onReasoning?.(t);
-      },
-      (t) => {
-        fullText += t;
-        opts.onText(t);
-      }
-    );
-    return {
-      fullText,
-      fullReasoning: fullReasoning || undefined,
-      promptTokens: json.usageMetadata?.promptTokenCount,
-      completionTokens: json.usageMetadata?.candidatesTokenCount,
-      usedNonStreamingFallback,
-    };
-  }
-
-  let fullText = '';
-  let fullReasoning = '';
-  let promptTokens: number | undefined;
-  let completionTokens: number | undefined;
-
-  await consumeSseStream(res.body, (_event, data) => {
-    if (data === '[DONE]') return;
+  try {
+    let res: Response;
     try {
-      const parsed = JSON.parse(data) as {
+      res = await attemptRequest(true);
+    } catch (err) {
+      if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+      throw toFriendlyNetworkError('gemini');
+    }
+
+    let usedNonStreamingFallback = false;
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      if (isNonStreamingErrorMessage(errText)) {
+        usedNonStreamingFallback = true;
+        try {
+          res = await attemptRequest(false);
+        } catch (err) {
+          if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+          throw toFriendlyNetworkError('gemini');
+        }
+        if (!res.ok) {
+          const retryErr = await res.text().catch(() => '');
+          throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, retryErr);
+        }
+      } else {
+        throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, errText);
+      }
+    }
+
+    if (usedNonStreamingFallback || !res.body) {
+      const json = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
+        usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      };
+      for (const part of json.candidates?.[0]?.content?.parts || []) {
+        if (!part.text) continue;
+        if (part.thought) yield { type: 'reasoning', text: part.text };
+        else yield { type: 'token', text: part.text };
+      }
+      yield {
+        type: 'done',
+        promptTokens: json.usageMetadata?.promptTokenCount,
+        completionTokens: json.usageMetadata?.candidatesTokenCount,
+        usedNonStreamingFallback,
+      };
+      return;
+    }
+
+    let promptTokens: number | undefined;
+    let completionTokens: number | undefined;
+
+    for await (const { data } of iterateSseStream(res.body)) {
+      if (data === '[DONE]') continue;
+      let parsed: {
         error?: { message?: string };
         candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
         usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
       };
+      try {
+        parsed = JSON.parse(data) as typeof parsed;
+      } catch {
+        continue;
+      }
+
       if (parsed.error?.message) {
         throw new ProviderFriendlyError(
-          'Google Gemini could not complete that message with the selected model.',
+          'This model could not process that request. Try switching models or shortening your prompt.',
           { code: 'GEMINI_STREAM_ERROR', providerId: 'gemini', statusCode: 400 }
         );
       }
-      extractParts(
-        parsed.candidates?.[0]?.content?.parts,
-        (t) => {
-          fullReasoning += t;
-          opts.onReasoning?.(t);
-        },
-        (t) => {
-          fullText += t;
-          opts.onText(t);
-        }
-      );
+
+      for (const part of parsed.candidates?.[0]?.content?.parts || []) {
+        if (!part.text) continue;
+        if (part.thought) yield { type: 'reasoning', text: part.text };
+        else yield { type: 'token', text: part.text };
+      }
       if (parsed.usageMetadata?.promptTokenCount) {
         promptTokens = parsed.usageMetadata.promptTokenCount;
       }
       if (parsed.usageMetadata?.candidatesTokenCount) {
         completionTokens = parsed.usageMetadata.candidatesTokenCount;
       }
-    } catch (err) {
-      if (err instanceof ProviderFriendlyError) throw err;
     }
-  });
 
-  return {
-    fullText,
-    fullReasoning: fullReasoning || undefined,
-    promptTokens,
-    completionTokens,
-    usedNonStreamingFallback,
-  };
+    yield {
+      type: 'done',
+      promptTokens,
+      completionTokens,
+      usedNonStreamingFallback,
+    };
+  } catch (err) {
+    if (err instanceof ProviderFriendlyError) throw err;
+    if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+    throw toFriendlyNetworkError('gemini');
+  } finally {
+    upstream.cleanup();
+  }
+}
+
+export function streamGeminiChat(opts: StreamChatOptions): Promise<AdapterStreamResult> {
+  return runStreamWithCallbacks(streamGeminiEvents(opts.messages, opts.modelId, opts), opts);
 }
 
 export async function generateGeminiImage(opts: {
@@ -235,18 +250,23 @@ export async function generateGeminiImage(opts: {
   );
 
   if (modelId.startsWith('imagen')) {
-    const res = await fetch(`${base}/models/${encodeURIComponent(modelId)}:predict`, {
-      method: 'POST',
-      headers: {
-        'x-goog-api-key': opts.apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        instances: [{ prompt: opts.prompt }],
-        parameters: { sampleCount: 1 },
-      }),
-      signal: AbortSignal.timeout(90_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${base}/models/${encodeURIComponent(modelId)}:predict`, {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': opts.apiKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          instances: [{ prompt: opts.prompt }],
+          parameters: { sampleCount: 1 },
+        }),
+        signal: AbortSignal.timeout(90_000),
+      });
+    } catch {
+      throw toFriendlyNetworkError('gemini');
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, errText);
@@ -260,20 +280,25 @@ export async function generateGeminiImage(opts: {
       return { dataUrl: `data:${mime};base64,${b64}`, modelId };
     }
   } else {
-    const res = await fetch(`${base}/models/${encodeURIComponent(modelId)}:generateContent`, {
-      method: 'POST',
-      headers: {
-        'x-goog-api-key': opts.apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: opts.prompt }] }],
-        generationConfig: {
-          responseModalities: ['TEXT', 'IMAGE'],
+    let res: Response;
+    try {
+      res = await fetch(`${base}/models/${encodeURIComponent(modelId)}:generateContent`, {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': opts.apiKey,
+          'Content-Type': 'application/json',
         },
-      }),
-      signal: AbortSignal.timeout(90_000),
-    });
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: opts.prompt }] }],
+          generationConfig: {
+            responseModalities: ['TEXT', 'IMAGE'],
+          },
+        }),
+        signal: AbortSignal.timeout(90_000),
+      });
+    } catch {
+      throw toFriendlyNetworkError('gemini');
+    }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
       throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, errText);

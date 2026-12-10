@@ -10,6 +10,7 @@ import { createServer as createViteServer } from 'vite';
 import { isIntegrationKeyId, isLlmProviderId } from './shared/modelClassifier';
 import {
   adminAllowEmailSchema,
+  adminGrantProSchema,
   adminUpdateUserSchema,
   changePasswordSchema,
   chatRequestSchema,
@@ -34,6 +35,7 @@ import {
   getProvidersOverviewForGuest,
   getProvidersOverviewForUser,
   removeStoredKeyForUser,
+  runProviderDiagnosticsForUser,
   syncProviderModelsForUser,
   verifyAndStoreKeyForUser,
   verifyGuestByokKeyTransient,
@@ -60,9 +62,17 @@ import {
   verifyCsrfProtection,
   verifyPasswordHash,
 } from './server/auth';
+import {
+  BillingError,
+  createCheckoutSessionForUser,
+  createPortalSessionForUser,
+  getBillingStatusForUser,
+  handleStripeWebhookRequest,
+} from './server/billing';
 import { scrubPotentialKeys } from './server/cryptoVault';
 import {
   addAllowedEmail,
+  consumeUserDailyMessageQuota,
   countAllUsers,
   createUserRecord,
   DEFAULT_SETTINGS,
@@ -84,12 +94,14 @@ import {
   listUserPromptTemplates,
   listUsersPublic,
   removeAllowedEmail,
+  resolveUserIntegrationKey,
   saveUserSettings,
   updateUserDisabled,
   updateUserPasswordHash,
   upsertUserConversation,
   upsertUserProject,
   upsertUserPromptTemplate,
+  upsertUserSubscription,
   writeAuditLog,
 } from './server/db';
 import { generateExportDocument, resolveSafeExportPath } from './server/docGenerator';
@@ -111,9 +123,14 @@ const upload = multer({
   limits: { fileSize: MAX_FILE_SIZE_BYTES, files: 6 },
 });
 
-async function startServer() {
-  initDatabase();
-  await bootstrapInitialAdmin();
+export async function createMarcoApp(options?: {
+  attachFrontend?: boolean;
+  skipDbInit?: boolean;
+}): Promise<express.Express> {
+  if (!options?.skipDbInit) {
+    initDatabase();
+    await bootstrapInitialAdmin();
+  }
 
   const app = express();
   const isProd = process.env.NODE_ENV === 'production';
@@ -135,9 +152,20 @@ async function startServer() {
       .toString()
       .split(',')[0]
       .trim();
+    const configuredAppOrigin = process.env.APP_URL
+      ? (() => {
+          try {
+            return new URL(process.env.APP_URL).origin;
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+
     if (origin && host) {
       try {
-        if (new URL(origin).host === host) {
+        const parsedOrigin = new URL(origin);
+        if (parsedOrigin.host === host || (configuredAppOrigin && origin === configuredAppOrigin)) {
           res.setHeader('Access-Control-Allow-Origin', origin);
           res.setHeader('Access-Control-Allow-Credentials', 'true');
           res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
@@ -153,6 +181,33 @@ async function startServer() {
     }
     return next();
   });
+
+  // Stripe webhook MUST be registered BEFORE express.json() so signature verification receives the raw Buffer body
+  app.post(
+    '/api/billing/webhook',
+    express.raw({ type: 'application/json', limit: '2mb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(
+              typeof req.body === 'string' ? req.body : JSON.stringify(req.body || '')
+            );
+        const sig = req.headers['stripe-signature'];
+        const signatureHeader = Array.isArray(sig) ? sig[0] : sig;
+        const result = await handleStripeWebhookRequest({
+          rawBody,
+          signatureHeader,
+        });
+        return res.json(result);
+      } catch (err) {
+        if (err instanceof BillingError) {
+          return res.status(err.statusCode).json({ error: err.message, code: err.code });
+        }
+        return res.status(400).json({ error: 'Invalid webhook signature.', code: 'INVALID_SIGNATURE' });
+      }
+    }
+  );
 
   app.use(express.json({ limit: '16mb' }));
 
@@ -505,6 +560,43 @@ async function startServer() {
         });
       }
 
+      if (userId) {
+        const billing = getBillingStatusForUser(userId);
+        if (useWebSearch && !billing.canUseWebSearch) {
+          return res.status(403).json({
+            error: 'Web search requires a Pro plan. Upgrade to Pro to enable web grounding.',
+            code: 'PRO_PLAN_REQUIRED',
+          });
+        }
+        if (billing.usageToday >= billing.dailyLimit) {
+          return res.status(429).json({
+            error: 'Daily limit reached. Upgrade to Pro for more messages.',
+            code: 'DAILY_LIMIT_REACHED',
+            usageToday: billing.usageToday,
+            dailyLimit: billing.dailyLimit,
+            plan: billing.plan,
+          });
+        }
+        const resolvedKey = resolveUserIntegrationKey(userId, providerId);
+        if (!resolvedKey.apiKey) {
+          return res.status(400).json({
+            error: 'Add your API key in Settings to chat.',
+            code: 'PROVIDER_NOT_CONNECTED',
+            providerId,
+          });
+        }
+        const quota = consumeUserDailyMessageQuota(userId);
+        if (!quota.allowed) {
+          return res.status(429).json({
+            error: 'Daily limit reached. Upgrade to Pro for more messages.',
+            code: 'DAILY_LIMIT_REACHED',
+            usageToday: quota.usageToday,
+            dailyLimit: quota.dailyLimit,
+            plan: quota.plan,
+          });
+        }
+      }
+
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -517,7 +609,7 @@ async function startServer() {
       };
 
       const controller = new AbortController();
-      req.on('close', () => {
+      res.on('close', () => {
         if (!res.writableEnded) controller.abort();
       });
 
@@ -526,6 +618,7 @@ async function startServer() {
       let effectiveSystemPrompt =
         systemPrompt?.trim() ||
         (userId ? getUserSettings(userId).systemPrompt : DEFAULT_SETTINGS.systemPrompt);
+      let terminated = false;
 
       try {
         if (useWebSearch) {
@@ -563,8 +656,10 @@ async function startServer() {
               maxTokens,
               topP,
               signal: controller.signal,
-              onText: (text) => sendEvent('chunk', { text }),
-              onReasoning: (reasoning) => sendEvent('reasoning', { text: reasoning }),
+              onText: (text) => sendEvent('token', { text }),
+              onReasoning: (reasoning) => {
+                if (reasoning) sendEvent('reasoning', { text: reasoning });
+              },
             })
           : await executeGuestProviderChat(providerId, {
               modelId,
@@ -575,38 +670,51 @@ async function startServer() {
               topP,
               byokKey,
               signal: controller.signal,
-              onText: (text) => sendEvent('chunk', { text }),
-              onReasoning: (reasoning) => sendEvent('reasoning', { text: reasoning }),
+              onText: (text) => sendEvent('token', { text }),
+              onReasoning: (reasoning) => {
+                if (reasoning) sendEvent('reasoning', { text: reasoning });
+              },
             });
 
         sendEvent('done', {
+          usage: {
+            promptTokens: result.promptTokens,
+            completionTokens: result.completionTokens,
+          },
+          model: modelId,
+          ms: Date.now() - startTime,
           providerId,
-          modelId,
           usedNonStreamingFallback: result.usedNonStreamingFallback,
-          promptTokens: result.promptTokens,
-          completionTokens: result.completionTokens,
-          responseTimeMs: Date.now() - startTime,
           sources: searchSources,
         });
-        return res.end();
+        terminated = true;
       } catch (err) {
-        if (controller.signal.aborted) {
-          return res.end();
+        if (!controller.signal.aborted) {
+          if (err instanceof ProviderFriendlyError) {
+            sendEvent('error', {
+              message: err.message,
+              code: err.code,
+              providerId: err.providerId,
+              modelHidden: Boolean(err.runtimeHideReason),
+            });
+          } else {
+            sendEvent('error', {
+              message: 'Could not reach the provider. Retry in a moment.',
+              code: 'CHAT_ERROR',
+            });
+          }
+          terminated = true;
         }
-        if (err instanceof ProviderFriendlyError) {
+      } finally {
+        if (!terminated && !res.writableEnded && !controller.signal.aborted) {
           sendEvent('error', {
-            error: err.message,
-            code: err.code,
-            providerId: err.providerId,
-            modelHidden: Boolean(err.runtimeHideReason),
-          });
-        } else {
-          sendEvent('error', {
-            error: 'An unexpected error occurred while generating a response. Please retry.',
-            code: 'CHAT_ERROR',
+            message: 'Could not reach the provider. Retry in a moment.',
+            code: 'STREAM_INCOMPLETE',
           });
         }
-        return res.end();
+        if (!res.writableEnded) {
+          res.end();
+        }
       }
     }
   );
@@ -635,6 +743,15 @@ async function startServer() {
           error: parsed.error.issues[0]?.message || 'Invalid image request.',
           code: 'VALIDATION_ERROR',
         });
+      }
+      if (req.user) {
+        const billing = getBillingStatusForUser(req.user.id);
+        if (!billing.canUseImageGen) {
+          return res.status(403).json({
+            error: 'Image generation requires a Pro plan. Upgrade to Pro to create images.',
+            code: 'PRO_PLAN_REQUIRED',
+          });
+        }
       }
       try {
         const generated = req.user
@@ -685,6 +802,18 @@ async function startServer() {
           return res.status(413).json({
             error: 'Guest file uploads are limited to 5 MB. Sign in to upload files up to 20 MB.',
             code: 'GUEST_FILE_TOO_LARGE',
+          });
+        }
+      } else {
+        const billing = getBillingStatusForUser(req.user.id);
+        const oversized = files.find((f) => f.size > billing.maxUploadBytes);
+        if (oversized) {
+          return res.status(413).json({
+            error:
+              billing.plan === 'free'
+                ? 'Free plan uploads are limited to 5 MB. Upgrade to Pro for files up to 20 MB.'
+                : 'Uploaded file exceeds the 20 MB limit.',
+            code: billing.plan === 'free' ? 'FREE_FILE_TOO_LARGE' : 'FILE_TOO_LARGE',
           });
         }
       }
@@ -942,6 +1071,95 @@ async function startServer() {
     res.json({ logs: listAuditLogs(120) });
   });
 
+  app.get(
+    '/api/debug/provider',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const providerParam =
+        typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : '';
+      if (!isLlmProviderId(providerParam)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid provider. Specify groq, openai, anthropic, or gemini.',
+        });
+      }
+      const diag = await runProviderDiagnosticsForUser(req.user!.id, providerParam);
+      return res.status(diag.status === 'error' ? 502 : 200).json({
+        status: diag.status,
+        provider: diag.provider,
+        model: diag.model,
+        message: diag.message,
+      });
+    }
+  );
+
+  app.post('/api/admin/users/:id/grant-pro', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = adminGrantProSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Enter a reason.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const target = findUserById(req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'User not found.', code: 'NOT_FOUND' });
+    }
+    const revoke = Boolean(parsed.data.revoke);
+    upsertUserSubscription({
+      userId: target.id,
+      plan: revoke ? 'free' : 'pro',
+      status: revoke ? 'free' : 'active',
+      manualGrantReason: revoke ? null : parsed.data.reason,
+      currentPeriodEnd: null,
+    });
+    writeAuditLog({
+      actorUserId: req.user!.id,
+      actorEmail: req.user!.email,
+      action: revoke ? 'revoke_pro_plan' : 'grant_pro_plan',
+      targetEmail: target.email,
+      details: `${revoke ? 'Revoked Pro plan' : 'Granted Pro plan'}: ${parsed.data.reason}`,
+    });
+    const updatedUser = listUsersPublic().find((u) => u.id === target.id);
+    return res.json({ ok: true, user: updatedUser });
+  });
+
+  /* --------------------------- Billing & Subscriptions ---------------------- */
+
+  app.get('/api/billing/me', (req: AuthenticatedRequest, res: Response) => {
+    return res.json(getBillingStatusForUser(req.user!.id));
+  });
+
+  app.post('/api/billing/checkout', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const out = await createCheckoutSessionForUser(req.user!.id, req);
+      return res.json(out);
+    } catch (err) {
+      if (err instanceof BillingError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      return res.status(502).json({
+        error: 'Unable to start Stripe checkout right now.',
+        code: 'CHECKOUT_FAILED',
+      });
+    }
+  });
+
+  app.post('/api/billing/portal', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const out = await createPortalSessionForUser(req.user!.id, req);
+      return res.json(out);
+    } catch (err) {
+      if (err instanceof BillingError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      return res.status(502).json({
+        error: 'Unable to open Stripe billing portal right now.',
+        code: 'PORTAL_FAILED',
+      });
+    }
+  });
+
   /* --------------------------- Per-User API Keys ---------------------------- */
 
   app.get('/api/keys', (req: AuthenticatedRequest, res: Response) => {
@@ -1160,27 +1378,38 @@ async function startServer() {
 
   /* --------------------- Static Production / Vite Dev ----------------------- */
 
-  const distDir = path.resolve(__dirname, 'dist');
-  if (isProd && fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  } else {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
+  if (options?.attachFrontend !== false) {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (isProd && fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createMarcoApp({ attachFrontend: true });
+  const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT || 3000);
   app.listen(port, '0.0.0.0', () => {
     logInfo('marco_server_listening', { port, mode: isProd ? 'production' : 'development' });
   });
 }
 
-startServer().catch((err) => {
-  logError('marco_server_fatal', { reason: err instanceof Error ? err.message : 'unknown' });
-  process.exit(1);
-});
+const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.MARCO_DISABLE_AUTO_START === '1';
+if (!isTestEnv) {
+  startServer().catch((err) => {
+    logError('marco_server_fatal', { reason: err instanceof Error ? err.message : 'unknown' });
+    process.exit(1);
+  });
+}

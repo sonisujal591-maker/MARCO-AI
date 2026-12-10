@@ -1,13 +1,19 @@
 import { classifyModel } from '../../shared/modelClassifier';
 import type { ClassifiedModel } from '../../shared/types';
 import {
+  type AdapterStreamEvent,
   type AdapterStreamResult,
   buildAttachmentTextContext,
-  consumeSseStream,
+  createUpstreamTimeoutSignal,
   isNonStreamingErrorMessage,
+  iterateSseStream,
   type ModelDiscoveryResult,
+  type ProviderChatInputMessage,
   ProviderFriendlyError,
+  type ProviderStreamOptions,
+  runStreamWithCallbacks,
   type StreamChatOptions,
+  toFriendlyNetworkError,
   toFriendlyProviderError,
 } from './types';
 
@@ -19,10 +25,16 @@ export async function discoverOpenAiModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined
 ): Promise<ModelDiscoveryResult> {
-  const res = await fetch(`${getOpenAiBaseUrl()}/models`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-    signal: AbortSignal.timeout(15_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getOpenAiBaseUrl()}/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw toFriendlyNetworkError('openai');
+  }
+
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw toFriendlyProviderError('openai', 'OpenAI', res.status, body);
@@ -49,14 +61,19 @@ export async function discoverOpenAiModels(
   return { models, hiddenModels };
 }
 
-function buildOpenAiMessages(opts: StreamChatOptions) {
+function buildOpenAiMessages(
+  messagesInput: ProviderChatInputMessage[],
+  systemPrompt?: string
+) {
   const messages: Array<Record<string, unknown>> = [];
-  if (opts.systemPrompt?.trim()) {
-    messages.push({ role: 'system', content: opts.systemPrompt.trim() });
+  if (systemPrompt?.trim()) {
+    messages.push({ role: 'system', content: systemPrompt.trim() });
   }
-  for (const m of opts.messages) {
+  for (const m of messagesInput) {
     const textCtx = buildAttachmentTextContext(m.attachments);
-    const imageAttachments = (m.attachments || []).filter((a) => a.kind === 'image' && a.imageDataUrl);
+    const imageAttachments = (m.attachments || []).filter(
+      (a) => a.kind === 'image' && a.imageDataUrl
+    );
     if (m.role === 'user' && imageAttachments.length > 0) {
       const parts: Array<Record<string, unknown>> = [
         { type: 'text', text: `${m.content}${textCtx}` },
@@ -75,14 +92,19 @@ function buildOpenAiMessages(opts: StreamChatOptions) {
   return messages;
 }
 
-export async function streamOpenAiChat(opts: StreamChatOptions): Promise<AdapterStreamResult> {
+export async function* streamOpenAiEvents(
+  messagesInput: ProviderChatInputMessage[],
+  model: string,
+  options: ProviderStreamOptions
+): AsyncGenerator<AdapterStreamEvent> {
   const endpoint = `${getOpenAiBaseUrl()}/chat/completions`;
-  const messages = buildOpenAiMessages(opts);
-  const isOSeriesOrGpt5 = /^(o[134]|gpt-5)/i.test(opts.modelId);
+  const messages = buildOpenAiMessages(messagesInput, options.systemPrompt);
+  const isOSeriesOrGpt5 = /^(o\d+|gpt-5)/i.test(model);
+  const upstream = createUpstreamTimeoutSignal(options.signal, 55_000);
 
   const attemptRequest = async (stream: boolean) => {
     const body: Record<string, unknown> = {
-      model: opts.modelId,
+      model,
       messages,
       stream,
     };
@@ -90,101 +112,126 @@ export async function streamOpenAiChat(opts: StreamChatOptions): Promise<Adapter
       body.stream_options = { include_usage: true };
     }
     if (isOSeriesOrGpt5) {
-      body.max_completion_tokens = opts.maxTokens;
+      body.max_completion_tokens = options.maxTokens;
     } else {
-      body.max_tokens = opts.maxTokens;
-      body.temperature = opts.temperature;
-      body.top_p = opts.topP;
+      body.max_tokens = options.maxTokens;
+      body.temperature = options.temperature;
+      body.top_p = options.topP;
     }
 
     return fetch(endpoint, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${opts.apiKey}`,
+        Authorization: `Bearer ${options.apiKey}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
-      signal: opts.signal,
+      signal: upstream.signal,
     });
   };
 
-  let res = await attemptRequest(true);
-  let usedNonStreamingFallback = false;
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    if (isNonStreamingErrorMessage(errText)) {
-      usedNonStreamingFallback = true;
-      res = await attemptRequest(false);
-      if (!res.ok) {
-        const retryErr = await res.text().catch(() => '');
-        throw toFriendlyProviderError('openai', 'OpenAI', res.status, retryErr);
-      }
-    } else {
-      throw toFriendlyProviderError('openai', 'OpenAI', res.status, errText);
-    }
-  }
-
-  if (usedNonStreamingFallback || !res.body) {
-    const json = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const text = json.choices?.[0]?.message?.content || '';
-    const reasoning = json.choices?.[0]?.message?.reasoning_content || '';
-    if (reasoning) opts.onReasoning?.(reasoning);
-    if (text) opts.onText(text);
-    return {
-      fullText: text,
-      fullReasoning: reasoning || undefined,
-      promptTokens: json.usage?.prompt_tokens,
-      completionTokens: json.usage?.completion_tokens,
-      usedNonStreamingFallback,
-    };
-  }
-
-  let fullText = '';
-  let fullReasoning = '';
-  let promptTokens: number | undefined;
-  let completionTokens: number | undefined;
-
-  await consumeSseStream(res.body, (_event, data) => {
-    if (data === '[DONE]') return;
+  try {
+    let res: Response;
     try {
-      const parsed = JSON.parse(data) as {
-        error?: { message?: string };
-        choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
+      res = await attemptRequest(true);
+    } catch (err) {
+      if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+      throw toFriendlyNetworkError('openai');
+    }
+
+    let usedNonStreamingFallback = false;
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      if (isNonStreamingErrorMessage(errText)) {
+        usedNonStreamingFallback = true;
+        try {
+          res = await attemptRequest(false);
+        } catch (err) {
+          if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+          throw toFriendlyNetworkError('openai');
+        }
+        if (!res.ok) {
+          const retryErr = await res.text().catch(() => '');
+          throw toFriendlyProviderError('openai', 'OpenAI', res.status, retryErr);
+        }
+      } else {
+        throw toFriendlyProviderError('openai', 'OpenAI', res.status, errText);
+      }
+    }
+
+    if (usedNonStreamingFallback || !res.body) {
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
+      const text = json.choices?.[0]?.message?.content || '';
+      const reasoning = json.choices?.[0]?.message?.reasoning_content || '';
+      if (reasoning) yield { type: 'reasoning', text: reasoning };
+      if (text) yield { type: 'token', text };
+      yield {
+        type: 'done',
+        promptTokens: json.usage?.prompt_tokens,
+        completionTokens: json.usage?.completion_tokens,
+        usedNonStreamingFallback,
+      };
+      return;
+    }
+
+    let promptTokens: number | undefined;
+    let completionTokens: number | undefined;
+
+    for await (const { data } of iterateSseStream(res.body)) {
+      if (data === '[DONE]') continue;
+      let parsed: {
+        error?: { message?: string };
+        choices?: Array<{
+          delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+        }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      try {
+        parsed = JSON.parse(data) as typeof parsed;
+      } catch {
+        continue;
+      }
+
       if (parsed.error?.message) {
         throw new ProviderFriendlyError(
-          'OpenAI could not complete that message with the selected model.',
+          'This model is not available for your key. Pick another model.',
           { code: 'OPENAI_STREAM_ERROR', providerId: 'openai', statusCode: 400 }
         );
       }
+
       const delta = parsed.choices?.[0]?.delta;
-      if (delta?.reasoning_content) {
-        fullReasoning += delta.reasoning_content;
-        opts.onReasoning?.(delta.reasoning_content);
+      const reasoningChunk = delta?.reasoning_content || delta?.reasoning;
+      if (reasoningChunk) {
+        yield { type: 'reasoning', text: reasoningChunk };
       }
       if (delta?.content) {
-        fullText += delta.content;
-        opts.onText(delta.content);
+        yield { type: 'token', text: delta.content };
       }
       if (parsed.usage?.prompt_tokens) promptTokens = parsed.usage.prompt_tokens;
       if (parsed.usage?.completion_tokens) completionTokens = parsed.usage.completion_tokens;
-    } catch (err) {
-      if (err instanceof ProviderFriendlyError) throw err;
     }
-  });
 
-  return {
-    fullText,
-    fullReasoning: fullReasoning || undefined,
-    promptTokens,
-    completionTokens,
-    usedNonStreamingFallback,
-  };
+    yield {
+      type: 'done',
+      promptTokens,
+      completionTokens,
+      usedNonStreamingFallback,
+    };
+  } catch (err) {
+    if (err instanceof ProviderFriendlyError) throw err;
+    if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+    throw toFriendlyNetworkError('openai');
+  } finally {
+    upstream.cleanup();
+  }
+}
+
+export function streamOpenAiChat(opts: StreamChatOptions): Promise<AdapterStreamResult> {
+  return runStreamWithCallbacks(streamOpenAiEvents(opts.messages, opts.modelId, opts), opts);
 }
 
 export async function generateOpenAiImage(opts: {
@@ -203,15 +250,20 @@ export async function generateOpenAiImage(opts: {
     body.response_format = 'b64_json';
   }
 
-  const res = await fetch(`${getOpenAiBaseUrl()}/images/generations`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${opts.apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(90_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getOpenAiBaseUrl()}/images/generations`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${opts.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(90_000),
+    });
+  } catch {
+    throw toFriendlyNetworkError('openai');
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

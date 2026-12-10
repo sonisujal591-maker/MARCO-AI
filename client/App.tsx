@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isChatCapableModel } from '../shared/modelClassifier';
 import type {
   AuthStatus,
+  BillingStatusResponse,
   Conversation,
   GuestConfig,
   IntegrationKeyStatus,
@@ -11,8 +13,10 @@ import type {
   ProviderSummary,
 } from '../shared/types';
 import { AdminPanelView } from './components/AdminPanelView';
+import { BillingSuccessView } from './components/BillingSuccessView';
 import { ChatView } from './components/ChatView';
 import { LoginView } from './components/LoginView';
+import { PricingView } from './components/PricingView';
 import { ProjectsModal } from './components/ProjectsModal';
 import { PromptLibraryModal } from './components/PromptLibraryModal';
 import { SettingsView } from './components/SettingsView';
@@ -20,6 +24,7 @@ import { SharedView } from './components/SharedView';
 import { Sidebar } from './components/Sidebar';
 import {
   deleteConversation,
+  fetchBillingMe,
   fetchConversations,
   fetchModelsAndSettings,
   fetchProjects,
@@ -77,34 +82,67 @@ const FALLBACK_SETTINGS: MarcoSettings = {
   },
 };
 
+function pickDefaultChatModel(
+  settings: MarcoSettings,
+  providers: ProviderSummary[]
+): { providerId: LlmProviderId; modelId: string } {
+  const connectedModels = providers.flatMap((p) =>
+    p.connected ? p.models.filter(isChatCapableModel) : []
+  );
+  const preferredAvailable = connectedModels.find(
+    (m) => m.providerId === settings.defaultProvider && m.id === settings.defaultModel
+  );
+  if (preferredAvailable) {
+    return { providerId: preferredAvailable.providerId, modelId: preferredAvailable.id };
+  }
+  const openAiMini = connectedModels.find(
+    (m) => m.providerId === 'openai' && m.id === 'gpt-4o-mini'
+  );
+  if (openAiMini) {
+    return { providerId: openAiMini.providerId, modelId: openAiMini.id };
+  }
+  const picked = connectedModels[0];
+  if (picked) {
+    return { providerId: picked.providerId, modelId: picked.id };
+  }
+  return {
+    providerId: settings.defaultProvider,
+    modelId: settings.defaultProvider === 'openai' ? 'gpt-4o-mini' : settings.defaultModel,
+  };
+}
+
 function createBlankConversation(
   settings: MarcoSettings,
   providers: ProviderSummary[],
   projectId: string | null
 ): Conversation {
-  const connectedModels = providers.flatMap((p) => (p.connected ? p.models : []));
-  const preferredAvailable = connectedModels.find(
-    (m) => m.providerId === settings.defaultProvider && m.id === settings.defaultModel
-  );
-  const picked = preferredAvailable || connectedModels[0];
+  const picked = pickDefaultChatModel(settings, providers);
 
   const now = new Date().toISOString();
   return {
     id: `chat-${crypto.randomUUID()}`,
     title: 'New chat',
     projectId,
-    providerId: picked?.providerId || settings.defaultProvider,
-    modelId: picked?.id || settings.defaultModel,
+    providerId: picked.providerId,
+    modelId: picked.modelId,
     messages: [],
     createdAt: now,
     updatedAt: now,
   };
 }
 
+type AppView = 'chat' | 'settings' | 'admin' | 'pricing' | 'billing_success';
+
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
   const [showSignInModal, setShowSignInModal] = useState(false);
-  const [view, setView] = useState<'chat' | 'settings' | 'admin'>('chat');
+  const [view, setView] = useState<AppView>(() => {
+    const pathname = window.location.pathname;
+    if (pathname === '/billing/success') return 'billing_success';
+    if (pathname === '/pricing') return 'pricing';
+    return 'chat';
+  });
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [serverGuestProviders, setServerGuestProviders] = useState<ProviderSummary[]>([]);
   const [keys, setKeys] = useState<IntegrationKeyStatus[]>([]);
@@ -134,9 +172,24 @@ export default function App() {
     document.documentElement.classList.toggle('dark', settings.theme === 'dark');
   }, [settings.theme]);
 
+  const refreshBilling = useCallback(async (): Promise<BillingStatusResponse | null> => {
+    if (!isAuthenticated) {
+      setBilling(null);
+      return null;
+    }
+    try {
+      const next = await fetchBillingMe();
+      setBilling(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, [isAuthenticated]);
+
   const loadGuestWorkspace = useCallback(
     async (cfg: GuestConfig, currentByok: GuestByokStore = loadGuestByokStore()) => {
       setGuestByokStore(currentByok);
+      setBilling(null);
       setProjects([]);
       setPrompts([]);
       setActiveProjectId(null);
@@ -174,11 +227,12 @@ export default function App() {
   );
 
   const loadWorkspaceData = useCallback(async (userId: string) => {
-    const [bundle, convRes, projRes, promptRes] = await Promise.all([
+    const [bundle, convRes, projRes, promptRes, billingRes] = await Promise.all([
       fetchSettingsBundle(),
       fetchConversations(),
       fetchProjects(),
       fetchPromptTemplates(),
+      fetchBillingMe().catch(() => null),
     ]);
 
     setSettings(bundle.settings);
@@ -186,6 +240,7 @@ export default function App() {
     setKeys(bundle.keys);
     setProjects(projRes.projects);
     setPrompts(promptRes.prompts);
+    setBilling(billingRes);
 
     const list = convRes.conversations;
     if (list.length === 0) {
@@ -208,6 +263,7 @@ export default function App() {
   useEffect(() => {
     setOnSessionExpired(() => {
       setClientSessionActive(false);
+      setBilling(null);
       const fallbackCfg = guestConfigRef.current;
       setAuthStatus((prev) => ({
         authenticated: false,
@@ -278,11 +334,32 @@ export default function App() {
     [isAuthenticated]
   );
 
+  const navigateView = useCallback((nextView: AppView) => {
+    setView(nextView);
+    if (nextView === 'pricing') {
+      if (window.location.pathname !== '/pricing') {
+        window.history.replaceState({}, '', '/pricing');
+      }
+    } else if (nextView !== 'billing_success' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
+    }
+  }, []);
+
   const handleNewChat = () => {
     const fresh = createBlankConversation(settings, providers, activeProjectId);
     setConversations((prev) => [fresh, ...prev]);
     setActiveConversationId(fresh.id);
-    setView('chat');
+    navigateView('chat');
+  };
+
+  const handleReturnHome = () => {
+    const existingEmpty = conversations.find((c) => c.messages.length === 0);
+    if (existingEmpty) {
+      setActiveConversationId(existingEmpty.id);
+      navigateView('chat');
+    } else {
+      handleNewChat();
+    }
   };
 
   const handleRenameConversation = (id: string, title: string) => {
@@ -360,15 +437,23 @@ export default function App() {
     setProviders(mergedProviders);
     setKeys(buildGuestKeyStatuses(mergedProviders, guestConfig, nextStore));
 
-    // Automatically select newly verified provider when current chat has no connected provider
+    // Automatically select newly verified chat-capable model when current chat has no connected provider
     const currentProvConnected = mergedProviders.some(
-      (p) => p.id === activeConversation.providerId && p.connected && p.models.length > 0
+      (p) =>
+        p.id === activeConversation.providerId &&
+        p.connected &&
+        p.models.some(isChatCapableModel)
     );
-    if (!currentProvConnected && summary.models.length > 0) {
+    const chatModels = summary.models.filter(isChatCapableModel);
+    if (!currentProvConnected && chatModels.length > 0) {
+      const preferred =
+        providerId === 'openai'
+          ? chatModels.find((m) => m.id === 'gpt-4o-mini') || chatModels[0]
+          : chatModels[0];
       handleUpdateConversation({
         ...activeConversation,
         providerId,
-        modelId: summary.models[0].id,
+        modelId: preferred.id,
       });
     }
   };
@@ -384,6 +469,7 @@ export default function App() {
   const handleLogout = async () => {
     await logoutWorkspace().catch(() => undefined);
     setClientSessionActive(false);
+    setBilling(null);
     const cfg = authStatus?.guestConfig ?? DEFAULT_GUEST_CONFIG;
     setAuthStatus((prev) => ({
       authenticated: false,
@@ -393,7 +479,7 @@ export default function App() {
       user: null,
       expiresAt: null,
     }));
-    setView('chat');
+    navigateView('chat');
     await loadGuestWorkspace(cfg);
   };
 
@@ -423,6 +509,7 @@ export default function App() {
     <div className="h-screen w-full flex overflow-hidden bg-[#F9F6F2] dark:bg-[#11100E] text-stone-900 dark:text-[#F5EFE6]">
       <Sidebar
         currentUser={currentUser}
+        billing={billing}
         conversations={conversations}
         activeConversationId={activeConversation.id}
         projects={projects}
@@ -433,7 +520,7 @@ export default function App() {
         onCloseMobile={() => setOpenMobileSidebar(false)}
         onSelectConversation={(id) => {
           setActiveConversationId(id);
-          setView('chat');
+          navigateView('chat');
         }}
         onNewChat={handleNewChat}
         onRenameConversation={handleRenameConversation}
@@ -442,8 +529,9 @@ export default function App() {
         onSelectProject={(id) => setActiveProjectId(id)}
         onOpenProjects={() => setShowProjectsModal(true)}
         onOpenPrompts={() => setShowPromptsModal(true)}
-        onOpenSettings={() => setView('settings')}
-        onOpenAdmin={() => setView('admin')}
+        onOpenPricing={() => navigateView('pricing')}
+        onOpenSettings={() => navigateView('settings')}
+        onOpenAdmin={() => navigateView('admin')}
         onOpenSignIn={() => setShowSignInModal(true)}
         onToggleTheme={handleToggleTheme}
         onToggleLanguage={handleToggleLanguage}
@@ -451,24 +539,73 @@ export default function App() {
       />
 
       {view === 'admin' && currentUser?.role === 'admin' ? (
-        <AdminPanelView currentUser={currentUser} onClose={() => setView('chat')} />
+        <AdminPanelView
+          currentUser={currentUser}
+          language={settings.language}
+          onClose={() => navigateView('chat')}
+          onBillingUpdated={() => {
+            refreshBilling().catch(() => undefined);
+          }}
+        />
+      ) : view === 'pricing' ? (
+        <PricingView
+          currentUser={currentUser}
+          billing={billing}
+          language={settings.language}
+          onClose={() => navigateView('chat')}
+          onOpenSignIn={() => setShowSignInModal(true)}
+        />
+      ) : view === 'billing_success' ? (
+        <BillingSuccessView
+          currentUser={currentUser}
+          billing={billing}
+          language={settings.language}
+          onRefreshBilling={refreshBilling}
+          onOpenSignIn={() => setShowSignInModal(true)}
+          onGoChat={() => navigateView('chat')}
+          onGoSettings={() => navigateView('settings')}
+        />
       ) : view === 'settings' ? (
         <SettingsView
           currentUser={currentUser}
+          billing={billing}
+          language={settings.language}
           sharedKeysEnabled={authStatus.sharedKeysEnabled}
           guestConfig={guestConfig}
           settings={settings}
           providers={providers}
           keys={keys}
-          onClose={() => setView('chat')}
+          onClose={() => navigateView('chat')}
           onOpenSignIn={() => setShowSignInModal(true)}
+          onOpenPricing={() => navigateView('pricing')}
           onSettingsUpdated={(next) => {
             setSettings(next);
             if (!currentUser) {
               saveGuestSettings(next);
             }
           }}
-          onProvidersUpdated={(next) => setProviders(next)}
+          onProvidersUpdated={(next) => {
+            setProviders(next);
+            const currentProvConnected = next.some(
+              (p) =>
+                p.id === activeConversation.providerId &&
+                p.connected &&
+                p.models.some(isChatCapableModel)
+            );
+            if (!currentProvConnected && activeConversation.messages.length === 0) {
+              const picked = pickDefaultChatModel(settings, next);
+              if (
+                picked.providerId !== activeConversation.providerId ||
+                picked.modelId !== activeConversation.modelId
+              ) {
+                handleUpdateConversation({
+                  ...activeConversation,
+                  providerId: picked.providerId,
+                  modelId: picked.modelId,
+                });
+              }
+            }
+          }}
           onKeysUpdated={(next) => setKeys(next)}
           onSaveGuestByok={handleSaveGuestByok}
           onRemoveGuestByok={handleRemoveGuestByok}
@@ -476,6 +613,7 @@ export default function App() {
       ) : (
         <ChatView
           currentUser={currentUser}
+          billing={billing}
           guestConfig={guestConfig}
           guestByokKeys={guestByokStore.keys}
           conversation={activeConversation}
@@ -496,7 +634,12 @@ export default function App() {
               setProviders(mergeGuestProviders(res.providers, guestConfig, guestByokStore));
             }
           }}
-          onOpenSettings={() => setView('settings')}
+          onRefreshBilling={() => {
+            refreshBilling().catch(() => undefined);
+          }}
+          onReturnHome={handleReturnHome}
+          onOpenPricing={() => navigateView('pricing')}
+          onOpenSettings={() => navigateView('settings')}
           onOpenSignIn={() => setShowSignInModal(true)}
           onOpenMobileMenu={() => setOpenMobileSidebar(true)}
         />

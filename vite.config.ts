@@ -9,17 +9,26 @@ export default defineConfig(() => {
     plugins: [
       react(),
       tailwindcss(),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
+      // Copies client/public/* (such as logo.png, logo@2x.png, favicon.png) into public/ and dist/,
+      // and preserves src/assets copying into dist/.
       {
-        name: 'copy-unbundled-src-assets',
-        apply: 'build',
+        name: 'sync-client-public-assets',
+        buildStart(): void {
+          const clientPublic = path.resolve(__dirname, 'client/public');
+          const rootPublic = path.resolve(__dirname, 'public');
+          if (fs.existsSync(clientPublic)) {
+            fs.cpSync(clientPublic, rootPublic, {recursive: true, force: true});
+          }
+        },
         closeBundle(error?: Error): void {
           if (error) {
             return;
           }
           const distDir = path.resolve(__dirname, 'dist');
+          const clientPublic = path.resolve(__dirname, 'client/public');
+          if (fs.existsSync(distDir) && fs.existsSync(clientPublic)) {
+            fs.cpSync(clientPublic, distDir, {recursive: true, force: true});
+          }
           const srcAssets = path.resolve(__dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {

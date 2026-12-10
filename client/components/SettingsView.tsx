@@ -2,24 +2,32 @@ import React, { useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
+  CreditCard,
+  ExternalLink,
   KeyRound,
   Lock,
   RefreshCw,
   Shield,
   Sliders,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
+import { UI_STRINGS } from '../../shared/i18n';
 import type {
+  BillingStatusResponse,
   GuestConfig,
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
   MarcoSettings,
   ProviderSummary,
+  UiLanguage,
   UserPublic,
 } from '../../shared/types';
 import {
   changeOwnPassword,
+  createBillingCheckout,
+  createBillingPortal,
   removeIntegrationKey,
   syncModels,
   updateSettings,
@@ -30,6 +38,8 @@ import { ProviderLogo } from './ProviderLogo';
 
 interface SettingsViewProps {
   currentUser: UserPublic | null;
+  billing: BillingStatusResponse | null;
+  language: UiLanguage;
   sharedKeysEnabled: boolean;
   guestConfig: GuestConfig;
   settings: MarcoSettings;
@@ -37,6 +47,7 @@ interface SettingsViewProps {
   keys: IntegrationKeyStatus[];
   onClose: () => void;
   onOpenSignIn: () => void;
+  onOpenPricing: () => void;
   onSettingsUpdated: (next: MarcoSettings) => void;
   onProvidersUpdated: (next: ProviderSummary[]) => void;
   onKeysUpdated: (next: IntegrationKeyStatus[]) => void;
@@ -46,6 +57,8 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   currentUser,
+  billing,
+  language,
   sharedKeysEnabled,
   guestConfig,
   settings,
@@ -53,12 +66,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   keys,
   onClose,
   onOpenSignIn,
+  onOpenPricing,
   onSettingsUpdated,
   onProvidersUpdated,
   onKeysUpdated,
   onSaveGuestByok,
   onRemoveGuestByok,
 }) => {
+  const strings = UI_STRINGS[language];
   const [draft, setDraft] = useState<MarcoSettings>(settings);
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
   const [saveAsShared, setSaveAsShared] = useState<Record<string, boolean>>({});
@@ -68,6 +83,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [savingSettings, setSavingSettings] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
+  const [billingBusy, setBillingBusy] = useState<'checkout' | 'portal' | null>(null);
+  const [billingError, setBillingError] = useState<string | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -79,6 +96,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const isAdmin = currentUser?.role === 'admin';
   const isGuest = !currentUser;
   const isGuestByok = isGuest && guestConfig.mode === 'byok';
+
+  const handleOpenCheckout = async () => {
+    setBillingError(null);
+    setBillingBusy('checkout');
+    try {
+      const res = await createBillingCheckout();
+      window.location.assign(res.url);
+    } catch (err) {
+      setBillingError(err instanceof Error ? err.message : 'Unable to start checkout right now.');
+      setBillingBusy(null);
+    }
+  };
+
+  const handleOpenPortal = async () => {
+    setBillingError(null);
+    setBillingBusy('portal');
+    try {
+      const res = await createBillingPortal();
+      window.location.assign(res.url);
+    } catch (err) {
+      setBillingError(err instanceof Error ? err.message : 'Unable to open billing portal.');
+      setBillingBusy(null);
+    }
+  };
 
   const handleVerifyKey = async (id: IntegrationKeyId) => {
     const rawKey = (keyInputs[id] || '').trim();
@@ -429,6 +470,130 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               : 'Keys never reach the browser. Each signed-in user maintains their own private encrypted keys.'}
           </span>
         </div>
+
+        {/* Billing & Subscription */}
+        {isGuest ? (
+          <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <CreditCard className="w-4 h-4 text-[#E07A5F]" />
+                <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
+                  {strings.billingTitle}
+                </h3>
+              </div>
+              <p className="text-xs text-stone-500 dark:text-stone-400">{strings.billingSubtitle}</p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenPricing}
+                className="rounded-xl border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] px-3.5 py-2 text-xs font-medium text-stone-700 dark:text-stone-200 cursor-pointer"
+              >
+                {strings.plansAndPricing}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenSignIn}
+                className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-4 py-2 text-xs font-medium text-white cursor-pointer"
+              >
+                Sign in
+              </button>
+            </div>
+          </section>
+        ) : (
+          <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <CreditCard className="w-4 h-4 text-[#E07A5F]" />
+                  <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
+                    {strings.billingTitle}
+                  </h3>
+                </div>
+                <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
+                  {strings.billingSubtitle}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onOpenPricing}
+                  className="rounded-xl border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 cursor-pointer"
+                >
+                  {strings.plansAndPricing}
+                </button>
+                {billing?.hasStripeCustomer && (
+                  <button
+                    type="button"
+                    onClick={handleOpenPortal}
+                    disabled={billingBusy === 'portal'}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#E07A5F] text-[#c85d41] dark:text-[#f29f88] hover:bg-[#E07A5F]/10 px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+                  >
+                    <span>
+                      {billingBusy === 'portal' ? 'Opening...' : strings.manageSubscription}
+                    </span>
+                    <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
+                {billing?.plan !== 'pro' && (
+                  <button
+                    type="button"
+                    onClick={handleOpenCheckout}
+                    disabled={billingBusy === 'checkout'}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {billingBusy === 'checkout' ? 'Redirecting...' : strings.upgradeToPro}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {billing && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3">
+                  <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                    {strings.currentPlan}
+                  </div>
+                  <div className="mt-1 flex items-center gap-2 font-semibold text-stone-900 dark:text-[#F5EFE6] uppercase">
+                    <span>{billing.plan}</span>
+                    <span className="rounded bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] px-1.5 py-0.5 text-[10px]">
+                      {billing.status}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3">
+                  <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                    {strings.renewalDate}
+                  </div>
+                  <div className="mt-1 font-medium text-stone-900 dark:text-[#F5EFE6]">
+                    {billing.currentPeriodEnd
+                      ? new Date(billing.currentPeriodEnd).toLocaleDateString()
+                      : billing.manualGrantReason
+                      ? `Admin granted (${billing.manualGrantReason})`
+                      : '—'}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3">
+                  <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                    {strings.usageToday}
+                  </div>
+                  <div className="mt-1 font-mono-code tabular-nums font-semibold text-stone-900 dark:text-[#F5EFE6]">
+                    {billing.usageToday} / {billing.dailyLimit} {strings.messagesLabel}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {billingError && (
+              <p className="text-xs text-red-600 dark:text-red-400">{billingError}</p>
+            )}
+          </section>
+        )}
 
         {isGuest && guestConfig.mode === 'none'
           ? renderSignInToUseCard(

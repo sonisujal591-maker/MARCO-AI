@@ -84,6 +84,11 @@ export const adminUpdateUserSchema = z.object({
   disabled: z.boolean(),
 });
 
+export const adminGrantProSchema = z.object({
+  reason: z.string().trim().min(3, 'Enter a reason (at least 3 characters).').max(300),
+  revoke: z.boolean().optional(),
+});
+
 export const verifyKeySchema = z.object({
   providerId: integrationKeySchema,
   apiKey: z.string().trim().min(8, 'API key is too short').max(512),

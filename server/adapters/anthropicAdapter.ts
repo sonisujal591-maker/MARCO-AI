@@ -1,14 +1,20 @@
 import { classifyModel } from '../../shared/modelClassifier';
 import type { ClassifiedModel } from '../../shared/types';
 import {
+  type AdapterStreamEvent,
   type AdapterStreamResult,
   buildAttachmentTextContext,
-  consumeSseStream,
+  createUpstreamTimeoutSignal,
   isNonStreamingErrorMessage,
+  iterateSseStream,
   type ModelDiscoveryResult,
   parseDataUrlImage,
+  type ProviderChatInputMessage,
   ProviderFriendlyError,
+  type ProviderStreamOptions,
+  runStreamWithCallbacks,
   type StreamChatOptions,
+  toFriendlyNetworkError,
   toFriendlyProviderError,
 } from './types';
 
@@ -22,13 +28,19 @@ export async function discoverAnthropicModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined
 ): Promise<ModelDiscoveryResult> {
-  const res = await fetch(`${getAnthropicBaseUrl()}/models?limit=100`, {
-    headers: {
-      'x-api-key': apiKey,
-      'anthropic-version': ANTHROPIC_VERSION,
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${getAnthropicBaseUrl()}/models?limit=100`, {
+      headers: {
+        'x-api-key': apiKey,
+        'anthropic-version': ANTHROPIC_VERSION,
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw toFriendlyNetworkError('anthropic');
+  }
+
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, body);
@@ -56,8 +68,8 @@ export async function discoverAnthropicModels(
   return { models, hiddenModels };
 }
 
-function buildAnthropicMessages(opts: StreamChatOptions) {
-  return opts.messages.map((m) => {
+function buildAnthropicMessages(messagesInput: ProviderChatInputMessage[]) {
+  return messagesInput.map((m) => {
     const textCtx = buildAttachmentTextContext(m.attachments);
     const images = (m.attachments || []).filter((a) => a.kind === 'image' && a.imageDataUrl);
     if (m.role === 'user' && images.length > 0) {
@@ -82,99 +94,120 @@ function buildAnthropicMessages(opts: StreamChatOptions) {
   });
 }
 
-export async function streamAnthropicChat(opts: StreamChatOptions): Promise<AdapterStreamResult> {
+export async function* streamAnthropicEvents(
+  messagesInput: ProviderChatInputMessage[],
+  model: string,
+  options: ProviderStreamOptions
+): AsyncGenerator<AdapterStreamEvent> {
   const endpoint = `${getAnthropicBaseUrl()}/messages`;
-  const messages = buildAnthropicMessages(opts);
-  const supportsThinking = /(claude-3-7|claude-sonnet-4|claude-opus-4)/i.test(opts.modelId);
+  const messages = buildAnthropicMessages(messagesInput);
+  const supportsThinking = /(claude-3-7|claude-sonnet-4|claude-opus-4)/i.test(model);
+  const upstream = createUpstreamTimeoutSignal(options.signal, 55_000);
 
   const attemptRequest = async (stream: boolean) => {
     const body: Record<string, unknown> = {
-      model: opts.modelId,
+      model,
       messages,
-      max_tokens: opts.maxTokens,
+      max_tokens: options.maxTokens,
       stream,
     };
-    if (opts.systemPrompt?.trim()) {
-      body.system = opts.systemPrompt.trim();
+    if (options.systemPrompt?.trim()) {
+      body.system = options.systemPrompt.trim();
     }
-    if (supportsThinking && opts.maxTokens >= 2048) {
-      body.thinking = { type: 'enabled', budget_tokens: Math.min(1024, Math.floor(opts.maxTokens / 2)) };
+    if (supportsThinking && options.maxTokens >= 2048) {
+      body.thinking = {
+        type: 'enabled',
+        budget_tokens: Math.min(1024, Math.floor(options.maxTokens / 2)),
+      };
     } else {
-      body.temperature = Math.min(1, opts.temperature);
-      body.top_p = opts.topP;
+      body.temperature = Math.min(1, options.temperature);
+      body.top_p = options.topP;
     }
 
     return fetch(endpoint, {
       method: 'POST',
       headers: {
-        'x-api-key': opts.apiKey,
+        'x-api-key': options.apiKey,
         'anthropic-version': ANTHROPIC_VERSION,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
-      signal: opts.signal,
+      signal: upstream.signal,
     });
   };
 
-  let res = await attemptRequest(true);
-  let usedNonStreamingFallback = false;
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    if (isNonStreamingErrorMessage(errText)) {
-      usedNonStreamingFallback = true;
-      res = await attemptRequest(false);
-      if (!res.ok) {
-        const retryErr = await res.text().catch(() => '');
-        throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, retryErr);
-      }
-    } else {
-      throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, errText);
-    }
-  }
-
-  if (usedNonStreamingFallback || !res.body) {
-    const json = (await res.json()) as {
-      content?: Array<{ type: string; text?: string; thinking?: string }>;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
-    let fullText = '';
-    let fullReasoning = '';
-    for (const block of json.content || []) {
-      if (block.type === 'thinking' && block.thinking) {
-        fullReasoning += block.thinking;
-        opts.onReasoning?.(block.thinking);
-      } else if (block.type === 'text' && block.text) {
-        fullText += block.text;
-        opts.onText(block.text);
-      }
-    }
-    return {
-      fullText,
-      fullReasoning: fullReasoning || undefined,
-      promptTokens: json.usage?.input_tokens,
-      completionTokens: json.usage?.output_tokens,
-      usedNonStreamingFallback,
-    };
-  }
-
-  let fullText = '';
-  let fullReasoning = '';
-  let promptTokens: number | undefined;
-  let completionTokens: number | undefined;
-
-  await consumeSseStream(res.body, (_event, data) => {
+  try {
+    let res: Response;
     try {
-      const parsed = JSON.parse(data) as {
+      res = await attemptRequest(true);
+    } catch (err) {
+      if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+      throw toFriendlyNetworkError('anthropic');
+    }
+
+    let usedNonStreamingFallback = false;
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      if (isNonStreamingErrorMessage(errText)) {
+        usedNonStreamingFallback = true;
+        try {
+          res = await attemptRequest(false);
+        } catch (err) {
+          if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+          throw toFriendlyNetworkError('anthropic');
+        }
+        if (!res.ok) {
+          const retryErr = await res.text().catch(() => '');
+          throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, retryErr);
+        }
+      } else {
+        throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, errText);
+      }
+    }
+
+    if (usedNonStreamingFallback || !res.body) {
+      const json = (await res.json()) as {
+        content?: Array<{ type: string; text?: string; thinking?: string }>;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+      for (const block of json.content || []) {
+        if (block.type === 'thinking' && block.thinking) {
+          yield { type: 'reasoning', text: block.thinking };
+        } else if (block.type === 'text' && block.text) {
+          yield { type: 'token', text: block.text };
+        }
+      }
+      yield {
+        type: 'done',
+        promptTokens: json.usage?.input_tokens,
+        completionTokens: json.usage?.output_tokens,
+        usedNonStreamingFallback,
+      };
+      return;
+    }
+
+    let promptTokens: number | undefined;
+    let completionTokens: number | undefined;
+
+    for await (const { data } of iterateSseStream(res.body)) {
+      if (data === '[DONE]') continue;
+      let parsed: {
         type?: string;
         error?: { message?: string };
         message?: { usage?: { input_tokens?: number } };
         usage?: { output_tokens?: number };
         delta?: { type?: string; text?: string; thinking?: string };
       };
+      try {
+        parsed = JSON.parse(data) as typeof parsed;
+      } catch {
+        continue;
+      }
+
       if (parsed.type === 'error') {
         throw new ProviderFriendlyError(
-          'Anthropic could not complete that message with the selected model.',
+          'This model could not process that request. Try switching models or shortening your prompt.',
           { code: 'ANTHROPIC_STREAM_ERROR', providerId: 'anthropic', statusCode: 400 }
         );
       }
@@ -186,23 +219,28 @@ export async function streamAnthropicChat(opts: StreamChatOptions): Promise<Adap
       }
       if (parsed.type === 'content_block_delta' && parsed.delta) {
         if (parsed.delta.type === 'thinking_delta' && parsed.delta.thinking) {
-          fullReasoning += parsed.delta.thinking;
-          opts.onReasoning?.(parsed.delta.thinking);
+          yield { type: 'reasoning', text: parsed.delta.thinking };
         } else if (parsed.delta.type === 'text_delta' && parsed.delta.text) {
-          fullText += parsed.delta.text;
-          opts.onText(parsed.delta.text);
+          yield { type: 'token', text: parsed.delta.text };
         }
       }
-    } catch (err) {
-      if (err instanceof ProviderFriendlyError) throw err;
     }
-  });
 
-  return {
-    fullText,
-    fullReasoning: fullReasoning || undefined,
-    promptTokens,
-    completionTokens,
-    usedNonStreamingFallback,
-  };
+    yield {
+      type: 'done',
+      promptTokens,
+      completionTokens,
+      usedNonStreamingFallback,
+    };
+  } catch (err) {
+    if (err instanceof ProviderFriendlyError) throw err;
+    if (options.signal?.aborted && !upstream.didTimeout()) throw err;
+    throw toFriendlyNetworkError('anthropic');
+  } finally {
+    upstream.cleanup();
+  }
+}
+
+export function streamAnthropicChat(opts: StreamChatOptions): Promise<AdapterStreamResult> {
+  return runStreamWithCallbacks(streamAnthropicEvents(opts.messages, opts.modelId, opts), opts);
 }

@@ -127,19 +127,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
         </button>
 
         <div className="relative z-10">
-          <div className="flex items-center gap-3 mb-5">
-            <MarcoLogo size={36} />
-            <div>
-              <h1
-                id="marco-signin-title"
-                className="font-serif-display text-xl font-medium tracking-tight text-stone-900 dark:text-[#F5EFE6]"
-              >
-                MARCO AI
-              </h1>
-              <p className="text-xs text-stone-500 dark:text-[#A3927D]">
-                Save chats, keys, and projects across devices
-              </p>
-            </div>
+          <div className="flex flex-col items-center text-center mb-5">
+            <MarcoLogo variant="full" className="w-36 mb-2" />
+            <p id="marco-signin-title" className="text-xs text-stone-500 dark:text-[#A3927D]">
+              Save chats, keys, and projects across devices
+            </p>
           </div>
 
           <div className="mb-5">

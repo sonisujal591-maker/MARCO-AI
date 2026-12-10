@@ -86,7 +86,11 @@ const HIDDEN_MODEL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /(\btts\b|-tts|playai-tts|orpheus)/i, reason: 'Text-to-speech model' },
   { pattern: /transcribe/i, reason: 'Audio transcription model' },
   { pattern: /realtime/i, reason: 'Realtime audio websocket model' },
-  { pattern: /(rerank|aqa|babbage|davinci|robotics|computer-use|native-audio|sora|veo)/i, reason: 'Non-chat specialized model' },
+  { pattern: /(\baudio\b|-audio|audio-preview)/i, reason: 'Audio-only model' },
+  {
+    pattern: /(rerank|aqa|babbage|davinci|robotics|computer-use|sora|veo)/i,
+    reason: 'Non-chat specialized model',
+  },
 ];
 
 const IMAGE_GEN_PATTERN = /(dall-e|gpt-image|imagen|-image($|-)|flash-image|flash-lite-image)/i;
@@ -119,6 +123,10 @@ export function formatModelDisplayName(modelId: string): string {
   return modelId.replace(/^models\//, '').split('/').pop() || modelId;
 }
 
+export function isChatCapableModel(model: Pick<ClassifiedModel, 'capability'>): boolean {
+  return model.capability === 'chat' || model.capability === 'vision' || model.capability === 'reasoning';
+}
+
 /**
  * Classifies a provider model by capability (chat, vision, reasoning, image-gen, or hidden).
  */
@@ -145,7 +153,7 @@ export function classifyModel(
       supportsVision: false,
       supportsReasoning: false,
       hiddenReason: meta.runtimeHiddenReason,
-      contextWindow: meta.contextWindow,
+      contextWindow: meta?.contextWindow,
       ...pricing,
     };
   }
@@ -201,8 +209,8 @@ export function classifyModel(
     };
   }
 
-  // OpenAI non-chat legacy IDs
-  if (providerId === 'openai' && !/^(gpt-|o[134]|chatgpt-)/i.test(id)) {
+  // OpenAI: restrict chat models to IDs starting with "gpt-" or "o" (o1, o3, o4, etc.)
+  if (providerId === 'openai' && !/^(gpt-|o\d)/i.test(id)) {
     return {
       id,
       label,
@@ -211,7 +219,7 @@ export function classifyModel(
       supportsStreaming: false,
       supportsVision: false,
       supportsReasoning: false,
-      hiddenReason: 'Legacy / non-chat OpenAI model',
+      hiddenReason: 'Non-chat OpenAI model',
       contextWindow: meta?.contextWindow,
       ...pricing,
     };

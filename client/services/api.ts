@@ -2,6 +2,7 @@ import type {
   AllowedEmailEntry,
   AuditLogEntry,
   AuthStatus,
+  BillingStatusResponse,
   Conversation,
   GuestConfig,
   IntegrationKeyId,
@@ -191,6 +192,35 @@ export function fetchAdminAuditLogs(): Promise<{ logs: AuditLogEntry[] }> {
   return requestJson('/api/admin/audit-logs');
 }
 
+export function grantAdminUserPro(
+  id: string,
+  reason: string,
+  revoke = false
+): Promise<{ ok: boolean; user: UserPublic }> {
+  return requestJson(`/api/admin/users/${encodeURIComponent(id)}/grant-pro`, {
+    method: 'POST',
+    body: JSON.stringify({ reason, revoke }),
+  });
+}
+
+/* -------------------------------- Billing --------------------------------- */
+
+export function fetchBillingMe(): Promise<BillingStatusResponse> {
+  return requestJson<BillingStatusResponse>('/api/billing/me');
+}
+
+export function createBillingCheckout(): Promise<{ url: string }> {
+  return requestJson<{ url: string }>('/api/billing/checkout', {
+    method: 'POST',
+  });
+}
+
+export function createBillingPortal(): Promise<{ url: string }> {
+  return requestJson<{ url: string }>('/api/billing/portal', {
+    method: 'POST',
+  });
+}
+
 /* ----------------------------- Keys & Models ------------------------------ */
 
 export function fetchIntegrationKeys(): Promise<{ keys: IntegrationKeyStatus[] }> {
@@ -298,96 +328,171 @@ export interface StreamChatCompletion {
 export async function streamChatCompletion(
   params: StreamChatParams
 ): Promise<StreamChatCompletion> {
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'marco-ai',
-    },
-    body: JSON.stringify({
-      providerId: params.providerId,
-      modelId: params.modelId,
-      messages: params.messages,
-      temperature: params.temperature,
-      maxTokens: params.maxTokens,
-      topP: params.topP,
-      systemPrompt: params.systemPrompt,
-      useWebSearch: params.useWebSearch,
-      ...(params.byokKey ? { byokKey: params.byokKey } : {}),
-    }),
-    signal: params.signal,
-  });
+  const timeoutController = new AbortController();
+  let timedOut = false;
+  let receivedDoneOrError = false;
+  let receivedTokens = false;
 
-  if (res.status === 401) {
-    if (hasAuthenticatedSession) {
-      hasAuthenticatedSession = false;
-      unauthorizedHandler?.();
+  const onCallerAbort = () => timeoutController.abort();
+  if (params.signal) {
+    if (params.signal.aborted) {
+      timeoutController.abort();
+    } else {
+      params.signal.addEventListener('abort', onCallerAbort, { once: true });
     }
-    const errJson = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-    throw new ApiClientError(errJson.error || 'Sign in to use this feature.', {
-      status: 401,
-      code: errJson.code || 'SESSION_EXPIRED',
-    });
   }
 
-  if (!res.ok || !res.body) {
-    const errJson = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
-    throw new ApiClientError(errJson.error || 'Unable to start chat stream.', {
-      status: res.status,
-      code: errJson.code,
-      providerId: params.providerId,
-    });
-  }
+  const timeoutTimer = window.setTimeout(() => {
+    timedOut = true;
+    timeoutController.abort();
+  }, 60_000);
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder('utf-8');
-  let buffer = '';
-  let currentEvent = 'message';
-  let dataLines: string[] = [];
-  let completion: StreamChatCompletion = {
-    usedNonStreamingFallback: false,
-    responseTimeMs: 0,
-    sources: [],
-  };
-  let streamError: ApiClientError | null = null;
-
-  const processEvent = () => {
-    if (dataLines.length === 0) return;
-    const raw = dataLines.join('\n');
-    const eventName = currentEvent;
-    currentEvent = 'message';
-    dataLines = [];
-
+  try {
+    let res: Response;
     try {
-      const payload = JSON.parse(raw) as Record<string, unknown>;
-      if (eventName === 'chunk' && typeof payload.text === 'string') {
-        params.onChunk(payload.text);
-      } else if (eventName === 'reasoning' && typeof payload.text === 'string') {
-        params.onReasoning?.(payload.text);
-      } else if (eventName === 'sources' && Array.isArray(payload.sources)) {
-        const sources = payload.sources as SearchSource[];
-        completion.sources = sources;
-        params.onSources?.(sources);
-      } else if (eventName === 'done') {
-        completion = {
-          usedNonStreamingFallback: Boolean(payload.usedNonStreamingFallback),
-          promptTokens:
-            typeof payload.promptTokens === 'number' ? payload.promptTokens : undefined,
-          completionTokens:
-            typeof payload.completionTokens === 'number' ? payload.completionTokens : undefined,
-          responseTimeMs:
-            typeof payload.responseTimeMs === 'number' ? payload.responseTimeMs : 0,
-          sources: Array.isArray(payload.sources)
-            ? (payload.sources as SearchSource[])
-            : completion.sources,
-        };
-      } else if (eventName === 'error') {
-        streamError = new ApiClientError(
-          typeof payload.error === 'string'
-            ? payload.error
-            : 'This model is not available for chat. Pick another model.',
-          {
+      res = await fetch('/api/chat', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'marco-ai',
+        },
+        body: JSON.stringify({
+          providerId: params.providerId,
+          modelId: params.modelId,
+          messages: params.messages,
+          temperature: params.temperature,
+          maxTokens: params.maxTokens,
+          topP: params.topP,
+          systemPrompt: params.systemPrompt,
+          useWebSearch: params.useWebSearch,
+          ...(params.byokKey ? { byokKey: params.byokKey } : {}),
+        }),
+        signal: timeoutController.signal,
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new ApiClientError('Could not reach the provider. Retry in a moment.', {
+          status: 504,
+          code: 'STREAM_TIMEOUT',
+          providerId: params.providerId,
+        });
+      }
+      if (params.signal?.aborted) {
+        throw err;
+      }
+      throw new ApiClientError('Could not reach the provider. Retry in a moment.', {
+        status: 502,
+        code: 'NETWORK_ERROR',
+        providerId: params.providerId,
+      });
+    }
+
+    if (res.status === 401) {
+      if (hasAuthenticatedSession) {
+        hasAuthenticatedSession = false;
+        unauthorizedHandler?.();
+      }
+      const errJson = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        error?: string;
+        code?: string;
+      };
+      throw new ApiClientError(
+        errJson.message || errJson.error || 'Sign in to use this feature.',
+        {
+          status: 401,
+          code: errJson.code || 'SESSION_EXPIRED',
+        }
+      );
+    }
+
+    if (!res.ok || !res.body) {
+      const errJson = (await res.json().catch(() => ({}))) as {
+        message?: string;
+        error?: string;
+        code?: string;
+      };
+      throw new ApiClientError(
+        errJson.message || errJson.error || 'Could not reach the provider. Retry in a moment.',
+        {
+          status: res.status,
+          code: errJson.code,
+          providerId: params.providerId,
+        }
+      );
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let currentEvent = 'message';
+    let dataLines: string[] = [];
+    let completion: StreamChatCompletion = {
+      usedNonStreamingFallback: false,
+      responseTimeMs: 0,
+      sources: [],
+    };
+    let streamError: ApiClientError | null = null;
+
+    const processEvent = () => {
+      if (dataLines.length === 0) return;
+      const raw = dataLines.join('\n');
+      const eventName = currentEvent;
+      currentEvent = 'message';
+      dataLines = [];
+
+      try {
+        const payload = JSON.parse(raw) as Record<string, unknown>;
+        if ((eventName === 'token' || eventName === 'chunk') && typeof payload.text === 'string') {
+          receivedTokens = true;
+          params.onChunk(payload.text);
+        } else if (eventName === 'reasoning' && typeof payload.text === 'string') {
+          receivedTokens = true;
+          params.onReasoning?.(payload.text);
+        } else if (eventName === 'sources' && Array.isArray(payload.sources)) {
+          const sources = payload.sources as SearchSource[];
+          completion.sources = sources;
+          params.onSources?.(sources);
+        } else if (eventName === 'done') {
+          receivedDoneOrError = true;
+          const usage =
+            payload.usage && typeof payload.usage === 'object'
+              ? (payload.usage as { promptTokens?: number; completionTokens?: number })
+              : undefined;
+          completion = {
+            usedNonStreamingFallback: Boolean(payload.usedNonStreamingFallback),
+            promptTokens:
+              typeof usage?.promptTokens === 'number'
+                ? usage.promptTokens
+                : typeof payload.promptTokens === 'number'
+                ? payload.promptTokens
+                : undefined,
+            completionTokens:
+              typeof usage?.completionTokens === 'number'
+                ? usage.completionTokens
+                : typeof payload.completionTokens === 'number'
+                ? payload.completionTokens
+                : undefined,
+            responseTimeMs:
+              typeof payload.ms === 'number'
+                ? payload.ms
+                : typeof payload.responseTimeMs === 'number'
+                ? payload.responseTimeMs
+                : 0,
+            sources: Array.isArray(payload.sources)
+              ? (payload.sources as SearchSource[])
+              : completion.sources,
+          };
+        } else if (eventName === 'error') {
+          receivedDoneOrError = true;
+          const msg =
+            typeof payload.message === 'string'
+              ? payload.message
+              : typeof payload.error === 'string'
+              ? payload.error
+              : 'Could not reach the provider. Retry in a moment.';
+          streamError = new ApiClientError(msg, {
             status: 400,
             code: typeof payload.code === 'string' ? payload.code : 'CHAT_ERROR',
             providerId:
@@ -395,36 +500,71 @@ export async function streamChatCompletion(
                 ? (payload.providerId as LlmProviderId)
                 : params.providerId,
             modelHidden: Boolean(payload.modelHidden),
-          }
-        );
+          });
+        }
+      } catch {
+        // Ignore malformed SSE event chunk
       }
-    } catch {
-      // Ignore malformed SSE event chunk
-    }
-  };
+    };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let newlineIdx: number;
-    while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
-      buffer = buffer.slice(newlineIdx + 1);
-      if (line === '') {
-        processEvent();
-        if (streamError) throw streamError;
-      } else if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx: number;
+        while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
+          buffer = buffer.slice(newlineIdx + 1);
+          if (line === '') {
+            processEvent();
+            if (streamError) throw streamError;
+          } else if (line.startsWith('event:')) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
       }
+    } catch (err) {
+      if (err instanceof ApiClientError) throw err;
+      if (timedOut) {
+        throw new ApiClientError('Could not reach the provider. Retry in a moment.', {
+          status: 504,
+          code: 'STREAM_TIMEOUT',
+          providerId: params.providerId,
+        });
+      }
+      if (params.signal?.aborted) {
+        throw err;
+      }
+      throw new ApiClientError('Could not reach the provider. Retry in a moment.', {
+        status: 502,
+        code: 'STREAM_INTERRUPTED',
+        providerId: params.providerId,
+      });
+    } finally {
+      reader.releaseLock();
+    }
+
+    processEvent();
+    if (streamError) throw streamError;
+
+    if (!receivedDoneOrError && !receivedTokens && !params.signal?.aborted) {
+      throw new ApiClientError('Could not reach the provider. Retry in a moment.', {
+        status: 502,
+        code: 'EMPTY_STREAM',
+        providerId: params.providerId,
+      });
+    }
+
+    return completion;
+  } finally {
+    window.clearTimeout(timeoutTimer);
+    if (params.signal) {
+      params.signal.removeEventListener('abort', onCallerAbort);
     }
   }
-  processEvent();
-  if (streamError) throw streamError;
-
-  return completion;
 }
 
 /* ------------------------- Files, Images, Exports ------------------------- */

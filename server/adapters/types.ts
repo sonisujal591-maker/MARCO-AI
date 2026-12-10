@@ -6,15 +6,28 @@ export interface ProviderChatInputMessage {
   attachments?: UploadedFilePayload[];
 }
 
-export interface StreamChatOptions {
+export interface ProviderStreamOptions {
   apiKey: string;
-  modelId: string;
-  messages: ProviderChatInputMessage[];
   systemPrompt?: string;
   temperature: number;
   maxTokens: number;
   topP: number;
   signal?: AbortSignal;
+}
+
+export type AdapterStreamEvent =
+  | { type: 'token'; text: string }
+  | { type: 'reasoning'; text: string }
+  | {
+      type: 'done';
+      promptTokens?: number;
+      completionTokens?: number;
+      usedNonStreamingFallback: boolean;
+    };
+
+export interface StreamChatOptions extends ProviderStreamOptions {
+  modelId: string;
+  messages: ProviderChatInputMessage[];
   onText: (chunk: string) => void;
   onReasoning?: (chunk: string) => void;
 }
@@ -40,6 +53,11 @@ export interface ProviderAdapter {
     apiKey: string,
     getRuntimeHidden?: (modelId: string) => string | undefined
   ) => Promise<ModelDiscoveryResult>;
+  stream: (
+    messages: ProviderChatInputMessage[],
+    model: string,
+    options: ProviderStreamOptions
+  ) => AsyncIterable<AdapterStreamEvent>;
   streamChat: (opts: StreamChatOptions) => Promise<AdapterStreamResult>;
 }
 
@@ -96,20 +114,26 @@ export function isUnsupportedChatModelMessage(rawText: string): boolean {
 
 export function toFriendlyProviderError(
   providerId: LlmProviderId,
-  providerName: string,
+  _providerName: string,
   status: number,
   rawBody: string
 ): ProviderFriendlyError {
   if (status === 401 || status === 403) {
     return new ProviderFriendlyError(
-      `Your ${providerName} API key was rejected. Re-verify your key in Settings.`,
+      'API key is invalid or has no access. Check it in Settings.',
       { code: 'PROVIDER_AUTH_FAILED', providerId, statusCode: 401 }
     );
   }
   if (status === 429) {
     return new ProviderFriendlyError(
-      `${providerName} rate limit reached. Wait a moment or switch to another model.`,
+      'Rate limit or credit limit reached for this provider. Try another model or add credit.',
       { code: 'PROVIDER_RATE_LIMITED', providerId, statusCode: 429 }
+    );
+  }
+  if (status === 404) {
+    return new ProviderFriendlyError(
+      'This model is not available for your key. Pick another model.',
+      { code: 'MODEL_NOT_FOUND', providerId, statusCode: 404 }
     );
   }
   if (isUnsupportedChatModelMessage(rawBody)) {
@@ -134,62 +158,151 @@ export function toFriendlyProviderError(
       }
     );
   }
-  if (status === 404) {
-    return new ProviderFriendlyError(
-      `This model is not currently accessible on your ${providerName} account. Pick another model.`,
-      { code: 'MODEL_NOT_FOUND', providerId, statusCode: 404 }
-    );
-  }
   if (status === 400) {
     return new ProviderFriendlyError(
-      `${providerName} could not process that request with the selected model. Try switching models or shortening your prompt.`,
+      'This model could not process that request. Try switching models or shortening your prompt.',
       { code: 'PROVIDER_BAD_REQUEST', providerId, statusCode: 400 }
     );
   }
-  return new ProviderFriendlyError(
-    `${providerName} is temporarily unavailable. Please retry or switch models.`,
-    { code: 'PROVIDER_UNAVAILABLE', providerId, statusCode: 502 }
-  );
+  return new ProviderFriendlyError('Could not reach the provider. Retry in a moment.', {
+    code: 'PROVIDER_UNAVAILABLE',
+    providerId,
+    statusCode: 502,
+  });
 }
 
-export async function consumeSseStream(
-  body: ReadableStream<Uint8Array>,
-  onEvent: (eventName: string, data: string) => void
-): Promise<void> {
+export function toFriendlyNetworkError(providerId: LlmProviderId): ProviderFriendlyError {
+  return new ProviderFriendlyError('Could not reach the provider. Retry in a moment.', {
+    code: 'PROVIDER_NETWORK_ERROR',
+    providerId,
+    statusCode: 502,
+  });
+}
+
+export async function* iterateSseStream(
+  body: ReadableStream<Uint8Array>
+): AsyncGenerator<{ event: string; data: string }> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let currentEvent = 'message';
   let dataLines: string[] = [];
 
-  const flush = () => {
-    if (dataLines.length > 0) {
-      onEvent(currentEvent, dataLines.join('\n'));
-      currentEvent = 'message';
-      dataLines = [];
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIdx: number;
+      while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
+        const rawLine = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        const line = rawLine.replace(/\r$/, '');
+        if (line === '') {
+          if (dataLines.length > 0) {
+            const event = currentEvent;
+            const data = dataLines.join('\n');
+            currentEvent = 'message';
+            dataLines = [];
+            yield { event, data };
+          }
+          continue;
+        }
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
     }
-  };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let newlineIdx: number;
-    while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-      const rawLine = buffer.slice(0, newlineIdx);
-      buffer = buffer.slice(newlineIdx + 1);
-      const line = rawLine.replace(/\r$/, '');
-      if (line === '') {
-        flush();
-        continue;
-      }
-      if (line.startsWith(':')) continue;
-      if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart());
-      }
+    const tail = buffer.replace(/\r$/, '');
+    if (tail.startsWith('data:')) {
+      dataLines.push(tail.slice(5).trimStart());
+    }
+    if (dataLines.length > 0) {
+      yield { event: currentEvent, data: dataLines.join('\n') };
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function consumeSseStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (eventName: string, data: string) => void
+): Promise<void> {
+  for await (const item of iterateSseStream(body)) {
+    onEvent(item.event, item.data);
+  }
+}
+
+export async function runStreamWithCallbacks(
+  streamIterable: AsyncIterable<AdapterStreamEvent>,
+  opts: Pick<StreamChatOptions, 'onText' | 'onReasoning'>
+): Promise<AdapterStreamResult> {
+  let fullText = '';
+  let fullReasoning = '';
+  let promptTokens: number | undefined;
+  let completionTokens: number | undefined;
+  let usedNonStreamingFallback = false;
+
+  for await (const ev of streamIterable) {
+    if (ev.type === 'token') {
+      fullText += ev.text;
+      opts.onText(ev.text);
+    } else if (ev.type === 'reasoning') {
+      fullReasoning += ev.text;
+      opts.onReasoning?.(ev.text);
+    } else if (ev.type === 'done') {
+      promptTokens = ev.promptTokens;
+      completionTokens = ev.completionTokens;
+      usedNonStreamingFallback = ev.usedNonStreamingFallback;
     }
   }
-  flush();
+
+  return {
+    fullText,
+    fullReasoning: fullReasoning || undefined,
+    promptTokens,
+    completionTokens,
+    usedNonStreamingFallback,
+  };
+}
+
+export function createUpstreamTimeoutSignal(
+  clientSignal?: AbortSignal,
+  timeoutMs = 55_000
+): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onClientAbort = () => {
+    controller.abort();
+  };
+
+  if (clientSignal) {
+    if (clientSignal.aborted) {
+      controller.abort();
+    } else {
+      clientSignal.addEventListener('abort', onClientAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (clientSignal) {
+        clientSignal.removeEventListener('abort', onClientAbort);
+      }
+    },
+  };
 }

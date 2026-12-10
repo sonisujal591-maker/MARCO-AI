@@ -19,16 +19,17 @@ import {
   setCachedModelsForKey,
 } from '../db';
 import { logWarn } from '../logger';
-import { discoverAnthropicModels, streamAnthropicChat } from './anthropicAdapter';
-import { discoverGeminiModels, generateGeminiImage, streamGeminiChat } from './geminiAdapter';
-import { discoverGroqModels, streamGroqChat } from './groqAdapter';
-import { discoverOpenAiModels, generateOpenAiImage, streamOpenAiChat } from './openaiAdapter';
+import { discoverAnthropicModels, streamAnthropicChat, streamAnthropicEvents } from './anthropicAdapter';
+import { discoverGeminiModels, generateGeminiImage, streamGeminiChat, streamGeminiEvents } from './geminiAdapter';
+import { discoverGroqModels, streamGroqChat, streamGroqEvents } from './groqAdapter';
+import { discoverOpenAiModels, generateOpenAiImage, streamOpenAiChat, streamOpenAiEvents } from './openaiAdapter';
 import {
   type AdapterStreamResult,
   type ModelDiscoveryResult,
   type ProviderAdapter,
   ProviderFriendlyError,
   type StreamChatOptions,
+  toFriendlyNetworkError,
 } from './types';
 
 const MODEL_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
@@ -67,6 +68,7 @@ export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
     name: 'Groq',
     shortName: 'Groq',
     discoverModels: discoverGroqModels,
+    stream: streamGroqEvents,
     streamChat: streamGroqChat,
   },
   openai: {
@@ -74,6 +76,7 @@ export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
     name: 'OpenAI',
     shortName: 'OpenAI',
     discoverModels: discoverOpenAiModels,
+    stream: streamOpenAiEvents,
     streamChat: streamOpenAiChat,
   },
   anthropic: {
@@ -81,6 +84,7 @@ export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
     name: 'Anthropic',
     shortName: 'Claude',
     discoverModels: discoverAnthropicModels,
+    stream: streamAnthropicEvents,
     streamChat: streamAnthropicChat,
   },
   gemini: {
@@ -88,6 +92,7 @@ export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
     name: 'Google Gemini',
     shortName: 'Gemini',
     discoverModels: discoverGeminiModels,
+    stream: streamGeminiEvents,
     streamChat: streamGeminiChat,
   },
 };
@@ -388,7 +393,7 @@ export async function executeProviderChatForUser(
   const resolved = resolveUserIntegrationKey(userId, providerId);
   if (!resolved.apiKey) {
     throw new ProviderFriendlyError(
-      `${adapter.name} is not connected yet. Add and verify your API key in Settings.`,
+      'Add your API key in Settings to chat.',
       { code: 'PROVIDER_NOT_CONNECTED', providerId, statusCode: 400 }
     );
   }
@@ -402,10 +407,64 @@ export async function executeProviderChatForUser(
       }
       throw err;
     }
-    throw new ProviderFriendlyError(
-      `Could not reach ${adapter.name}. Check your network or pick another model.`,
-      { code: 'PROVIDER_NETWORK_ERROR', providerId, statusCode: 502 }
-    );
+    throw toFriendlyNetworkError(providerId);
+  }
+}
+
+export async function runProviderDiagnosticsForUser(
+  userId: string,
+  providerId: LlmProviderId
+): Promise<{ status: 'ok' | 'not_configured' | 'error'; provider: LlmProviderId; model?: string; message: string }> {
+  const adapter = PROVIDER_ADAPTERS[providerId];
+  const resolved = resolveUserIntegrationKey(userId, providerId);
+  if (!resolved.apiKey) {
+    return {
+      status: 'not_configured',
+      provider: providerId,
+      message: `No ${adapter.name} API key configured for this account.`,
+    };
+  }
+
+  try {
+    const discovered = await runModelDiscovery(providerId, resolved.apiKey);
+    const chatModels = discovered.models.filter((m) => m.capability !== 'image-gen');
+    const fallbackId =
+      providerId === 'openai'
+        ? chatModels.find((m) => m.id === 'gpt-4o-mini')?.id || chatModels[0]?.id || 'gpt-4o-mini'
+        : chatModels[0]?.id ||
+          (providerId === 'groq'
+            ? 'llama-3.3-70b-versatile'
+            : providerId === 'anthropic'
+            ? 'claude-3-5-haiku-latest'
+            : 'gemini-2.5-flash');
+
+    await adapter.streamChat({
+      apiKey: resolved.apiKey,
+      modelId: fallbackId,
+      messages: [{ role: 'user', content: 'Reply with OK.' }],
+      temperature: 0.2,
+      maxTokens: 16,
+      topP: 1,
+      signal: AbortSignal.timeout(15_000),
+      onText: () => undefined,
+    });
+
+    return {
+      status: 'ok',
+      provider: providerId,
+      model: fallbackId,
+      message: `${adapter.name} responded normally (${chatModels.length} chat models available).`,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof ProviderFriendlyError
+        ? err.message
+        : 'Could not reach the provider. Retry in a moment.';
+    return {
+      status: 'error',
+      provider: providerId,
+      message: msg,
+    };
   }
 }
 
@@ -604,7 +663,9 @@ export async function executeGuestProviderChat(
 
   if (!apiKey) {
     throw new ProviderFriendlyError(
-      'Sign in or add your own API key in Settings to chat.',
+      mode === 'byok'
+        ? 'Add your API key in Settings to chat'
+        : 'Sign in or add your own API key in Settings to chat.',
       { code: 'GUEST_KEY_REQUIRED', providerId, statusCode: 400 }
     );
   }
@@ -616,10 +677,7 @@ export async function executeGuestProviderChat(
     if (err instanceof ProviderFriendlyError) {
       throw err;
     }
-    throw new ProviderFriendlyError(
-      `Could not reach ${adapter.name}. Check your network or pick another model.`,
-      { code: 'PROVIDER_NETWORK_ERROR', providerId, statusCode: 502 }
-    );
+    throw toFriendlyNetworkError(providerId);
   }
 }
 

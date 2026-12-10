@@ -8,12 +8,15 @@ import {
   KeyRound,
   MailPlus,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Users,
 } from 'lucide-react';
+import { UI_STRINGS } from '../../shared/i18n';
 import type {
   AllowedEmailEntry,
   AuditLogEntry,
+  UiLanguage,
   UserPublic,
   UserRole,
 } from '../../shared/types';
@@ -22,6 +25,7 @@ import {
   deleteAdminUser,
   fetchAdminAuditLogs,
   fetchAdminUsers,
+  grantAdminUserPro,
   removeAdminAllowEmail,
   resetAdminUserPassword,
   setAdminUserDisabled,
@@ -29,10 +33,18 @@ import {
 
 interface AdminPanelViewProps {
   currentUser: UserPublic;
+  language?: UiLanguage;
   onClose: () => void;
+  onBillingUpdated?: () => void;
 }
 
-export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onClose }) => {
+export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
+  currentUser,
+  language = 'en',
+  onClose,
+  onBillingUpdated,
+}) => {
+  const strings = UI_STRINGS[language];
   const [users, setUsers] = useState<UserPublic[]>([]);
   const [allowlist, setAllowlist] = useState<AllowedEmailEntry[]>([]);
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
@@ -46,6 +58,11 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
 
   const [confirmResetTarget, setConfirmResetTarget] = useState<UserPublic | null>(null);
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<UserPublic | null>(null);
+  const [proGrantTarget, setProGrantTarget] = useState<{ user: UserPublic; revoke: boolean } | null>(
+    null
+  );
+  const [proGrantReason, setProGrantReason] = useState('');
+  const [proGrantSaving, setProGrantSaving] = useState(false);
 
   const loadData = async () => {
     setLoading(true);
@@ -138,6 +155,34 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete user.');
+    }
+  };
+
+  const handleSubmitProGrant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!proGrantTarget) return;
+    const reason = proGrantReason.trim();
+    if (reason.length < 3) {
+      setError('Please enter a reason (at least 3 characters) for the audit log.');
+      return;
+    }
+    setError(null);
+    setProGrantSaving(true);
+    try {
+      await grantAdminUserPro(proGrantTarget.user.id, reason, proGrantTarget.revoke);
+      flashNotice(
+        proGrantTarget.revoke
+          ? `Revoked manual Pro plan for ${proGrantTarget.user.email}.`
+          : `Granted Pro plan to ${proGrantTarget.user.email}.`
+      );
+      setProGrantTarget(null);
+      setProGrantReason('');
+      await loadData();
+      onBillingUpdated?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update subscription plan.');
+    } finally {
+      setProGrantSaving(false);
     }
   };
 
@@ -287,6 +332,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
                   <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500">
                     <th className="py-2 pr-3 font-medium">Email</th>
                     <th className="py-2 px-3 font-medium">Role</th>
+                    <th className="py-2 px-3 font-medium">Plan</th>
                     <th className="py-2 px-3 font-medium">Password</th>
                     <th className="py-2 px-3 font-medium">Status</th>
                     <th className="py-2 px-3 font-medium">Last Login</th>
@@ -296,6 +342,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
                 <tbody className="divide-y divide-stone-100 dark:divide-stone-800/70">
                   {users.map((u) => {
                     const isSelf = u.id === currentUser.id;
+                    const plan = u.subscription?.plan || 'free';
+                    const subStatus = u.subscription?.status || 'free';
                     return (
                       <tr key={u.id}>
                         <td className="py-2.5 pr-3 font-medium text-stone-900 dark:text-[#F5EFE6]">
@@ -307,6 +355,18 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
                         <td className="py-2.5 px-3">
                           <span className="rounded px-1.5 py-0.5 text-[11px] bg-stone-200/70 dark:bg-stone-800">
                             {u.role}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            title={u.subscription?.manualGrantReason || undefined}
+                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium uppercase ${
+                              plan === 'pro'
+                                ? 'bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88]'
+                                : 'bg-stone-200/70 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
+                            }`}
+                          >
+                            {plan} ({subStatus})
                           </span>
                         </td>
                         <td className="py-2.5 px-3">
@@ -339,39 +399,56 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
                           {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'Never'}
                         </td>
                         <td className="py-2.5 pl-3 text-right">
-                          {!isSelf && (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setConfirmDeleteTarget(null);
-                                  setConfirmResetTarget(u);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
-                              >
-                                <KeyRound className="w-3 h-3" />
-                                <span>Reset password</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleDisable(u)}
-                                className="rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
-                              >
-                                {u.disabled ? 'Enable' : 'Disable'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setConfirmResetTarget(null);
-                                  setConfirmDeleteTarget(u);
-                                }}
-                                title="Delete user"
-                                className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          )}
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteTarget(null);
+                                setConfirmResetTarget(null);
+                                setProGrantTarget({ user: u, revoke: plan === 'pro' });
+                                setProGrantReason('');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
+                            >
+                              <Sparkles className="w-3 h-3 text-[#E07A5F]" />
+                              <span>{plan === 'pro' ? strings.revokePro : strings.grantPro}</span>
+                            </button>
+                            {!isSelf && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setProGrantTarget(null);
+                                    setConfirmDeleteTarget(null);
+                                    setConfirmResetTarget(u);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
+                                >
+                                  <KeyRound className="w-3 h-3" />
+                                  <span>Reset password</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleDisable(u)}
+                                  className="rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
+                                >
+                                  {u.disabled ? 'Enable' : 'Disable'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setProGrantTarget(null);
+                                    setConfirmResetTarget(null);
+                                    setConfirmDeleteTarget(u);
+                                  }}
+                                  title="Delete user"
+                                  className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -379,6 +456,47 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser, onC
                 </tbody>
               </table>
             </div>
+          )}
+
+          {proGrantTarget && (
+            <form
+              onSubmit={handleSubmitProGrant}
+              className="rounded-xl border border-[#E07A5F]/40 bg-[#E07A5F]/8 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <span className="font-medium text-stone-800 dark:text-stone-200">
+                {proGrantTarget.revoke ? strings.revokePro : strings.grantProTitle} for{' '}
+                <strong>{proGrantTarget.user.email}</strong>:
+              </span>
+              <div className="flex flex-1 min-w-[240px] items-center gap-2">
+                <input
+                  type="text"
+                  value={proGrantReason}
+                  onChange={(e) => setProGrantReason(e.target.value)}
+                  placeholder={strings.grantProPlaceholder}
+                  required
+                  minLength={3}
+                  className="flex-1 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#11100E] px-2.5 py-1.5 text-xs text-stone-900 dark:text-[#F5EFE6]"
+                />
+                <button
+                  type="submit"
+                  disabled={proGrantSaving}
+                  className="rounded-lg bg-[#E07A5F] px-3 py-1.5 font-medium text-white cursor-pointer disabled:opacity-50"
+                >
+                  {proGrantSaving
+                    ? 'Saving...'
+                    : proGrantTarget.revoke
+                    ? strings.revokePro
+                    : strings.grantPro}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProGrantTarget(null)}
+                  className="rounded-lg border border-stone-300 dark:border-stone-700 px-3 py-1.5 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           )}
 
           {confirmResetTarget && (

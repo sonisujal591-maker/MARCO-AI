@@ -9,22 +9,12 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: ADMIN_EMAIL
-        sync: false
-      - key: ADMIN_PASSWORD
-        sync: false
-      - key: ALLOWED_EMAILS
-        sync: false
+      # Required secrets
       - key: SESSION_SECRET
         sync: false
       - key: ENCRYPTION_KEY
         sync: false
-      - key: GUEST_MODE_KEYS
-        value: "byok"
-      - key: GUEST_RATE_LIMIT
-        value: "20"
-      - key: SHARED_API_KEYS
-        value: "false"
+      # Set at least one AI provider key below (or rely on user/guest BYOK keys)
       - key: GROQ_API_KEY
         sync: false
       - key: OPENAI_API_KEY
@@ -32,6 +22,21 @@ services:
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      # Optional origin, guest policy, and team auth settings
+      - key: APP_URL
+        sync: false
+      - key: GUEST_MODE_KEYS
+        value: "byok"
+      - key: GUEST_RATE_LIMIT
+        value: "20"
+      - key: SHARED_API_KEYS
+        value: "false"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ALLOWED_EMAILS
         sync: false
       - key: TAVILY_API_KEY
         sync: false
@@ -41,3 +46,17 @@ services:
         sync: false
       - key: GOOGLE_PLACES_API_KEY
         sync: false
+      # Stripe Subscriptions & Daily Plan Limits
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_PRO_MONTHLY
+        sync: false
+      - key: APP_BASE_URL
+        sync: false
+      - key: FREE_DAILY_LIMIT
+        value: "50"
+      - key: PRO_DAILY_LIMIT
+        value: "1000"
+
