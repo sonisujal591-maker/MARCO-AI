@@ -1,0 +1,52 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-serif: "Newsreader", Georgia, serif;
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  :root {
+    --bg-canvas: #FAF9F5;
+    --bg-sidebar: #F4F2EC;
+    --bg-card: #FFFFFF;
+    --bg-subtle: #F2EFE8;
+    --text-primary: #1F1E1D;
+    --text-secondary: #6B6862;
+    --border-subtle: #E6E2D8;
+    --accent-primary: #C25B3A;
+    --accent-hover: #A94B2D;
+  }
+
+  .dark {
+    --bg-canvas: #141413;
+    --bg-sidebar: #1A1917;
+    --bg-card: #1F1E1C;
+    --bg-subtle: #272522;
+    --text-primary: #F3F1EA;
+    --text-secondary: #9F9A90;
+    --border-subtle: #2D2B27;
+    --accent-primary: #D97757;
+    --accent-hover: #C25B3A;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+}

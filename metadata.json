@@ -1,0 +1,8 @@
+{
+  "name": "Remix Cairn",
+  "description": "Multi-tool AI SaaS workspace for writing, social media, productivity, utilities, chat, and image generation powered by Google Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
