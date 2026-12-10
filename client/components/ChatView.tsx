@@ -68,7 +68,6 @@ import { MarcoLogo } from './MarcoLogo';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelDropdown } from './ModelDropdown';
 import { ProviderLogo } from './ProviderLogo';
-import { WireframeTorus } from './WireframeTorus';
 
 interface ChatViewProps {
   currentUser: UserPublic | null;
@@ -1325,8 +1324,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           {conversation.messages.length === 0 ? (
             <div className="max-w-3xl mx-auto flex flex-col items-center text-center pt-3 sm:pt-6 pb-8 space-y-5">
               <MarcoLogo variant="full" heroGlow className="w-44 sm:w-[220px]" />
-
-              <WireframeTorus size={160} />
 
               <div className="space-y-2 max-w-xl">
                 <h1 className="font-serif-display text-2xl sm:text-4xl font-medium tracking-tight text-stone-900 dark:text-[#F5EFE6]">

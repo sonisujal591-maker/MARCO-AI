@@ -191,6 +191,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       if (result) {
         setLogoPreview(result);
         localStorage.setItem('marco_logo', result);
+        window.dispatchEvent(new Event('marco-logo-updated'));
         showToast('Logo updated successfully!');
       }
     };
@@ -199,6 +200,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
   const handleResetLogo = () => {
     localStorage.removeItem('marco_logo');
+    window.dispatchEvent(new Event('marco-logo-updated'));
     setLogoPreview(null);
     showToast('Reset to default logo.');
   };

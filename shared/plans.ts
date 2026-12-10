@@ -1,4 +1,5 @@
 export type PlanId = 'free' | 'pro';
+export type BillingCycle = 'monthly' | 'yearly';
 export type SubscriptionStatus =
   | 'free'
   | 'active'
@@ -20,6 +21,11 @@ export interface PlanDefinition {
   nameGu: string;
   priceLabel: string;
   priceLabelGu: string;
+  priceYearlyLabel: string;
+  priceYearlyLabelGu: string;
+  monthlyPriceCents: number;
+  yearlyPriceCents: number;
+  currency: 'USD';
   dailyMessageLimit: number;
   maxUploadBytes: number;
   features: PlanFeatures;
@@ -37,6 +43,11 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
     nameGu: 'ફ્રી',
     priceLabel: '$0 / month',
     priceLabelGu: '$0 / મહિનો',
+    priceYearlyLabel: '$0 / year',
+    priceYearlyLabelGu: '$0 / વર્ષ',
+    monthlyPriceCents: 0,
+    yearlyPriceCents: 0,
+    currency: 'USD',
     dailyMessageLimit: 50,
     maxUploadBytes: FREE_MAX_UPLOAD_BYTES,
     features: {
@@ -64,6 +75,11 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
     nameGu: 'પ્રો',
     priceLabel: '$19 / month',
     priceLabelGu: '$19 / મહિનો',
+    priceYearlyLabel: '$180 / year',
+    priceYearlyLabelGu: '$180 / વર્ષ',
+    monthlyPriceCents: 1900,
+    yearlyPriceCents: 18000,
+    currency: 'USD',
     dailyMessageLimit: 1000,
     maxUploadBytes: PRO_MAX_UPLOAD_BYTES,
     features: {
@@ -88,6 +104,11 @@ export const PLANS: Record<PlanId, PlanDefinition> = {
     ],
   },
 };
+
+export function getPlanAmountCents(planId: PlanId, cycle: BillingCycle): number {
+  const def = PLANS[planId];
+  return cycle === 'yearly' ? def.yearlyPriceCents : def.monthlyPriceCents;
+}
 
 export function parseDailyLimitEnv(raw: string | undefined, fallback: number): number {
   const num = Number(raw);

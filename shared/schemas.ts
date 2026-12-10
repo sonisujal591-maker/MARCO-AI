@@ -168,3 +168,37 @@ export const exportDocSchema = z.object({
     .min(1)
     .max(200),
 });
+
+export const createPaymentOrderSchema = z.object({
+  planId: z.literal('pro').default('pro'),
+  billingCycle: z.enum(['monthly', 'yearly']).default('monthly'),
+  preferredGateway: z.enum(['stripe', 'marco_pay']).optional(),
+});
+
+export const processGatewayPaymentSchema = z.object({
+  orderId: z.string().trim().min(6).max(120),
+  paymentMethod: z.enum(['card', 'upi', 'netbanking', 'wallet']),
+  cardHolder: z.string().trim().min(2).max(120).optional(),
+  cardLast4: z
+    .string()
+    .trim()
+    .regex(/^\d{4}$/, 'Invalid card suffix.')
+    .optional(),
+  cardBrand: z.string().trim().min(2).max(32).optional(),
+  cardExpiry: z
+    .string()
+    .trim()
+    .regex(/^\d{2}\/\d{2}$/, 'Expiry must be MM/YY.')
+    .optional(),
+  upiId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9]{2,32}$/, 'Enter a valid UPI ID (e.g. name@bank).')
+    .optional(),
+  bankName: z.string().trim().min(2).max(80).optional(),
+  walletProvider: z.string().trim().min(2).max(60).optional(),
+});
+
+export const cancelSubscriptionSchema = z.object({
+  reason: z.string().trim().max(300).optional(),
+});

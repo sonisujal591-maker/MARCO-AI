@@ -1,4 +1,4 @@
-import type { PlanFeatures, PlanId, SubscriptionStatus } from './plans';
+import type { BillingCycle, PlanDefinition, PlanFeatures, PlanId, SubscriptionStatus } from './plans';
 
 export type LlmProviderId = 'groq' | 'openai' | 'anthropic' | 'gemini';
 export type IntegrationKeyId =
@@ -12,12 +12,53 @@ export type ModelCapability = 'chat' | 'vision' | 'reasoning' | 'image-gen' | 'h
 export type ThemeMode = 'dark' | 'light';
 export type UiLanguage = 'en' | 'gu';
 export type UserRole = 'admin' | 'user';
+export type PaymentGatewayKind = 'stripe' | 'marco_pay';
+export type PaymentMethodType = 'card' | 'upi' | 'netbanking' | 'wallet' | 'stripe_checkout';
+export type PaymentTransactionStatus = 'pending' | 'succeeded' | 'failed' | 'refunded' | 'canceled';
 
 export interface UserSubscriptionSummary {
   plan: PlanId;
   status: SubscriptionStatus;
   currentPeriodEnd: string | null;
   manualGrantReason?: string | null;
+}
+
+export interface PaymentTransactionRecord {
+  id: string;
+  orderId: string;
+  plan: PlanId;
+  billingCycle: BillingCycle;
+  amountCents: number;
+  currency: string;
+  gateway: PaymentGatewayKind;
+  paymentMethod: PaymentMethodType;
+  paymentDetailsMasked: string | null;
+  status: PaymentTransactionStatus;
+  receiptNumber: string | null;
+  failureReason: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface PaymentOrderResponse {
+  orderId: string;
+  transactionId: string;
+  plan: PlanId;
+  billingCycle: BillingCycle;
+  amountCents: number;
+  currency: string;
+  gateway: PaymentGatewayKind;
+  stripeCheckoutUrl?: string;
+}
+
+export interface BillingPlansResponse {
+  plans: Record<PlanId, PlanDefinition>;
+  gateway: {
+    stripeConfigured: boolean;
+    marcoPayEnabled: boolean;
+    supportedMethods: PaymentMethodType[];
+    currency: 'USD';
+  };
 }
 
 export interface BillingStatusResponse {
