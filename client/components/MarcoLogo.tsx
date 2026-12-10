@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 
 interface MarcoLogoProps {
   variant?: 'compact' | 'full';
@@ -8,11 +8,6 @@ interface MarcoLogoProps {
   heroGlow?: boolean;
 }
 
-/**
- * MARCO AI gold emblem & wordmark logo loaded from /logo.png (with 2x srcset).
- * Renders inside a soft framed card on light theme so the dark halo sits cleanly,
- * and renders directly on dark theme.
- */
 export const MarcoLogo: React.FC<MarcoLogoProps> = ({
   variant = 'compact',
   size = 28,
@@ -20,6 +15,17 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
   priority = false,
   heroGlow = false,
 }) => {
+  const [logoSrc, setLogoSrc] = useState<string>('/logo.png');
+
+  useEffect(() => {
+    try {
+      const customLogo = localStorage.getItem('marco_logo');
+      if (customLogo) {
+        setLogoSrc(customLogo);
+      }
+    } catch {}
+  }, []);
+
   if (variant === 'full') {
     return (
       <span
@@ -28,8 +34,7 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
         } ${className}`}
       >
         <img
-          src="/logo.png"
-          srcSet="/logo.png 1x, /logo@2x.png 2x"
+          src={logoSrc}
           alt="MARCO AI"
           width={512}
           height={512}
@@ -48,8 +53,7 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
     >
       <span className="block w-full h-full overflow-hidden rounded-xl dark:rounded-lg bg-black">
         <img
-          src="/logo.png"
-          srcSet="/logo.png 1x, /logo@2x.png 2x"
+          src={logoSrc}
           alt="MARCO AI"
           width={512}
           height={512}

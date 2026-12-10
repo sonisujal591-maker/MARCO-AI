@@ -1,589 +1,763 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ArrowLeft,
-  Ban,
   CheckCircle2,
-  ClipboardList,
-  Clock,
-  KeyRound,
-  MailPlus,
-  ShieldAlert,
-  Sparkles,
+  Cpu,
+  Code,
+  BarChart,
   Trash2,
+  Edit,
+  Plus,
+  ArrowUp,
+  ArrowDown,
+  ShieldAlert,
   Users,
+  Image as ImageIcon,
+  Sliders,
+  LogOut,
+  RefreshCw,
+  Sparkles,
 } from 'lucide-react';
-import { UI_STRINGS } from '../../shared/i18n';
-import type {
-  AllowedEmailEntry,
-  AuditLogEntry,
-  UiLanguage,
-  UserPublic,
-  UserRole,
-} from '../../shared/types';
-import {
-  addAdminAllowEmail,
-  deleteAdminUser,
-  fetchAdminAuditLogs,
-  fetchAdminUsers,
-  grantAdminUserPro,
-  removeAdminAllowEmail,
-  resetAdminUserPassword,
-  setAdminUserDisabled,
-} from '../services/api';
+import { MarcoLogo } from './MarcoLogo';
+
+interface UserItem {
+  id: string;
+  name: string;
+  email: string;
+  role: 'admin' | 'user';
+  joinedDate: string;
+}
+
+interface SuggestionChip {
+  id: string;
+  label: string;
+  prompt: string;
+  icon: string;
+  enabled: boolean;
+}
+
+interface SiteSettings {
+  siteName: string;
+  tagline: string;
+  heroTitle: string;
+  greetings: {
+    morning: string;
+    afternoon: string;
+    evening: string;
+    night: string;
+  };
+}
 
 interface AdminPanelViewProps {
-  currentUser: UserPublic;
-  language?: UiLanguage;
+  currentUser: UserItem;
   onClose: () => void;
-  onBillingUpdated?: () => void;
+  onLogout: () => void;
+  showToast: (msg: string) => void;
 }
+
+const DEFAULT_CHIPS: SuggestionChip[] = [
+  {
+    id: 'chip-1',
+    label: 'Design a resilient system',
+    prompt: 'Compare a modular monolith vs event-driven microservices for a 10-person engineering team. Include a Mermaid architecture diagram.',
+    icon: 'Cpu',
+    enabled: true,
+  },
+  {
+    id: 'chip-2',
+    label: 'Build a live code artifact',
+    prompt: 'Create a sleek, self-contained HTML + CSS + JS Pomodoro focus timer widget with dark styling and sound-free visual progress.',
+    icon: 'Code',
+    enabled: true,
+  },
+  {
+    id: 'chip-3',
+    label: 'Analyze & visualize data',
+    prompt: 'Generate a realistic quarterly SaaS metrics breakdown in a Markdown table plus a Chart.js JSON block showing MRR growth.',
+    icon: 'BarChart',
+    enabled: true,
+  },
+];
+
+const DEFAULT_SETTINGS: SiteSettings = {
+  siteName: 'MARCO AI',
+  tagline: 'Multi-Model Studio',
+  heroTitle: 'Every capable model, one focused workspace.',
+  greetings: {
+    morning: 'Good morning, {name}',
+    afternoon: 'Good afternoon, {name}',
+    evening: 'Good evening, {name}',
+    night: 'Good night, {name}',
+  },
+};
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   currentUser,
-  language = 'en',
   onClose,
-  onBillingUpdated,
+  onLogout,
+  showToast,
 }) => {
-  const strings = UI_STRINGS[language];
-  const [users, setUsers] = useState<UserPublic[]>([]);
-  const [allowlist, setAllowlist] = useState<AllowedEmailEntry[]>([]);
-  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [activeSubTab, setActiveSubTab] = useState<'logo' | 'chips' | 'settings' | 'users'>('logo');
 
-  const [newEmail, setNewEmail] = useState('');
-  const [newRole, setNewRole] = useState<UserRole>('user');
-  const [addingEmail, setAddingEmail] = useState(false);
-
-  const [confirmResetTarget, setConfirmResetTarget] = useState<UserPublic | null>(null);
-  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<UserPublic | null>(null);
-  const [proGrantTarget, setProGrantTarget] = useState<{ user: UserPublic; revoke: boolean } | null>(
-    null
-  );
-  const [proGrantReason, setProGrantReason] = useState('');
-  const [proGrantSaving, setProGrantSaving] = useState(false);
-
-  const loadData = async () => {
-    setLoading(true);
+  // Logo state
+  const [logoPreview, setLogoPreview] = useState<string | null>(() => {
     try {
-      const [uRes, lRes] = await Promise.all([fetchAdminUsers(), fetchAdminAuditLogs()]);
-      setUsers(uRes.users);
-      setAllowlist(uRes.allowlist);
-      setLogs(lRes.logs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load admin data.');
-    } finally {
-      setLoading(false);
+      return localStorage.getItem('marco_logo');
+    } catch {
+      return null;
     }
-  };
+  });
 
+  // Chips state
+  const [chips, setChips] = useState<SuggestionChip[]>(() => {
+    try {
+      const saved = localStorage.getItem('marco_chips');
+      return saved ? JSON.parse(saved) : DEFAULT_CHIPS;
+    } catch {
+      return DEFAULT_CHIPS;
+    }
+  });
+  const [editingChipId, setEditingChipId] = useState<string | null>(null);
+  const [chipLabel, setChipLabel] = useState('');
+  const [chipPrompt, setChipPrompt] = useState('');
+  const [chipIcon, setChipIcon] = useState('Cpu');
+
+  // Site Settings state
+  const [settings, setSettings] = useState<SiteSettings>(() => {
+    try {
+      const saved = localStorage.getItem('marco_site_settings');
+      return saved ? JSON.parse(saved) : DEFAULT_SETTINGS;
+    } catch {
+      return DEFAULT_SETTINGS;
+    }
+  });
+
+  // Users state
+  const [usersList, setUsersList] = useState<UserItem[]>(() => {
+    try {
+      const saved = localStorage.getItem('marco_users');
+      if (saved) {
+        const parsed: UserItem[] = JSON.parse(saved);
+        // Ensure admin sonisujal591@gmail.com is always present
+        if (!parsed.some((u) => u.email === 'sonisujal591@gmail.com')) {
+          parsed.unshift({
+            id: 'admin-seed',
+            name: 'Sujal',
+            email: 'sonisujal591@gmail.com',
+            role: 'admin',
+            joinedDate: '2026-01-01',
+          });
+        }
+        return parsed;
+      }
+    } catch {}
+    return [
+      {
+        id: 'admin-seed',
+        name: 'Sujal',
+        email: 'sonisujal591@gmail.com',
+        role: 'admin',
+        joinedDate: '2026-01-01',
+      },
+    ];
+  });
+
+  // Save chips
   useEffect(() => {
-    loadData();
-  }, []);
+    localStorage.setItem('marco_chips', JSON.stringify(chips));
+  }, [chips]);
 
-  const flashNotice = (msg: string) => {
-    setNotice(msg);
-    setTimeout(() => setNotice(null), 3000);
-  };
+  // Save settings
+  useEffect(() => {
+    localStorage.setItem('marco_site_settings', JSON.stringify(settings));
+  }, [settings]);
 
-  const handleAddAllowEmail = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setAddingEmail(true);
-    try {
-      const res = await addAdminAllowEmail(newEmail.trim().toLowerCase(), newRole);
-      setUsers(res.users);
-      setAllowlist(res.allowlist);
-      flashNotice(`Added ${newEmail.trim().toLowerCase()} to allow list.`);
-      setNewEmail('');
-      setNewRole('user');
-      const lRes = await fetchAdminAuditLogs();
-      setLogs(lRes.logs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not add email to allow list.');
-    } finally {
-      setAddingEmail(false);
-    }
-  };
+  // Save users
+  useEffect(() => {
+    localStorage.setItem('marco_users', JSON.stringify(usersList));
+  }, [usersList]);
 
-  const handleRemoveAllowEmail = async (email: string) => {
-    setError(null);
-    try {
-      const res = await removeAdminAllowEmail(email);
-      setUsers(res.users);
-      setAllowlist(res.allowlist);
-      flashNotice(`Removed ${email} from admin allow list.`);
-      const lRes = await fetchAdminAuditLogs();
-      setLogs(lRes.logs);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not remove email from allow list.');
-    }
-  };
-
-  const handleToggleDisable = async (u: UserPublic) => {
-    setError(null);
-    try {
-      await setAdminUserDisabled(u.id, !u.disabled);
-      flashNotice(u.disabled ? `Enabled ${u.email}.` : `Disabled ${u.email}.`);
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update user status.');
-    }
-  };
-
-  const handleResetPassword = async (u: UserPublic) => {
-    setError(null);
-    try {
-      await resetAdminUserPassword(u.id);
-      flashNotice(
-        `Password cleared for ${u.email}. Active sessions revoked; user can now create a new password.`
-      );
-      setConfirmResetTarget(null);
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to reset user password.');
-    }
-  };
-
-  const handleDeleteUser = async (u: UserPublic) => {
-    setError(null);
-    try {
-      await deleteAdminUser(u.id);
-      flashNotice(`Deleted account ${u.email}.`);
-      setConfirmDeleteTarget(null);
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete user.');
-    }
-  };
-
-  const handleSubmitProGrant = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!proGrantTarget) return;
-    const reason = proGrantReason.trim();
-    if (reason.length < 3) {
-      setError('Please enter a reason (at least 3 characters) for the audit log.');
+  // Handle Logo Upload
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 500 * 1024) {
+      alert('Logo file size must be under ~500KB.');
       return;
     }
-    setError(null);
-    setProGrantSaving(true);
-    try {
-      await grantAdminUserPro(proGrantTarget.user.id, reason, proGrantTarget.revoke);
-      flashNotice(
-        proGrantTarget.revoke
-          ? `Revoked manual Pro plan for ${proGrantTarget.user.email}.`
-          : `Granted Pro plan to ${proGrantTarget.user.email}.`
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const result = event.target?.result as string;
+      if (result) {
+        setLogoPreview(result);
+        localStorage.setItem('marco_logo', result);
+        showToast('Logo updated successfully!');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleResetLogo = () => {
+    localStorage.removeItem('marco_logo');
+    setLogoPreview(null);
+    showToast('Reset to default logo.');
+  };
+
+  // Chips handlers
+  const handleSaveChip = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chipLabel.trim() || !chipPrompt.trim()) return;
+
+    if (editingChipId) {
+      setChips(
+        chips.map((c) =>
+          c.id === editingChipId
+            ? { ...c, label: chipLabel, prompt: chipPrompt, icon: chipIcon }
+            : c
+        )
       );
-      setProGrantTarget(null);
-      setProGrantReason('');
-      await loadData();
-      onBillingUpdated?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not update subscription plan.');
-    } finally {
-      setProGrantSaving(false);
+      setEditingChipId(null);
+      showToast('Chip updated!');
+    } else {
+      const newChip: SuggestionChip = {
+        id: `chip-${Date.now()}`,
+        label: chipLabel,
+        prompt: chipPrompt,
+        icon: chipIcon,
+        enabled: true,
+      };
+      setChips([...chips, newChip]);
+      showToast('New suggestion chip added!');
     }
+    setChipLabel('');
+    setChipPrompt('');
+    setChipIcon('Cpu');
+  };
+
+  const handleEditChip = (c: SuggestionChip) => {
+    setEditingChipId(c.id);
+    setChipLabel(c.label);
+    setChipPrompt(c.prompt);
+    setChipIcon(c.icon || 'Cpu');
+  };
+
+  const handleDeleteChip = (id: string) => {
+    setChips(chips.filter((c) => c.id !== id));
+    showToast('Chip deleted.');
+  };
+
+  const handleToggleChip = (id: string) => {
+    setChips(chips.map((c) => (c.id === id ? { ...c, enabled: !c.enabled } : c)));
+    showToast('Chip status updated.');
+  };
+
+  const handleMoveChip = (index: number, direction: 'up' | 'down') => {
+    const next = [...chips];
+    const targetIdx = direction === 'up' ? index - 1 : index + 1;
+    if (targetIdx < 0 || targetIdx >= next.length) return;
+    const temp = next[index];
+    next[index] = next[targetIdx];
+    next[targetIdx] = temp;
+    setChips(next);
+    showToast('Chip order updated.');
+  };
+
+  const handleResetChips = () => {
+    setChips(DEFAULT_CHIPS);
+    showToast('Reset to default chips.');
+  };
+
+  // Settings handler
+  const handleSaveSettings = (e: React.FormEvent) => {
+    e.preventDefault();
+    localStorage.setItem('marco_site_settings', JSON.stringify(settings));
+    showToast('Site settings saved!');
+  };
+
+  // User management handlers
+  const handleDeleteUser = (email: string) => {
+    if (email === 'sonisujal591@gmail.com') {
+      alert('Cannot delete the main pre-seeded admin account!');
+      return;
+    }
+    if (confirm(`Are you sure you want to delete user ${email}?`)) {
+      setUsersList(usersList.filter((u) => u.email !== email));
+      showToast('User deleted.');
+    }
+  };
+
+  const handleToggleRole = (email: string) => {
+    if (email === 'sonisujal591@gmail.com') {
+      alert('Cannot change role of the main pre-seeded admin!');
+      return;
+    }
+    setUsersList(
+      usersList.map((u) =>
+        u.email === email ? { ...u, role: u.role === 'admin' ? 'user' : 'admin' } : u
+      )
+    );
+    showToast('User role updated.');
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#F9F6F2] dark:bg-[#11100E] p-4 sm:p-8">
-      <div className="max-w-5xl mx-auto space-y-6 pb-12">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={onClose}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Back to chat</span>
-            </button>
-            <div>
-              <h1 className="font-serif-display text-2xl font-medium text-stone-900 dark:text-[#F5EFE6]">
-                MARCO AI Admin Panel
-              </h1>
-              <p className="text-xs text-stone-500 dark:text-stone-400">
-                Manage allowlisted emails, user accounts, and audit logs. Private user chats and keys are never visible here.
-              </p>
-            </div>
+    <div className="flex-1 flex flex-col h-screen overflow-hidden bg-[#F9F6F2] dark:bg-[#11100E] text-stone-900 dark:text-[#F5EFE6]">
+      {/* Admin Top Header */}
+      <header className="h-16 border-b border-stone-200 dark:border-stone-800 bg-white/70 dark:bg-[#151310]/80 backdrop-blur-md px-6 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-3">
+          <MarcoLogo variant="compact" size={32} />
+          <div>
+            <h1 className="font-serif-display text-base font-medium">MARCO AI Admin Panel</h1>
+            <p className="text-[10px] text-stone-500 dark:text-stone-400">Signed in as Administrator ({currentUser.email})</p>
           </div>
         </div>
 
-        <div className="rounded-xl border border-[#E07A5F]/30 bg-[#E07A5F]/8 px-4 py-3 flex items-center gap-2.5 text-xs text-stone-700 dark:text-stone-300">
-          <ShieldAlert className="w-4 h-4 text-[#E07A5F] shrink-0" />
-          <span>
-            Privacy boundary enforced: administrators can view only user email, role, password setup status, account status, and last login timestamp.
-          </span>
-        </div>
-
-        {error && (
-          <div
-            role="alert"
-            className="rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 text-xs text-red-700 dark:text-red-300"
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-1.5 text-xs font-medium hover:border-[#E07A5F] cursor-pointer"
           >
-            {error}
-          </div>
-        )}
-        {notice && (
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300">
-            {notice}
-          </div>
-        )}
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to site</span>
+          </button>
 
-        {/* Add Email to Allow List */}
-        <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <MailPlus className="w-4 h-4 text-[#E07A5F]" />
-            <div>
-              <h2 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                Allow List Emails
-              </h2>
-              <p className="text-xs text-stone-500 dark:text-stone-400">
-                Add an email address so that person can create their own password on first sign in (alongside env ALLOWED_EMAILS).
-              </p>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={onLogout}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-1.5 text-xs font-medium text-red-600 hover:border-red-400 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Logout</span>
+          </button>
+        </div>
+      </header>
 
-          <form onSubmit={handleAddAllowEmail} className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <input
-              type="email"
-              value={newEmail}
-              onChange={(e) => setNewEmail(e.target.value)}
-              placeholder="teammate@company.com"
-              required
-              className="sm:col-span-2 rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
-            />
-            <select
-              value={newRole}
-              onChange={(e) => setNewRole(e.target.value as UserRole)}
-              className="rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
-            >
-              <option value="user">Role: user</option>
-              <option value="admin">Role: admin</option>
-            </select>
-            <button
-              type="submit"
-              disabled={addingEmail}
-              className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] disabled:opacity-50 px-4 py-2 text-xs font-medium text-white cursor-pointer"
-            >
-              {addingEmail ? 'Adding...' : 'Add to Allow List'}
-            </button>
-          </form>
+      {/* Admin Body Layout */}
+      <div className="flex-1 flex overflow-hidden">
+        {/* Admin Sidebar Tabs */}
+        <aside className="w-64 bg-[#F3EFE9] dark:bg-[#161411] border-r border-stone-200 dark:border-stone-800 p-4 space-y-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('logo')}
+            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+              activeSubTab === 'logo'
+                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
+                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+            }`}
+          >
+            <ImageIcon className="w-4 h-4" />
+            <span>Logo Management</span>
+          </button>
 
-          {allowlist.length > 0 && (
-            <div className="pt-2 space-y-1.5">
-              <div className="text-[11px] font-medium uppercase tracking-wider text-stone-500 dark:text-stone-400">
-                Current Allow List ({allowlist.length})
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('chips')}
+            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+              activeSubTab === 'chips'
+                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
+                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>Suggestion Chips</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('settings')}
+            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+              activeSubTab === 'settings'
+                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
+                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+            }`}
+          >
+            <Sliders className="w-4 h-4" />
+            <span>Site Text Settings</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSubTab('users')}
+            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+              activeSubTab === 'users'
+                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
+                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>User Management</span>
+          </button>
+        </aside>
+
+        {/* Admin Content Pane */}
+        <main className="flex-1 overflow-y-auto p-6 space-y-6">
+          {/* SECTION A: LOGO MANAGEMENT */}
+          {activeSubTab === 'logo' && (
+            <div className="max-w-2xl space-y-6">
+              <div className="space-y-1">
+                <h2 className="font-serif-display text-xl font-medium">Logo Management</h2>
+                <p className="text-xs text-stone-500 dark:text-stone-400">
+                  Upload a custom brand logo (PNG, JPG, SVG, max ~500KB) to display across the site.
+                </p>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {allowlist.map((entry) => {
-                  const isSelf = entry.email === currentUser.email;
-                  return (
-                    <div
-                      key={entry.email}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-medium text-stone-900 dark:text-[#F5EFE6] truncate">
-                          {entry.email}
-                        </div>
-                        <div className="text-[11px] text-stone-500 dark:text-stone-400 flex items-center gap-2">
-                          <span>{entry.role}</span>
-                          <span>•</span>
-                          <span>{entry.source === 'env' ? 'ALLOWED_EMAILS env' : 'Admin list'}</span>
-                          <span>•</span>
-                          <span>{entry.hasPassword ? 'Password set' : 'Awaiting setup'}</span>
-                        </div>
-                      </div>
-                      {entry.source === 'admin' && !isSelf && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAllowEmail(entry.email)}
-                          title="Remove from allow list"
-                          className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </section>
 
-        {/* User Roster */}
-        <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <Users className="w-4 h-4 text-[#E07A5F]" />
-            <h2 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-              Users ({users.length})
-            </h2>
-          </div>
-
-          {loading ? (
-            <p className="text-xs text-stone-400">Loading users...</p>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500">
-                    <th className="py-2 pr-3 font-medium">Email</th>
-                    <th className="py-2 px-3 font-medium">Role</th>
-                    <th className="py-2 px-3 font-medium">Plan</th>
-                    <th className="py-2 px-3 font-medium">Password</th>
-                    <th className="py-2 px-3 font-medium">Status</th>
-                    <th className="py-2 px-3 font-medium">Last Login</th>
-                    <th className="py-2 pl-3 font-medium text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-stone-800/70">
-                  {users.map((u) => {
-                    const isSelf = u.id === currentUser.id;
-                    const plan = u.subscription?.plan || 'free';
-                    const subStatus = u.subscription?.status || 'free';
-                    return (
-                      <tr key={u.id}>
-                        <td className="py-2.5 pr-3 font-medium text-stone-900 dark:text-[#F5EFE6]">
-                          {u.email}{' '}
-                          {isSelf && (
-                            <span className="text-[10px] text-[#E07A5F] font-semibold">(you)</span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span className="rounded px-1.5 py-0.5 text-[11px] bg-stone-200/70 dark:bg-stone-800">
-                            {u.role}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span
-                            title={u.subscription?.manualGrantReason || undefined}
-                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium uppercase ${
-                              plan === 'pro'
-                                ? 'bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88]'
-                                : 'bg-stone-200/70 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
-                            }`}
-                          >
-                            {plan} ({subStatus})
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3">
-                          {u.hasPassword ? (
-                            <span className="inline-flex items-center gap-1 text-stone-700 dark:text-stone-300">
-                              <CheckCircle2 className="w-3 h-3 text-emerald-500" />
-                              Configured
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
-                              <Clock className="w-3 h-3" />
-                              Awaiting setup
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          {u.disabled ? (
-                            <span className="inline-flex items-center gap-1 text-red-500 font-medium">
-                              <Ban className="w-3 h-3" />
-                              Disabled
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
-                              <CheckCircle2 className="w-3 h-3" />
-                              Active
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-stone-500 dark:text-stone-400 font-mono-code tabular-nums">
-                          {u.lastLoginAt ? new Date(u.lastLoginAt).toLocaleString() : 'Never'}
-                        </td>
-                        <td className="py-2.5 pl-3 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setConfirmDeleteTarget(null);
-                                setConfirmResetTarget(null);
-                                setProGrantTarget({ user: u, revoke: plan === 'pro' });
-                                setProGrantReason('');
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
-                            >
-                              <Sparkles className="w-3 h-3 text-[#E07A5F]" />
-                              <span>{plan === 'pro' ? strings.revokePro : strings.grantPro}</span>
-                            </button>
-                            {!isSelf && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setProGrantTarget(null);
-                                    setConfirmDeleteTarget(null);
-                                    setConfirmResetTarget(u);
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
-                                >
-                                  <KeyRound className="w-3 h-3" />
-                                  <span>Reset password</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleDisable(u)}
-                                  className="rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1 hover:border-[#E07A5F] cursor-pointer"
-                                >
-                                  {u.disabled ? 'Enable' : 'Disable'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setProGrantTarget(null);
-                                    setConfirmResetTarget(null);
-                                    setConfirmDeleteTarget(u);
-                                  }}
-                                  title="Delete user"
-                                  className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {proGrantTarget && (
-            <form
-              onSubmit={handleSubmitProGrant}
-              className="rounded-xl border border-[#E07A5F]/40 bg-[#E07A5F]/8 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-            >
-              <span className="font-medium text-stone-800 dark:text-stone-200">
-                {proGrantTarget.revoke ? strings.revokePro : strings.grantProTitle} for{' '}
-                <strong>{proGrantTarget.user.email}</strong>:
-              </span>
-              <div className="flex flex-1 min-w-[240px] items-center gap-2">
-                <input
-                  type="text"
-                  value={proGrantReason}
-                  onChange={(e) => setProGrantReason(e.target.value)}
-                  placeholder={strings.grantProPlaceholder}
-                  required
-                  minLength={3}
-                  className="flex-1 rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#11100E] px-2.5 py-1.5 text-xs text-stone-900 dark:text-[#F5EFE6]"
-                />
-                <button
-                  type="submit"
-                  disabled={proGrantSaving}
-                  className="rounded-lg bg-[#E07A5F] px-3 py-1.5 font-medium text-white cursor-pointer disabled:opacity-50"
-                >
-                  {proGrantSaving
-                    ? 'Saving...'
-                    : proGrantTarget.revoke
-                    ? strings.revokePro
-                    : strings.grantPro}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setProGrantTarget(null)}
-                  className="rounded-lg border border-stone-300 dark:border-stone-700 px-3 py-1.5 cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          )}
-
-          {confirmResetTarget && (
-            <div className="rounded-xl border border-[#E07A5F]/40 bg-[#E07A5F]/8 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span>
-                Clear password for <strong>{confirmResetTarget.email}</strong> and revoke active sessions? They will set a new password via &quot;Create your password&quot;.
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleResetPassword(confirmResetTarget)}
-                  className="rounded-lg bg-[#E07A5F] px-3 py-1.5 font-medium text-white cursor-pointer"
-                >
-                  Confirm Reset
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmResetTarget(null)}
-                  className="rounded-lg border border-stone-300 dark:border-stone-700 px-3 py-1.5 cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {confirmDeleteTarget && (
-            <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span>
-                Permanently delete <strong>{confirmDeleteTarget.email}</strong> and all their saved chats and keys?
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleDeleteUser(confirmDeleteTarget)}
-                  className="rounded-lg bg-red-600 px-3 py-1.5 font-medium text-white cursor-pointer"
-                >
-                  Confirm Delete
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteTarget(null)}
-                  className="rounded-lg border border-stone-300 dark:border-stone-700 px-3 py-1.5 cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Audit Log */}
-        <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4">
-          <div className="flex items-center gap-2">
-            <ClipboardList className="w-4 h-4 text-[#E07A5F]" />
-            <h2 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-              Admin Audit Log
-            </h2>
-          </div>
-
-          <div className="max-h-72 overflow-y-auto space-y-2">
-            {logs.length === 0 ? (
-              <p className="text-xs text-stone-400">No audit entries yet.</p>
-            ) : (
-              logs.map((entry) => (
-                <div
-                  key={entry.id}
-                  className="rounded-xl border border-stone-100 dark:border-stone-800/80 bg-stone-50/70 dark:bg-[#12100E] px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div>
-                    <span className="font-semibold text-[#E07A5F]">{entry.action}</span>{' '}
-                    <span className="text-stone-700 dark:text-stone-300">
-                      by <strong>{entry.actorEmail}</strong>
-                      {entry.targetEmail ? ` → ${entry.targetEmail}` : ''}
-                    </span>
-                    <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                      {entry.details}
+              <div className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-6 space-y-6 shadow-sm">
+                <div className="flex items-center gap-6">
+                  <div className="p-3 rounded-2xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E]">
+                    <MarcoLogo variant="full" className="w-32" />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium">Current Logo Preview</div>
+                    <div className="text-[11px] text-stone-500">
+                      Applied instantly to header, sidebar, welcome screen, and footer.
                     </div>
                   </div>
-                  <span className="text-[11px] text-stone-400 font-mono-code tabular-nums">
-                    {new Date(entry.createdAt).toLocaleString()}
-                  </span>
                 </div>
-              ))
-            )}
-          </div>
-        </section>
+
+                <div className="space-y-3 pt-2">
+                  <label className="block text-xs font-medium text-stone-700 dark:text-stone-300">
+                    Upload New Logo File
+                  </label>
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="file"
+                      accept="image/png, image/jpeg, image/svg+xml"
+                      onChange={handleLogoUpload}
+                      className="text-xs text-stone-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[#E07A5F] file:text-white hover:file:bg-[#cf6a4f] cursor-pointer"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-stone-200 dark:border-stone-800 flex justify-between items-center">
+                  <button
+                    type="button"
+                    onClick={handleResetLogo}
+                    className="rounded-xl border border-stone-300 dark:border-stone-700 px-4 py-2 text-xs font-medium hover:border-red-400 hover:text-red-500 cursor-pointer"
+                  >
+                    Reset to Default Logo
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* SECTION B: SUGGESTION CHIPS */}
+          {activeSubTab === 'chips' && (
+            <div className="max-w-3xl space-y-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="font-serif-display text-xl font-medium">Suggestion Chips Management</h2>
+                  <p className="text-xs text-stone-500 dark:text-stone-400">
+                    Configure quick prompt chips shown on the empty chat home screen.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleResetChips}
+                  className="rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-2 text-xs font-medium hover:border-[#E07A5F] cursor-pointer"
+                >
+                  Reset to Default Chips
+                </button>
+              </div>
+
+              {/* Add / Edit Chip Form */}
+              <form onSubmit={handleSaveChip} className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4 shadow-sm">
+                <h3 className="text-sm font-semibold">{editingChipId ? 'Edit Suggestion Chip' : 'Add New Suggestion Chip'}</h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Chip Label</label>
+                    <input
+                      type="text"
+                      value={chipLabel}
+                      onChange={(e) => setChipLabel(e.target.value)}
+                      placeholder="e.g. Summarize research"
+                      required
+                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Icon</label>
+                    <select
+                      value={chipIcon}
+                      onChange={(e) => setChipIcon(e.target.value)}
+                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    >
+                      <option value="Cpu">Cpu / System</option>
+                      <option value="Code">Code / Developer</option>
+                      <option value="BarChart">BarChart / Data</option>
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Full Prompt Text</label>
+                  <textarea
+                    rows={2}
+                    value={chipPrompt}
+                    onChange={(e) => setChipPrompt(e.target.value)}
+                    placeholder="Full prompt inserted when clicked..."
+                    required
+                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] p-3 text-xs focus:outline-none focus:border-[#E07A5F]"
+                  />
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-4 py-2 text-xs font-medium cursor-pointer"
+                  >
+                    {editingChipId ? 'Save Chip' : 'Add Chip'}
+                  </button>
+                  {editingChipId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingChipId(null);
+                        setChipLabel('');
+                        setChipPrompt('');
+                      }}
+                      className="rounded-xl border border-stone-300 px-4 py-2 text-xs cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </form>
+
+              {/* Chips List */}
+              <div className="space-y-3">
+                {chips.map((c, idx) => (
+                  <div
+                    key={c.id}
+                    className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-4 flex items-center justify-between gap-4 shadow-sm"
+                  >
+                    <div className="min-w-0 space-y-1 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-xs">{c.label}</span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] uppercase font-semibold ${c.enabled ? 'bg-emerald-500/15 text-emerald-600' : 'bg-stone-200 dark:bg-stone-800 text-stone-400'}`}>
+                          {c.enabled ? 'Enabled' : 'Disabled'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-stone-500 truncate">{c.prompt}</p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleMoveChip(idx, 'up')}
+                        disabled={idx === 0}
+                        title="Move Up"
+                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveChip(idx, 'down')}
+                        disabled={idx === chips.length - 1}
+                        title="Move Down"
+                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleChip(c.id)}
+                        className="px-2.5 py-1 rounded-lg border border-stone-200 dark:border-stone-700 text-xs cursor-pointer"
+                      >
+                        {c.enabled ? 'Disable' : 'Enable'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleEditChip(c)}
+                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 hover:border-[#E07A5F] cursor-pointer"
+                      >
+                        <Edit className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteChip(c.id)}
+                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 hover:text-red-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* SECTION C: SITE TEXT SETTINGS */}
+          {activeSubTab === 'settings' && (
+            <div className="max-w-2xl space-y-6">
+              <div className="space-y-1">
+                <h2 className="font-serif-display text-xl font-medium">Site Text Settings</h2>
+                <p className="text-xs text-stone-500 dark:text-stone-400">
+                  Customize branding titles, tagline, hero heading, and greeting messages.
+                </p>
+              </div>
+
+              <form onSubmit={handleSaveSettings} className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-6 space-y-4 shadow-sm">
+                <div>
+                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Site Name</label>
+                  <input
+                    type="text"
+                    value={settings.siteName}
+                    onChange={(e) => setSettings({ ...settings, siteName: e.target.value })}
+                    required
+                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Tagline</label>
+                  <input
+                    type="text"
+                    value={settings.tagline}
+                    onChange={(e) => setSettings({ ...settings, tagline: e.target.value })}
+                    required
+                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Hero Heading</label>
+                  <input
+                    type="text"
+                    value={settings.heroTitle}
+                    onChange={(e) => setSettings({ ...settings, heroTitle: e.target.value })}
+                    required
+                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                  />
+                </div>
+
+                <div className="pt-2 border-t border-stone-200 dark:border-stone-800 space-y-3">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">Greeting Message Patterns</h3>
+                  
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Morning (05:00 - 11:59)</label>
+                    <input
+                      type="text"
+                      value={settings.greetings.morning}
+                      onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, morning: e.target.value } })}
+                      required
+                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Afternoon (12:00 - 16:59)</label>
+                    <input
+                      type="text"
+                      value={settings.greetings.afternoon}
+                      onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, afternoon: e.target.value } })}
+                      required
+                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Evening (17:00 - 20:59)</label>
+                    <input
+                      type="text"
+                      value={settings.greetings.evening}
+                      onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, evening: e.target.value } })}
+                      required
+                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Night (21:00 - 04:59)</label>
+                    <input
+                      type="text"
+                      value={settings.greetings.night}
+                      onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, night: e.target.value } })}
+                      required
+                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    />
+                  </div>
+                </div>
+
+                <div className="pt-3">
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-5 py-2.5 text-xs font-semibold cursor-pointer"
+                  >
+                    Save Site Settings
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* SECTION D: USER MANAGEMENT */}
+          {activeSubTab === 'users' && (
+            <div className="max-w-4xl space-y-6">
+              <div className="space-y-1">
+                <h2 className="font-serif-display text-xl font-medium">User Accounts Management</h2>
+                <p className="text-xs text-stone-500 dark:text-stone-400">
+                  View all registered users, toggle admin privileges, or remove accounts.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] overflow-hidden shadow-sm">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500 font-medium">
+                        <th className="py-3 px-4">Name</th>
+                        <th className="py-3 px-4">Email</th>
+                        <th className="py-3 px-4">Role</th>
+                        <th className="py-3 px-4">Joined Date</th>
+                        <th className="py-3 px-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100 dark:divide-stone-800/60">
+                      {usersList.map((u) => {
+                        const isMainAdmin = u.email === 'sonisujal591@gmail.com';
+                        return (
+                          <tr key={u.email} className="hover:bg-stone-50 dark:hover:bg-stone-900/40">
+                            <td className="py-3 px-4 font-medium">{u.name}</td>
+                            <td className="py-3 px-4 text-stone-500">{u.email}</td>
+                            <td className="py-3 px-4">
+                              <span className={`px-2.5 py-1 rounded text-[10px] uppercase font-semibold ${u.role === 'admin' ? 'bg-[#E07A5F] text-white' : 'bg-stone-200 dark:bg-stone-800 text-stone-600 dark:text-stone-300'}`}>
+                                {u.role}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-stone-500">{u.joinedDate || '2026-01-01'}</td>
+                            <td className="py-3 px-4 text-right space-x-2">
+                              {!isMainAdmin && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleRole(u.email)}
+                                    className="px-2.5 py-1 rounded-lg border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] cursor-pointer"
+                                  >
+                                    Make {u.role === 'admin' ? 'User' : 'Admin'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteUser(u.email)}
+                                    className="px-2.5 py-1 rounded-lg border border-red-500/40 text-red-600 hover:bg-red-500/10 cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                </>
+                              )}
+                              {isMainAdmin && (
+                                <span className="text-[11px] text-stone-400 italic">Primary Admin (Locked)</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
       </div>
     </div>
   );
