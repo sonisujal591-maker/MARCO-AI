@@ -1,16 +1,30 @@
 services:
   - type: web
-    name: cairn-chat
+    name: marco-ai
     runtime: node
     plan: free
     buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
-    healthCheckPath: /api/health
+    healthCheckPath: /healthz
     envVars:
       - key: NODE_ENV
         value: production
-      - key: APP_PASSWORD
+      - key: ADMIN_EMAIL
         sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ALLOWED_EMAILS
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: GUEST_MODE_KEYS
+        value: "byok"
+      - key: GUEST_RATE_LIMIT
+        value: "20"
+      - key: SHARED_API_KEYS
+        value: "false"
       - key: GROQ_API_KEY
         sync: false
       - key: OPENAI_API_KEY
@@ -18,4 +32,12 @@ services:
       - key: ANTHROPIC_API_KEY
         sync: false
       - key: GEMINI_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: BRAVE_API_KEY
+        sync: false
+      - key: OPENWEATHER_API_KEY
+        sync: false
+      - key: GOOGLE_PLACES_API_KEY
         sync: false

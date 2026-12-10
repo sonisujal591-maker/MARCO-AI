@@ -1,0 +1,196 @@
+export type LlmProviderId = 'groq' | 'openai' | 'anthropic' | 'gemini';
+export type IntegrationKeyId =
+  | LlmProviderId
+  | 'tavily'
+  | 'brave'
+  | 'openweather'
+  | 'google_places';
+
+export type ModelCapability = 'chat' | 'vision' | 'reasoning' | 'image-gen' | 'hidden';
+export type ThemeMode = 'dark' | 'light';
+export type UiLanguage = 'en' | 'gu';
+export type UserRole = 'admin' | 'user';
+
+export interface UserPublic {
+  id: string;
+  email: string;
+  role: UserRole;
+  hasPassword: boolean;
+  disabled: boolean;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+export interface AllowedEmailEntry {
+  email: string;
+  role: UserRole;
+  source: 'env' | 'admin';
+  hasAccount: boolean;
+  hasPassword: boolean;
+  createdAt: string | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actorUserId: string | null;
+  actorEmail: string;
+  action: string;
+  targetEmail: string | null;
+  details: string;
+  createdAt: string;
+}
+
+export interface ClassifiedModel {
+  id: string;
+  label: string;
+  providerId: LlmProviderId;
+  capability: ModelCapability;
+  supportsStreaming: boolean;
+  supportsVision: boolean;
+  supportsReasoning: boolean;
+  hiddenReason?: string;
+  contextWindow?: number;
+  inputCostPer1M?: number;
+  outputCostPer1M?: number;
+}
+
+export interface ProviderSummary {
+  id: LlmProviderId;
+  name: string;
+  shortName: string;
+  connected: boolean;
+  source: 'vault' | 'shared' | 'env' | 'none';
+  last4?: string;
+  lastSyncedAt?: string | null;
+  statusMessage: string;
+  models: ClassifiedModel[];
+  hiddenModels: ClassifiedModel[];
+}
+
+export interface IntegrationKeyStatus {
+  id: IntegrationKeyId;
+  name: string;
+  category: 'llm' | 'search' | 'optional';
+  envVarName: string;
+  connected: boolean;
+  source: 'vault' | 'shared' | 'env' | 'none';
+  last4?: string;
+  description: string;
+}
+
+export interface UploadedFilePayload {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'text' | 'image';
+  extractedText?: string;
+  imageDataUrl?: string;
+}
+
+export interface SearchSource {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export interface MessageMetrics {
+  promptTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  responseTimeMs: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  reasoning?: string;
+  providerId?: LlmProviderId;
+  modelId?: string;
+  attachments?: Array<{ name: string; kind: 'text' | 'image'; imageDataUrl?: string }>;
+  generatedImage?: {
+    dataUrl: string;
+    prompt: string;
+    modelId: string;
+    providerId: LlmProviderId;
+  };
+  sources?: SearchSource[];
+  metrics?: MessageMetrics;
+  comparePeerId?: string;
+  createdAt: string;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  pinned?: boolean;
+  projectId?: string | null;
+  systemPrompt?: string;
+  providerId: LlmProviderId;
+  modelId: string;
+  shareId?: string | null;
+  messages: ChatMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  customInstruction: string;
+  files: UploadedFilePayload[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  tag: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface MarcoSettings {
+  defaultProvider: LlmProviderId;
+  defaultModel: string;
+  temperature: number;
+  maxTokens: number;
+  topP: number;
+  systemPrompt: string;
+  showHiddenModels: boolean;
+  theme: ThemeMode;
+  language: UiLanguage;
+  features: {
+    webSearch: boolean;
+    imageGen: boolean;
+    codePreview: boolean;
+    voice: boolean;
+  };
+}
+
+export type GuestModeKeys = 'admin' | 'none' | 'byok';
+
+export interface GuestConfig {
+  mode: GuestModeKeys;
+  rateLimitPerHour: number;
+  allowImageGen: boolean;
+  allowWebSearch: boolean;
+  maxUploadBytes: number;
+}
+
+export interface AuthStatus {
+  authenticated: boolean;
+  needsBootstrap: boolean;
+  sharedKeysEnabled: boolean;
+  guestConfig: GuestConfig;
+  user: UserPublic | null;
+  expiresAt: string | null;
+}
+
+export interface ArtifactPayload {
+  title: string;
+  language: string;
+  code: string;
+}
