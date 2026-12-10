@@ -1372,6 +1372,29 @@ export async function createMarcoApp(options?: {
     }
   });
 
+  app.post('/api/ai/chat', async (req: Request, res: Response) => {
+    try {
+      const { prompt } = req.body;
+      if (!prompt || typeof prompt !== 'string') {
+        return res.status(400).json({ error: 'Prompt is required.', code: 'VALIDATION_ERROR' });
+      }
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({ error: 'Gemini API key is not configured on the server.', code: 'API_KEY_MISSING' });
+      }
+      const { GoogleGenAI } = await import('@google/genai');
+      const ai = new GoogleGenAI({ apiKey });
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt,
+      });
+      return res.json({ reply: response.text || 'No response generated.' });
+    } catch (err) {
+      logError('gemini_ai_chat_failed', { reason: err instanceof Error ? err.message : 'unknown' });
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'AI chat failed.', code: 'AI_CHAT_FAILED' });
+    }
+  });
+
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.', code: 'NOT_FOUND' });
   });
