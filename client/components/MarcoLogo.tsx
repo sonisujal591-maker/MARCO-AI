@@ -10,7 +10,7 @@ interface MarcoLogoProps {
 
 /**
  * Brand mark for MARCO AI: renders a crisp geometric faceted "M" emblem
- * in warm copper (#E07A5F) and gold (#F2B880), or a custom uploaded logo
+ * in warm copper (#E8805A) and gold (#F4BE88), or a custom uploaded logo
  * stored in localStorage (`marco_logo`).
  */
 export const MarcoLogo: React.FC<MarcoLogoProps> = ({
@@ -47,15 +47,17 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
   if (customLogoSrc) {
     if (variant === 'full') {
       return (
-        <span
-          className={`inline-flex items-center justify-center rounded-2xl ${
-            heroGlow ? 'drop-shadow-[0_14px_30px_rgba(224,122,95,0.22)]' : ''
-          } ${className}`}
-        >
+        <span className={`relative inline-flex items-center justify-center ${className}`}>
+          {heroGlow && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-5 rounded-full bg-[radial-gradient(circle,rgba(232,128,90,0.28)_0%,rgba(139,92,246,0.16)_45%,transparent_72%)] blur-xl"
+            />
+          )}
           <img
             src={customLogoSrc}
             alt="MARCO AI"
-            className="w-full h-auto max-w-[220px] rounded-xl object-contain select-none"
+            className="relative w-full h-auto max-w-[200px] rounded-2xl object-contain select-none"
           />
         </span>
       );
@@ -63,7 +65,7 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
 
     return (
       <span
-        className={`inline-flex items-center justify-center shrink-0 overflow-hidden rounded-xl border border-stone-200/80 dark:border-stone-800 ${className}`}
+        className={`inline-flex items-center justify-center shrink-0 overflow-hidden rounded-xl border border-slate-200/80 dark:border-white/10 ${className}`}
         style={className ? undefined : { width: size, height: size }}
       >
         <img
@@ -85,38 +87,36 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
     >
       <defs>
         <linearGradient id={`${gradId}-bg`} x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1E1916" />
-          <stop offset="100%" stopColor="#120F0D" />
+          <stop offset="0%" stopColor="#161822" />
+          <stop offset="100%" stopColor="#090A0F" />
         </linearGradient>
-        <linearGradient id={`${gradId}-copper`} x1="12" y1="14" x2="52" y2="50" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F4BE88" />
-          <stop offset="50%" stopColor="#E07A5F" />
+        <linearGradient id={`${gradId}-copper`} x1="10" y1="10" x2="54" y2="54" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#F6C492" />
+          <stop offset="50%" stopColor="#E8805A" />
           <stop offset="100%" stopColor="#C4563B" />
         </linearGradient>
         <linearGradient id={`${gradId}-accent`} x1="16" y1="18" x2="48" y2="46" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFE1B8" />
-          <stop offset="100%" stopColor="#E07A5F" />
+          <stop offset="0%" stopColor="#FFE4C2" />
+          <stop offset="55%" stopColor="#F29F7D" />
+          <stop offset="100%" stopColor="#E8805A" />
         </linearGradient>
       </defs>
-      {/* Rounded geometric studio tile */}
       <rect
         x="2"
         y="2"
         width="60"
         height="60"
-        rx="16"
+        rx="18"
         fill={`url(#${gradId}-bg)`}
         stroke={`url(#${gradId}-copper)`}
-        strokeWidth="2.2"
+        strokeWidth="2"
       />
-      {/* Architectural hexagonal frame */}
       <path
         d="M32 9L52 20.5V43.5L32 55L12 43.5V20.5L32 9Z"
         stroke={`url(#${gradId}-copper)`}
-        strokeOpacity="0.32"
-        strokeWidth="1.5"
+        strokeOpacity="0.34"
+        strokeWidth="1.4"
       />
-      {/* Interlocking geometric M */}
       <path
         d="M17.5 44V21.5L32 34.5L46.5 21.5V44"
         stroke={`url(#${gradId}-accent)`}
@@ -124,7 +124,6 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      {/* Center apex diamond spark */}
       <path
         d="M32 16L35.2 21.5L32 27L28.8 21.5L32 16Z"
         fill={`url(#${gradId}-accent)`}
@@ -135,20 +134,36 @@ export const MarcoLogo: React.FC<MarcoLogoProps> = ({
   if (variant === 'full') {
     return (
       <span
-        className={`inline-flex flex-col items-center justify-center gap-2.5 select-none ${
-          heroGlow ? 'drop-shadow-[0_14px_32px_rgba(224,122,95,0.22)]' : ''
-        } ${className}`}
+        className={`relative inline-flex flex-col items-center justify-center gap-3 select-none ${className}`}
         aria-label="MARCO AI"
       >
-        <span className="w-16 h-16 sm:w-[74px] sm:h-[74px] inline-flex items-center justify-center">
-          <EmblemMark />
+        {/* Glowing Logo Orb & Halo */}
+        <span className="relative inline-flex items-center justify-center">
+          {heroGlow && (
+            <>
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-6 rounded-full bg-[radial-gradient(circle,rgba(232,128,90,0.34)_0%,rgba(139,92,246,0.18)_48%,rgba(91,141,239,0.08)_72%,transparent_80%)] blur-xl"
+              />
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-2 rounded-full border border-[#E8805A]/25 dark:border-white/15 bg-white/40 dark:bg-white/[0.03] backdrop-blur-md"
+              />
+            </>
+          )}
+          <span className="relative w-16 h-16 sm:w-[74px] sm:h-[74px] inline-flex items-center justify-center rounded-2xl shadow-[0_12px_36px_-10px_rgba(232,128,90,0.45)]">
+            <EmblemMark />
+          </span>
         </span>
+
         <span className="flex flex-col items-center leading-none">
           <span className="inline-flex items-baseline gap-1.5 font-serif-display text-xl sm:text-2xl font-semibold tracking-tight">
-            <span className="text-stone-900 dark:text-[#F5EFE6]">MARCO</span>
-            <span className="text-[#E07A5F]">AI</span>
+            <span className="text-slate-900 dark:text-[#F5F6FA]">MARCO</span>
+            <span className="bg-gradient-to-r from-[#F4BE88] via-[#E8805A] to-[#D1603D] bg-clip-text text-transparent">
+              AI
+            </span>
           </span>
-          <span className="mt-1 text-[9px] sm:text-[10px] font-medium uppercase tracking-[0.28em] text-stone-500 dark:text-[#A3927D]">
+          <span className="mt-1.5 text-[10px] font-medium tracking-[0.24em] uppercase text-slate-500 dark:text-[#909BB3]">
             Multi-Model Studio
           </span>
         </span>

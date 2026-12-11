@@ -184,13 +184,13 @@ _buf.getvalue()
   };
 
   return (
-    <aside className="w-full lg:w-[46%] xl:w-[44%] border-l border-stone-200 dark:border-stone-800 bg-white dark:bg-[#141210] flex flex-col h-full shrink-0">
-      <div className="px-4 py-3 border-b border-stone-200 dark:border-stone-800 flex items-center justify-between gap-2">
+    <aside className="w-full lg:w-[46%] xl:w-[44%] border-l border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#08090E] flex flex-col h-full shrink-0">
+      <div className="px-4 py-3 border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-stone-900 dark:text-[#F5EFE6] truncate">
+          <h3 className="text-sm font-semibold text-slate-900 dark:text-[#F5F6FA] truncate">
             {artifact.title}
           </h3>
-          <p className="text-[11px] text-stone-500 dark:text-stone-400">
+          <p className="text-[11px] text-slate-500 dark:text-[#909BB3]">
             Sandboxed preview • {artifact.language.toUpperCase()}
           </p>
         </div>
@@ -201,7 +201,7 @@ _buf.getvalue()
               type="button"
               onClick={handleRunPython}
               disabled={pyRunning}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#E07A5F] hover:bg-[#cf6a4f] px-2.5 py-1.5 text-xs font-medium text-white cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-full marco-cta-gradient px-3 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" />
               <span>{pyRunning ? 'Running...' : 'Run Python'}</span>
@@ -213,7 +213,7 @@ _buf.getvalue()
                 setTab('preview');
                 setRunCounter((c) => c + 1);
               }}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#E07A5F] hover:bg-[#cf6a4f] px-2.5 py-1.5 text-xs font-medium text-white cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-full marco-cta-gradient px-3 py-1.5 text-xs font-semibold text-white cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
               <span>Re-run JS</span>
@@ -223,7 +223,7 @@ _buf.getvalue()
           <button
             type="button"
             onClick={handleCopy}
-            className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
+            className="p-1.5 rounded-full border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-[#E8805A] cursor-pointer"
             title="Copy code"
           >
             {copied ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
@@ -231,7 +231,7 @@ _buf.getvalue()
           <button
             type="button"
             onClick={handleDownload}
-            className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
+            className="p-1.5 rounded-full border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-[#E8805A] cursor-pointer"
             title="Download artifact"
           >
             <Download className="w-4 h-4" />
@@ -239,7 +239,7 @@ _buf.getvalue()
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-stone-500 hover:text-stone-900 dark:hover:text-white cursor-pointer"
+            className="p-1.5 rounded-full text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
             aria-label="Close artifact panel"
           >
             <X className="w-4 h-4" />
@@ -247,14 +247,14 @@ _buf.getvalue()
         </div>
       </div>
 
-      <div className="px-4 py-2 border-b border-stone-200 dark:border-stone-800 flex items-center gap-2 bg-stone-50 dark:bg-[#191613]">
+      <div className="px-4 py-2 border-b border-slate-200 dark:border-white/[0.08] flex items-center gap-2 bg-slate-50 dark:bg-[#0D0F16]">
         <button
           type="button"
           onClick={() => setTab('preview')}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer ${
+          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium cursor-pointer ${
             tab === 'preview'
-              ? 'bg-[#E07A5F] text-white'
-              : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+              ? 'marco-cta-gradient text-white'
+              : 'text-slate-600 dark:text-[#909BB3] hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           {isPython ? <Terminal className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
@@ -263,10 +263,10 @@ _buf.getvalue()
         <button
           type="button"
           onClick={() => setTab('code')}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium cursor-pointer ${
+          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium cursor-pointer ${
             tab === 'code'
-              ? 'bg-[#E07A5F] text-white'
-              : 'text-stone-600 dark:text-stone-400 hover:text-stone-900 dark:hover:text-white'
+              ? 'marco-cta-gradient text-white'
+              : 'text-slate-600 dark:text-[#909BB3] hover:text-slate-900 dark:hover:text-white'
           }`}
         >
           <Code2 className="w-3.5 h-3.5" />
@@ -276,11 +276,11 @@ _buf.getvalue()
 
       <div className="flex-1 overflow-auto">
         {tab === 'code' ? (
-          <pre className="p-4 text-xs font-mono-code leading-relaxed text-stone-800 dark:text-stone-200 whitespace-pre-wrap">
+          <pre className="p-4 text-xs font-mono-code leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap">
             {artifact.code}
           </pre>
         ) : isPython ? (
-          <div className="p-4 font-mono-code text-xs leading-relaxed text-stone-800 dark:text-stone-200 whitespace-pre-wrap">
+          <div className="p-4 font-mono-code text-xs leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap">
             {pyOutput || 'Click "Run Python" above to execute this script in-browser via Pyodide.'}
           </div>
         ) : (
@@ -289,7 +289,7 @@ _buf.getvalue()
             title={artifact.title}
             sandbox="allow-scripts"
             srcDoc={srcDoc}
-            className="w-full h-full border-0 bg-[#11100E]"
+            className="w-full h-full border-0 bg-[#050507]"
           />
         )}
       </div>

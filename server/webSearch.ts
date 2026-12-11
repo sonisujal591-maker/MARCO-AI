@@ -1,22 +1,36 @@
 import type { SearchSource } from '../shared/types';
-import { resolveUserIntegrationKey } from './db';
 
-async function runWebSearchWithKeys(
-  keys: { tavily?: string | null; brave?: string | null },
-  query: string
-): Promise<{
+export async function runWebSearchStateless(opts: {
+  query: string;
+  searchKey?: string;
+  searchProvider?: 'tavily' | 'brave';
+}): Promise<{
   provider: 'tavily' | 'brave' | 'none';
   sources: SearchSource[];
 }> {
-  const cleanQuery = query.trim().slice(0, 400);
+  const cleanQuery = opts.query.trim().slice(0, 400);
   if (!cleanQuery) return { provider: 'none', sources: [] };
 
-  if (keys.tavily) {
+  const tavilyKey =
+    (opts.searchProvider === 'tavily' && opts.searchKey?.trim()) ||
+    (!opts.searchProvider && opts.searchKey?.trim().startsWith('tvly-') ? opts.searchKey.trim() : null) ||
+    (process.env.TAVILY_API_KEY || '').trim() ||
+    null;
+
+  const braveKey =
+    (opts.searchProvider === 'brave' && opts.searchKey?.trim()) ||
+    (!opts.searchProvider && opts.searchKey?.trim() && !opts.searchKey.trim().startsWith('tvly-')
+      ? opts.searchKey.trim()
+      : null) ||
+    (process.env.BRAVE_API_KEY || '').trim() ||
+    null;
+
+  if (tavilyKey) {
     const res = await fetch('https://api.tavily.com/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        api_key: keys.tavily,
+        api_key: tavilyKey,
         query: cleanQuery,
         max_results: 5,
         include_answer: false,
@@ -39,12 +53,12 @@ async function runWebSearchWithKeys(
     }
   }
 
-  if (keys.brave) {
+  if (braveKey) {
     const res = await fetch(
       `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(cleanQuery)}&count=5`,
       {
         headers: {
-          'X-Subscription-Token': keys.brave,
+          'X-Subscription-Token': braveKey,
           Accept: 'application/json',
         },
         signal: AbortSignal.timeout(12_000),
@@ -69,39 +83,10 @@ async function runWebSearchWithKeys(
   return { provider: 'none', sources: [] };
 }
 
-export async function runWebSearchForUser(
-  userId: string,
-  query: string
-): Promise<{
-  provider: 'tavily' | 'brave' | 'none';
-  sources: SearchSource[];
-}> {
-  return runWebSearchWithKeys(
-    {
-      tavily: resolveUserIntegrationKey(userId, 'tavily').apiKey,
-      brave: resolveUserIntegrationKey(userId, 'brave').apiKey,
-    },
-    query
-  );
-}
-
-export async function runWebSearchForGuest(query: string): Promise<{
-  provider: 'tavily' | 'brave' | 'none';
-  sources: SearchSource[];
-}> {
-  return runWebSearchWithKeys(
-    {
-      tavily: (process.env.TAVILY_API_KEY || '').trim() || null,
-      brave: (process.env.BRAVE_API_KEY || '').trim() || null,
-    },
-    query
-  );
-}
-
-export async function fetchWeatherCardForUser(userId: string, city: string) {
-  const key = resolveUserIntegrationKey(userId, 'openweather').apiKey;
+export async function fetchWeatherCardStateless(city: string, userApiKey?: string) {
+  const key = userApiKey?.trim() || (process.env.OPENWEATHER_API_KEY || '').trim();
   if (!key) {
-    throw new Error('OpenWeather API key is not configured in Settings.');
+    throw new Error('OpenWeather API key is not configured in Settings or environment.');
   }
   const res = await fetch(
     `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(city)}&units=metric&appid=${encodeURIComponent(
@@ -129,10 +114,10 @@ export async function fetchWeatherCardForUser(userId: string, city: string) {
   };
 }
 
-export async function fetchPlacesCardForUser(userId: string, query: string) {
-  const key = resolveUserIntegrationKey(userId, 'google_places').apiKey;
+export async function fetchPlacesCardStateless(query: string, userApiKey?: string) {
+  const key = userApiKey?.trim() || (process.env.GOOGLE_PLACES_API_KEY || '').trim();
   if (!key) {
-    throw new Error('Google Places API key is not configured in Settings.');
+    throw new Error('Google Places API key is not configured in Settings or environment.');
   }
   const res = await fetch(
     `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(

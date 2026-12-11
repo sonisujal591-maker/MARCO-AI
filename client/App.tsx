@@ -1,62 +1,77 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { isChatCapableModel } from '../shared/modelClassifier';
 import type {
-  AuthStatus,
   BillingStatusResponse,
   Conversation,
   GuestConfig,
+  IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
   MarcoSettings,
   Project,
   PromptTemplate,
   ProviderSummary,
+  UserPublic,
 } from '../shared/types';
-import { AdminPanelView } from './components/AdminPanelView';
-import { BillingSuccessView } from './components/BillingSuccessView';
 import { ChatView } from './components/ChatView';
-import { LoginView } from './components/LoginView';
-import { PricingView } from './components/PricingView';
-import { ProjectsModal } from './components/ProjectsModal';
-import { PromptLibraryModal } from './components/PromptLibraryModal';
-import { SettingsView } from './components/SettingsView';
-import { SharedView } from './components/SharedView';
 import { Sidebar } from './components/Sidebar';
+import { fetchEnvModels } from './services/api';
 import {
-  deleteConversation,
-  fetchBillingMe,
-  fetchConversations,
-  fetchModelsAndSettings,
-  fetchProjects,
-  fetchPromptTemplates,
-  fetchSettingsBundle,
-  getAuthStatus,
-  logoutWorkspace,
-  saveConversation,
-  setClientSessionActive,
-  setOnSessionExpired,
-  syncModels,
-  updateSettings,
-} from './services/api';
-import {
-  type GuestByokStore,
-  buildGuestKeyStatuses,
-  loadGuestByokStore,
-  loadGuestConversations,
-  loadGuestSettings,
-  mergeGuestProviders,
-  removeGuestByokKey,
-  saveGuestByokKey,
-  saveGuestConversations,
-  saveGuestSettings,
+  buildMergedKeyStatuses,
+  mergeProvidersWithLocalKeys,
 } from './services/guestStorage';
+import {
+  type DecryptedIntegrationEntry,
+  deleteLocalConversation,
+  getActiveLocalAccount,
+  getLocalBillingStatus,
+  incrementLocalDailyUsage,
+  listLocalConversations,
+  listLocalProjects,
+  listLocalPrompts,
+  loadDecryptedIntegrationKeys,
+  loadLocalSettings,
+  migrateLegacyLocalStorage,
+  requestPersistentStorage,
+  saveLocalConversation,
+  saveLocalSettings,
+  signOutLocalAccount,
+} from './services/localDb';
+
+const GamesView = lazy(() =>
+  import('./components/GamesView').then((m) => ({ default: m.GamesView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const PricingView = lazy(() =>
+  import('./components/PricingView').then((m) => ({ default: m.PricingView }))
+);
+const BillingSuccessView = lazy(() =>
+  import('./components/BillingSuccessView').then((m) => ({ default: m.BillingSuccessView }))
+);
+const AdminPanelView = lazy(() =>
+  import('./components/AdminPanelView').then((m) => ({ default: m.AdminPanelView }))
+);
+const LoginView = lazy(() =>
+  import('./components/LoginView').then((m) => ({ default: m.LoginView }))
+);
+const SharedView = lazy(() =>
+  import('./components/SharedView').then((m) => ({ default: m.SharedView }))
+);
+const ProjectsModal = lazy(() =>
+  import('./components/ProjectsModal').then((m) => ({ default: m.ProjectsModal }))
+);
+const PromptLibraryModal = lazy(() =>
+  import('./components/PromptLibraryModal').then((m) => ({ default: m.PromptLibraryModal }))
+);
 
 const DEFAULT_GUEST_CONFIG: GuestConfig = {
   mode: 'byok',
-  rateLimitPerHour: 20,
-  allowImageGen: false,
-  allowWebSearch: false,
-  maxUploadBytes: 5 * 1024 * 1024,
+  rateLimitPerHour: 60,
+  allowImageGen: true,
+  allowWebSearch: true,
+  maxUploadBytes: 20 * 1024 * 1024,
 };
 
 const FALLBACK_SETTINGS: MarcoSettings = {
@@ -117,7 +132,6 @@ function createBlankConversation(
   projectId: string | null
 ): Conversation {
   const picked = pickDefaultChatModel(settings, providers);
-
   const now = new Date().toISOString();
   return {
     id: `chat-${crypto.randomUUID()}`,
@@ -131,176 +145,154 @@ function createBlankConversation(
   };
 }
 
-type AppView = 'chat' | 'settings' | 'admin' | 'pricing' | 'billing_success';
+function readSharePayloadFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  if (window.location.hash.startsWith('#share=')) {
+    return window.location.hash.slice('#share='.length) || null;
+  }
+  const params = new URLSearchParams(window.location.search);
+  return params.get('share');
+}
+
+type AppView = 'chat' | 'games' | 'settings' | 'admin' | 'pricing' | 'billing_success';
+
+const LazyFallback = () => (
+  <div className="flex-1 flex items-center justify-center bg-[#F6F7FB] dark:bg-[#050507] text-xs text-slate-500 dark:text-[#909BB3]">
+    Loading...
+  </div>
+);
 
 export default function App() {
-  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [ready, setReady] = useState(false);
+  const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
   const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
+  const [guestConfig, setGuestConfig] = useState<GuestConfig>(DEFAULT_GUEST_CONFIG);
   const [showSignInModal, setShowSignInModal] = useState(false);
   const [view, setView] = useState<AppView>(() => {
     const pathname = window.location.pathname;
     if (pathname === '/billing/success') return 'billing_success';
     if (pathname === '/pricing') return 'pricing';
+    if (pathname === '/games') return 'games';
     return 'chat';
   });
-  const [providers, setProviders] = useState<ProviderSummary[]>([]);
-  const [serverGuestProviders, setServerGuestProviders] = useState<ProviderSummary[]>([]);
-  const [keys, setKeys] = useState<IntegrationKeyStatus[]>([]);
+
+  const [envProviders, setEnvProviders] = useState<ProviderSummary[]>([]);
+  const [envKeys, setEnvKeys] = useState<IntegrationKeyStatus[]>([]);
+  const [localKeys, setLocalKeys] = useState<
+    Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>
+  >({});
   const [settings, setSettings] = useState<MarcoSettings>(FALLBACK_SETTINGS);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [prompts, setPrompts] = useState<PromptTemplate[]>([]);
-  const [guestByokStore, setGuestByokStore] = useState<GuestByokStore>(() => loadGuestByokStore());
   const [showProjectsModal, setShowProjectsModal] = useState(false);
   const [showPromptsModal, setShowPromptsModal] = useState(false);
   const [openMobileSidebar, setOpenMobileSidebar] = useState(false);
   const [draftInsertText, setDraftInsertText] = useState<string | null>(null);
-  const [shareIdParam, setShareIdParam] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('share');
-  });
+  const [sharePayload, setSharePayload] = useState<string | null>(() => readSharePayloadFromUrl());
 
-  const guestConfig = authStatus?.guestConfig ?? DEFAULT_GUEST_CONFIG;
-  const isAuthenticated = Boolean(authStatus?.authenticated && authStatus.user);
+  const userId = currentUser?.id || 'guest';
 
-  const guestConfigRef = useRef(guestConfig);
-  guestConfigRef.current = guestConfig;
+  const providers = useMemo(
+    () => mergeProvidersWithLocalKeys(envProviders, localKeys),
+    [envProviders, localKeys]
+  );
+
+  const keys = useMemo(
+    () => buildMergedKeyStatuses(envKeys, localKeys),
+    [envKeys, localKeys]
+  );
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', settings.theme === 'dark');
   }, [settings.theme]);
 
-  const refreshBilling = useCallback(async (): Promise<BillingStatusResponse | null> => {
-    if (!isAuthenticated) {
-      setBilling(null);
-      return null;
-    }
+  useEffect(() => {
+    const onHashChange = () => {
+      setSharePayload(readSharePayloadFromUrl());
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const refreshEnvModels = useCallback(async () => {
     try {
-      const next = await fetchBillingMe();
-      setBilling(next);
-      return next;
+      const res = await fetchEnvModels();
+      setEnvProviders(res.providers);
+      setEnvKeys(res.envKeys);
+      setGuestConfig(res.config);
+      return res.providers;
     } catch {
-      return null;
-    }
-  }, [isAuthenticated]);
-
-  const loadGuestWorkspace = useCallback(
-    async (cfg: GuestConfig, currentByok: GuestByokStore = loadGuestByokStore()) => {
-      setGuestByokStore(currentByok);
-      setBilling(null);
-      setProjects([]);
-      setPrompts([]);
-      setActiveProjectId(null);
-
-      let fetchedProviders: ProviderSummary[] = [];
-      let baseSettings = FALLBACK_SETTINGS;
-      try {
-        const res = await fetchModelsAndSettings();
-        fetchedProviders = res.providers;
-        baseSettings = res.settings;
-      } catch {
-        // Fallback offline defaults still render the workspace cleanly
-      }
-
-      setServerGuestProviders(fetchedProviders);
-      const mergedProviders = mergeGuestProviders(fetchedProviders, cfg, currentByok);
-      const guestKeys = buildGuestKeyStatuses(mergedProviders, cfg, currentByok);
-      const mergedSettings = loadGuestSettings(baseSettings);
-
-      setProviders(mergedProviders);
-      setKeys(guestKeys);
-      setSettings(mergedSettings);
-
-      const storedChats = loadGuestConversations();
-      if (storedChats.length === 0) {
-        const fresh = createBlankConversation(mergedSettings, mergedProviders, null);
-        setConversations([fresh]);
-        setActiveConversationId(fresh.id);
-      } else {
-        setConversations(storedChats);
-        setActiveConversationId(storedChats[0].id);
-      }
-    },
-    []
-  );
-
-  const loadWorkspaceData = useCallback(async (userId: string) => {
-    const [bundle, convRes, projRes, promptRes, billingRes] = await Promise.all([
-      fetchSettingsBundle(),
-      fetchConversations(),
-      fetchProjects(),
-      fetchPromptTemplates(),
-      fetchBillingMe().catch(() => null),
-    ]);
-
-    setSettings(bundle.settings);
-    setProviders(bundle.providers);
-    setKeys(bundle.keys);
-    setProjects(projRes.projects);
-    setPrompts(promptRes.prompts);
-    setBilling(billingRes);
-
-    const list = convRes.conversations;
-    if (list.length === 0) {
-      const fresh = createBlankConversation(bundle.settings, bundle.providers, null);
-      setConversations([fresh]);
-      setActiveConversationId(fresh.id);
-    } else {
-      setConversations(list);
-      setActiveConversationId(list[0].id);
-    }
-
-    // Scope any UI cache strictly to userId
-    try {
-      localStorage.setItem('marco_ai_last_user', userId);
-    } catch {
-      // Ignore storage error
+      return [] as ProviderSummary[];
     }
   }, []);
 
-  useEffect(() => {
-    setOnSessionExpired(() => {
-      setClientSessionActive(false);
-      setBilling(null);
-      const fallbackCfg = guestConfigRef.current;
-      setAuthStatus((prev) => ({
-        authenticated: false,
-        needsBootstrap: prev?.needsBootstrap ?? false,
-        sharedKeysEnabled: prev?.sharedKeysEnabled ?? false,
-        guestConfig: prev?.guestConfig ?? fallbackCfg,
-        user: null,
-        expiresAt: null,
-      }));
-      setView('chat');
-      loadGuestWorkspace(fallbackCfg).catch(() => undefined);
-    });
+  const refreshLocalWorkspace = useCallback(
+    async (targetUserId: string, latestEnvProviders?: ProviderSummary[]) => {
+      const [storedConvs, storedProjects, storedPrompts, storedSettings, decryptedKeys, localBill] =
+        await Promise.all([
+          listLocalConversations(targetUserId),
+          listLocalProjects(targetUserId),
+          listLocalPrompts(targetUserId),
+          loadLocalSettings(targetUserId, FALLBACK_SETTINGS),
+          loadDecryptedIntegrationKeys(targetUserId),
+          targetUserId !== 'guest' ? getLocalBillingStatus(targetUserId) : Promise.resolve(null),
+        ]);
 
-    getAuthStatus()
-      .then((status) => {
-        setAuthStatus(status);
-        if (status.authenticated && status.user) {
-          setClientSessionActive(true);
-          loadWorkspaceData(status.user.id).catch(() => undefined);
-        } else {
-          setClientSessionActive(false);
-          loadGuestWorkspace(status.guestConfig).catch(() => undefined);
-        }
-      })
-      .catch(() => {
-        setClientSessionActive(false);
-        setAuthStatus({
-          authenticated: false,
-          needsBootstrap: false,
-          sharedKeysEnabled: false,
-          guestConfig: DEFAULT_GUEST_CONFIG,
-          user: null,
-          expiresAt: null,
-        });
-        loadGuestWorkspace(DEFAULT_GUEST_CONFIG).catch(() => undefined);
-      });
-  }, [loadGuestWorkspace, loadWorkspaceData]);
+      const mergedProv = mergeProvidersWithLocalKeys(
+        latestEnvProviders ?? envProviders,
+        decryptedKeys
+      );
+
+      setSettings(storedSettings);
+      setLocalKeys(decryptedKeys);
+      setProjects(storedProjects);
+      setPrompts(storedPrompts);
+      setBilling(localBill);
+
+      if (storedConvs.length === 0) {
+        const fresh = createBlankConversation(storedSettings, mergedProv, null);
+        setConversations([fresh]);
+        setActiveConversationId(fresh.id);
+      } else {
+        setConversations(storedConvs);
+        setActiveConversationId(storedConvs[0].id);
+      }
+    },
+    [envProviders]
+  );
+
+  const refreshBilling = useCallback(async (): Promise<BillingStatusResponse | null> => {
+    if (!currentUser) {
+      setBilling(null);
+      return null;
+    }
+    const next = await getLocalBillingStatus(currentUser.id).catch(() => null);
+    setBilling(next);
+    return next;
+  }, [currentUser]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      await Promise.all([requestPersistentStorage(), migrateLegacyLocalStorage()]);
+      const [activeAcc, fetchedEnv] = await Promise.all([
+        getActiveLocalAccount().catch(() => null),
+        refreshEnvModels(),
+      ]);
+      if (!active) return;
+      setCurrentUser(activeAcc);
+      await refreshLocalWorkspace(activeAcc?.id || 'guest', fetchedEnv);
+      if (active) setReady(true);
+    })();
+    return () => {
+      active = false;
+    };
+    // Initial boot only
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const activeConversation = useMemo(() => {
     return (
@@ -317,21 +309,33 @@ export default function App() {
 
   const handleUpdateConversation = useCallback(
     (updated: Conversation) => {
+      let increasedAssistantTurn = false;
       setConversations((prev) => {
-        const exists = prev.some((c) => c.id === updated.id);
-        const nextList = exists
+        const prevTarget = prev.find((c) => c.id === updated.id);
+        const prevAssistantCount =
+          prevTarget?.messages.filter((m) => m.role === 'assistant' && m.content.trim()).length ?? 0;
+        const nextAssistantCount = updated.messages.filter(
+          (m) => m.role === 'assistant' && m.content.trim()
+        ).length;
+        if (nextAssistantCount > prevAssistantCount) {
+          increasedAssistantTurn = true;
+        }
+        const exists = Boolean(prevTarget);
+        return exists
           ? prev.map((c) => (c.id === updated.id ? updated : c))
           : [updated, ...prev];
-        if (!isAuthenticated) {
-          saveGuestConversations(nextList);
-        }
-        return nextList;
       });
-      if (isAuthenticated && updated.messages.length > 0) {
-        saveConversation(updated).catch(() => undefined);
+      if (updated.messages.length > 0) {
+        saveLocalConversation(userId, updated).catch(() => undefined);
+      }
+      if (increasedAssistantTurn && currentUser) {
+        incrementLocalDailyUsage(currentUser.id)
+          .then(() => getLocalBillingStatus(currentUser.id))
+          .then((next) => setBilling(next))
+          .catch(() => undefined);
       }
     },
-    [isAuthenticated]
+    [userId, currentUser]
   );
 
   const navigateView = useCallback((nextView: AppView) => {
@@ -339,6 +343,10 @@ export default function App() {
     if (nextView === 'pricing') {
       if (window.location.pathname !== '/pricing') {
         window.history.replaceState({}, '', '/pricing');
+      }
+    } else if (nextView === 'games') {
+      if (window.location.pathname !== '/games') {
+        window.history.replaceState({}, '', '/games');
       }
     } else if (nextView !== 'billing_success' && window.location.pathname !== '/') {
       window.history.replaceState({}, '', '/');
@@ -375,14 +383,9 @@ export default function App() {
   };
 
   const handleDeleteConversation = (id: string) => {
-    if (isAuthenticated) {
-      deleteConversation(id).catch(() => undefined);
-    }
+    deleteLocalConversation(id).catch(() => undefined);
     setConversations((prev) => {
       const remaining = prev.filter((c) => c.id !== id);
-      if (!isAuthenticated) {
-        saveGuestConversations(remaining);
-      }
       if (remaining.length === 0) {
         const fresh = createBlankConversation(settings, providers, activeProjectId);
         setActiveConversationId(fresh.id);
@@ -405,11 +408,7 @@ export default function App() {
 
   const persistSettingsPreference = (next: MarcoSettings) => {
     setSettings(next);
-    if (isAuthenticated) {
-      updateSettings(next).catch(() => undefined);
-    } else {
-      saveGuestSettings(next);
-    }
+    saveLocalSettings(userId, next).catch(() => undefined);
   };
 
   const handleToggleTheme = () => {
@@ -426,92 +425,44 @@ export default function App() {
     });
   };
 
-  const handleSaveGuestByok = (
-    providerId: LlmProviderId,
-    apiKey: string,
-    summary: ProviderSummary
-  ) => {
-    const nextStore = saveGuestByokKey(providerId, apiKey, summary);
-    setGuestByokStore(nextStore);
-    const mergedProviders = mergeGuestProviders(serverGuestProviders, guestConfig, nextStore);
-    setProviders(mergedProviders);
-    setKeys(buildGuestKeyStatuses(mergedProviders, guestConfig, nextStore));
-
-    // Automatically select newly verified chat-capable model when current chat has no connected provider
-    const currentProvConnected = mergedProviders.some(
-      (p) =>
-        p.id === activeConversation.providerId &&
-        p.connected &&
-        p.models.some(isChatCapableModel)
-    );
-    const chatModels = summary.models.filter(isChatCapableModel);
-    if (!currentProvConnected && chatModels.length > 0) {
-      const preferred =
-        providerId === 'openai'
-          ? chatModels.find((m) => m.id === 'gpt-4o-mini') || chatModels[0]
-          : chatModels[0];
-      handleUpdateConversation({
-        ...activeConversation,
-        providerId,
-        modelId: preferred.id,
-      });
-    }
-  };
-
-  const handleRemoveGuestByok = (providerId: LlmProviderId) => {
-    const nextStore = removeGuestByokKey(providerId);
-    setGuestByokStore(nextStore);
-    const mergedProviders = mergeGuestProviders(serverGuestProviders, guestConfig, nextStore);
-    setProviders(mergedProviders);
-    setKeys(buildGuestKeyStatuses(mergedProviders, guestConfig, nextStore));
-  };
-
   const handleLogout = async () => {
-    await logoutWorkspace().catch(() => undefined);
-    setClientSessionActive(false);
+    await signOutLocalAccount().catch(() => undefined);
+    setCurrentUser(null);
     setBilling(null);
-    const cfg = authStatus?.guestConfig ?? DEFAULT_GUEST_CONFIG;
-    setAuthStatus((prev) => ({
-      authenticated: false,
-      needsBootstrap: prev?.needsBootstrap ?? false,
-      sharedKeysEnabled: prev?.sharedKeysEnabled ?? false,
-      guestConfig: cfg,
-      user: null,
-      expiresAt: null,
-    }));
     navigateView('chat');
-    await loadGuestWorkspace(cfg);
+    await refreshLocalWorkspace('guest');
   };
 
-  if (!authStatus) {
+  if (!ready) {
     return (
-      <div className="h-screen w-full flex items-center justify-center bg-[#F9F6F2] dark:bg-[#11100E] text-sm text-stone-400">
+      <div className="h-screen w-full flex items-center justify-center bg-[#F6F7FB] dark:bg-[#050507] text-sm text-slate-500 dark:text-[#909BB3]">
         Loading MARCO AI...
       </div>
     );
   }
 
-  if (shareIdParam) {
+  if (sharePayload) {
     return (
-      <SharedView
-        shareId={shareIdParam}
-        onExitShare={() => {
-          setShareIdParam(null);
-          window.history.replaceState({}, '', '/');
-        }}
-      />
+      <Suspense fallback={<LazyFallback />}>
+        <SharedView
+          sharePayload={sharePayload}
+          onExitShare={() => {
+            setSharePayload(null);
+            window.history.replaceState({}, '', '/');
+          }}
+        />
+      </Suspense>
     );
   }
 
-  const currentUser = authStatus.authenticated ? authStatus.user : null;
-
   return (
-    <div className="h-screen w-full flex overflow-hidden bg-[#F9F6F2] dark:bg-[#11100E] text-stone-900 dark:text-[#F5EFE6]">
+    <div className="h-screen w-full flex overflow-hidden bg-[#F6F7FB] dark:bg-[#050507] text-slate-900 dark:text-[#F5F6FA]">
       <Sidebar
         currentUser={currentUser}
         billing={billing}
         conversations={conversations}
         activeConversationId={activeConversation.id}
+        activeView={view}
         projects={projects}
         activeProjectId={activeProjectId}
         theme={settings.theme}
@@ -529,6 +480,7 @@ export default function App() {
         onSelectProject={(id) => setActiveProjectId(id)}
         onOpenProjects={() => setShowProjectsModal(true)}
         onOpenPrompts={() => setShowPromptsModal(true)}
+        onOpenGames={() => navigateView('games')}
         onOpenPricing={() => navigateView('pricing')}
         onOpenSettings={() => navigateView('settings')}
         onOpenAdmin={() => navigateView('admin')}
@@ -538,88 +490,105 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      {view === 'admin' && currentUser?.role === 'admin' ? (
-        <AdminPanelView
-          currentUser={{
-            id: currentUser.id,
-            name: currentUser.email.split('@')[0],
-            email: currentUser.email,
-            role: currentUser.role,
-            joinedDate: currentUser.createdAt || '2026-01-01',
-          }}
-          onClose={() => navigateView('chat')}
-          onLogout={handleLogout}
-          showToast={() => {}}
-        />
+      {view === 'games' ? (
+        <Suspense fallback={<LazyFallback />}>
+          <GamesView
+            onOpenMobileMenu={() => setOpenMobileSidebar(true)}
+            onBackToChat={() => navigateView('chat')}
+          />
+        </Suspense>
+      ) : view === 'admin' && currentUser?.role === 'admin' ? (
+        <Suspense fallback={<LazyFallback />}>
+          <AdminPanelView
+            currentUser={{
+              id: currentUser.id,
+              name: currentUser.email.split('@')[0],
+              email: currentUser.email,
+              role: currentUser.role,
+              joinedDate: currentUser.createdAt || '2026-01-01',
+            }}
+            onClose={() => navigateView('chat')}
+            onLogout={handleLogout}
+            showToast={() => undefined}
+          />
+        </Suspense>
       ) : view === 'pricing' ? (
-        <PricingView
-          currentUser={currentUser}
-          billing={billing}
-          language={settings.language}
-          onClose={() => navigateView('chat')}
-          onOpenSignIn={() => setShowSignInModal(true)}
-        />
+        <Suspense fallback={<LazyFallback />}>
+          <PricingView
+            currentUser={currentUser}
+            billing={billing}
+            language={settings.language}
+            onClose={() => navigateView('chat')}
+            onOpenSignIn={() => setShowSignInModal(true)}
+            onOpenSettings={() => navigateView('settings')}
+            onRefreshBilling={() => {
+              refreshBilling().catch(() => undefined);
+            }}
+          />
+        </Suspense>
       ) : view === 'billing_success' ? (
-        <BillingSuccessView
-          currentUser={currentUser}
-          billing={billing}
-          language={settings.language}
-          onRefreshBilling={refreshBilling}
-          onOpenSignIn={() => setShowSignInModal(true)}
-          onGoChat={() => navigateView('chat')}
-          onGoSettings={() => navigateView('settings')}
-        />
+        <Suspense fallback={<LazyFallback />}>
+          <BillingSuccessView
+            currentUser={currentUser}
+            billing={billing}
+            language={settings.language}
+            onRefreshBilling={refreshBilling}
+            onOpenSignIn={() => setShowSignInModal(true)}
+            onGoChat={() => navigateView('chat')}
+            onGoSettings={() => navigateView('settings')}
+          />
+        </Suspense>
       ) : view === 'settings' ? (
-        <SettingsView
-          currentUser={currentUser}
-          billing={billing}
-          language={settings.language}
-          sharedKeysEnabled={authStatus.sharedKeysEnabled}
-          guestConfig={guestConfig}
-          settings={settings}
-          providers={providers}
-          keys={keys}
-          onClose={() => navigateView('chat')}
-          onOpenSignIn={() => setShowSignInModal(true)}
-          onOpenPricing={() => navigateView('pricing')}
-          onSettingsUpdated={(next) => {
-            setSettings(next);
-            if (!currentUser) {
-              saveGuestSettings(next);
-            }
-          }}
-          onProvidersUpdated={(next) => {
-            setProviders(next);
-            const currentProvConnected = next.some(
-              (p) =>
-                p.id === activeConversation.providerId &&
-                p.connected &&
-                p.models.some(isChatCapableModel)
-            );
-            if (!currentProvConnected && activeConversation.messages.length === 0) {
-              const picked = pickDefaultChatModel(settings, next);
-              if (
-                picked.providerId !== activeConversation.providerId ||
-                picked.modelId !== activeConversation.modelId
-              ) {
+        <Suspense fallback={<LazyFallback />}>
+          <SettingsView
+            userId={userId}
+            currentUser={currentUser}
+            billing={billing}
+            language={settings.language}
+            settings={settings}
+            providers={providers}
+            keys={keys}
+            onClose={() => navigateView('chat')}
+            onOpenSignIn={() => setShowSignInModal(true)}
+            onOpenPricing={() => navigateView('pricing')}
+            onSettingsUpdated={persistSettingsPreference}
+            onSyncModels={async () => {
+              const latestEnv = await refreshEnvModels();
+              const latestKeys = await loadDecryptedIntegrationKeys(userId);
+              setLocalKeys(latestKeys);
+              const merged = mergeProvidersWithLocalKeys(latestEnv, latestKeys);
+              const currentProvConnected = merged.some(
+                (p) =>
+                  p.id === activeConversation.providerId &&
+                  p.connected &&
+                  p.models.some(isChatCapableModel)
+              );
+              if (!currentProvConnected && activeConversation.messages.length === 0) {
+                const picked = pickDefaultChatModel(settings, merged);
                 handleUpdateConversation({
                   ...activeConversation,
                   providerId: picked.providerId,
                   modelId: picked.modelId,
                 });
               }
-            }
-          }}
-          onKeysUpdated={(next) => setKeys(next)}
-          onSaveGuestByok={handleSaveGuestByok}
-          onRemoveGuestByok={handleRemoveGuestByok}
-        />
+            }}
+            onWorkspaceDataChanged={async () => {
+              await refreshLocalWorkspace(userId);
+            }}
+            onDataCleared={async () => {
+              setCurrentUser(null);
+              setBilling(null);
+              await refreshLocalWorkspace('guest');
+              navigateView('chat');
+            }}
+          />
+        </Suspense>
       ) : (
         <ChatView
           currentUser={currentUser}
           billing={billing}
           guestConfig={guestConfig}
-          guestByokKeys={guestByokStore.keys}
+          localKeys={localKeys}
           conversation={activeConversation}
           providers={providers}
           keys={keys}
@@ -630,13 +599,10 @@ export default function App() {
           onUpdateConversation={handleUpdateConversation}
           onModelChange={handleModelChange}
           onSyncModels={async () => {
-            const res = await syncModels();
-            if (currentUser) {
-              setProviders(res.providers);
-            } else {
-              setServerGuestProviders(res.providers);
-              setProviders(mergeGuestProviders(res.providers, guestConfig, guestByokStore));
-            }
+            const latestEnv = await refreshEnvModels();
+            const latestKeys = await loadDecryptedIntegrationKeys(userId);
+            setLocalKeys(latestKeys);
+            mergeProvidersWithLocalKeys(latestEnv, latestKeys);
           }}
           onRefreshBilling={() => {
             refreshBilling().catch(() => undefined);
@@ -650,46 +616,46 @@ export default function App() {
       )}
 
       {showProjectsModal && (
-        <ProjectsModal
-          isAuthenticated={Boolean(currentUser)}
-          projects={projects}
-          onClose={() => setShowProjectsModal(false)}
-          onOpenSignIn={() => setShowSignInModal(true)}
-          onProjectsChange={setProjects}
-          onActivateProject={(projectId) => {
-            setActiveProjectId(projectId);
-            handleUpdateConversation({ ...activeConversation, projectId });
-          }}
-        />
+        <Suspense fallback={null}>
+          <ProjectsModal
+            userId={userId}
+            projects={projects}
+            onClose={() => setShowProjectsModal(false)}
+            onProjectsChange={setProjects}
+            onActivateProject={(projectId) => {
+              setActiveProjectId(projectId);
+              handleUpdateConversation({ ...activeConversation, projectId });
+            }}
+          />
+        </Suspense>
       )}
 
       {showPromptsModal && (
-        <PromptLibraryModal
-          isAuthenticated={Boolean(currentUser)}
-          prompts={prompts}
-          onClose={() => setShowPromptsModal(false)}
-          onOpenSignIn={() => setShowSignInModal(true)}
-          onPromptsChange={setPrompts}
-          onInsertPrompt={(content) => {
-            setDraftInsertText(content);
-            setView('chat');
-          }}
-        />
+        <Suspense fallback={null}>
+          <PromptLibraryModal
+            userId={userId}
+            prompts={prompts}
+            onClose={() => setShowPromptsModal(false)}
+            onPromptsChange={setPrompts}
+            onInsertPrompt={(content) => {
+              setDraftInsertText(content);
+              navigateView('chat');
+            }}
+          />
+        </Suspense>
       )}
 
       {showSignInModal && (
-        <LoginView
-          needsBootstrap={authStatus.needsBootstrap}
-          onClose={() => setShowSignInModal(false)}
-          onAuthenticated={(status) => {
-            setShowSignInModal(false);
-            setAuthStatus(status);
-            if (status.user) {
-              setClientSessionActive(true);
-              loadWorkspaceData(status.user.id).catch(() => undefined);
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <LoginView
+            onClose={() => setShowSignInModal(false)}
+            onAuthenticated={(user) => {
+              setShowSignInModal(false);
+              setCurrentUser(user);
+              refreshLocalWorkspace(user.id).catch(() => undefined);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

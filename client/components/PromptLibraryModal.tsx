@@ -1,22 +1,20 @@
 import React, { useState } from 'react';
-import { Lock, Plus, Trash2, X } from 'lucide-react';
+import { Plus, Trash2, X } from 'lucide-react';
 import type { PromptTemplate } from '../../shared/types';
-import { deletePromptTemplate, savePromptTemplate } from '../services/api';
+import { deleteLocalPrompt, saveLocalPrompt } from '../services/localDb';
 
 interface PromptLibraryModalProps {
-  isAuthenticated: boolean;
+  userId: string;
   prompts: PromptTemplate[];
   onClose: () => void;
-  onOpenSignIn: () => void;
   onPromptsChange: (next: PromptTemplate[]) => void;
   onInsertPrompt: (content: string) => void;
 }
 
 export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
-  isAuthenticated,
+  userId,
   prompts,
   onClose,
-  onOpenSignIn,
   onPromptsChange,
   onInsertPrompt,
 }) => {
@@ -26,7 +24,7 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isAuthenticated || !title.trim() || !content.trim()) return;
+    if (!title.trim() || !content.trim()) return;
     const item: PromptTemplate = {
       id: `prompt-${crypto.randomUUID()}`,
       title: title.trim(),
@@ -34,145 +32,124 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
       content: content.trim(),
       createdAt: new Date().toISOString(),
     };
-    const res = await savePromptTemplate(item);
-    onPromptsChange([res.prompt, ...prompts]);
+    const saved = await saveLocalPrompt(userId, item);
+    onPromptsChange([saved, ...prompts]);
     setTitle('');
     setContent('');
   };
 
   const handleDelete = async (id: string) => {
-    if (!isAuthenticated) return;
-    await deletePromptTemplate(id);
+    await deleteLocalPrompt(id);
     onPromptsChange(prompts.filter((p) => p.id !== id));
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs">
-      <div className="w-full max-w-2xl rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
-        <div className="px-5 py-4 border-b border-stone-200 dark:border-stone-800 flex items-center justify-between">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm">
+      <div className="w-full max-w-2xl rounded-[22px] border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-marco-fade">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between">
           <div>
-            <h2 className="font-serif-display text-lg font-medium text-stone-900 dark:text-[#F5EFE6]">
+            <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-[#F5F6FA]">
               Prompt Library
             </h2>
-            <p className="text-xs text-stone-500 dark:text-stone-400">
-              Save, tag, and reuse your best MARCO AI prompts in one click.
+            <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+              Save, tag, and reuse your best MARCO AI prompts in one click (saved on this device).
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-stone-400 hover:text-stone-900 dark:hover:text-white cursor-pointer"
+            className="p-1.5 rounded-full text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5">
-          {!isAuthenticated ? (
-            <div className="rounded-xl border border-[#E07A5F]/35 bg-[#E07A5F]/10 p-6 text-center space-y-3">
-              <Lock className="w-6 h-6 text-[#E07A5F] mx-auto" />
-              <div className="text-sm font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                Sign in to use this
-              </div>
-              <p className="text-xs text-stone-600 dark:text-stone-400 max-w-md mx-auto">
-                Your saved Prompt Library syncs to your account. Sign in to create, save, and reuse prompt templates across sessions.
-              </p>
+          <form
+            onSubmit={handleSave}
+            className="rounded-2xl border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#07080C] p-4 space-y-2.5"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <input
+                type="text"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="Prompt title"
+                required
+                className="sm:col-span-2 rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-[#0D0F16] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
+              />
+              <input
+                type="text"
+                value={tag}
+                onChange={(e) => setTag(e.target.value)}
+                placeholder="Tag (e.g. Code)"
+                className="rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-[#0D0F16] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
+              />
+            </div>
+            <textarea
+              rows={2}
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              placeholder="Write reusable prompt text..."
+              required
+              className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-[#0D0F16] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
+            />
+            <div className="flex justify-end">
               <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSignIn();
-                }}
-                className="inline-flex items-center justify-center rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-4 py-2 text-xs font-medium text-white cursor-pointer"
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded-full marco-cta-gradient px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
               >
-                Sign in
+                <Plus className="w-3.5 h-3.5" />
+                <span>Save Prompt</span>
               </button>
             </div>
-          ) : (
-            <>
-              <form
-                onSubmit={handleSave}
-                className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#12100E] p-4 space-y-2.5"
-              >
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <input
-                    type="text"
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="Prompt title"
-                    required
-                    className="sm:col-span-2 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
-                  />
-                  <input
-                    type="text"
-                    value={tag}
-                    onChange={(e) => setTag(e.target.value)}
-                    placeholder="Tag (e.g. Code)"
-                    className="rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
-                  />
-                </div>
-                <textarea
-                  rows={2}
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  placeholder="Write reusable prompt text..."
-                  required
-                  className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Save Prompt</span>
-                  </button>
-                </div>
-              </form>
+          </form>
 
-              <div className="space-y-2.5">
-                {prompts.map((p) => (
-                  <div
-                    key={p.id}
-                    className="rounded-xl border border-stone-200 dark:border-stone-800 p-3.5 flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-sm font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                          {p.title}
-                        </h4>
-                        <span className="rounded bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] px-1.5 py-0.5 text-[10px] font-medium">
-                          {p.tag}
-                        </span>
-                      </div>
-                      <p className="text-xs text-stone-500 dark:text-stone-400 line-clamp-2">
-                        {p.content}
-                      </p>
+          <div className="space-y-2.5">
+            {prompts.length === 0 ? (
+              <p className="text-center text-xs text-slate-400 py-4">No prompts saved yet.</p>
+            ) : (
+              prompts.map((p) => (
+                <div
+                  key={p.id}
+                  className="rounded-2xl border border-slate-200 dark:border-white/[0.08] p-3.5 flex items-start justify-between gap-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <h4 className="text-sm font-semibold text-slate-900 dark:text-[#F5F6FA]">
+                        {p.title}
+                      </h4>
+                      <span className="rounded-full bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] px-2 py-0.5 text-[10px] font-medium">
+                        {p.tag}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onInsertPrompt(p.content);
-                          onClose();
-                        }}
-                        className="rounded-lg bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] px-2.5 py-1.5 text-xs font-medium hover:bg-[#E07A5F]/25 cursor-pointer"
-                      >
-                        Insert
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(p.id)}
-                        className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    <p className="text-xs text-slate-500 dark:text-[#909BB3] line-clamp-2">
+                      {p.content}
+                    </p>
                   </div>
-                ))}
-              </div>
-            </>
-          )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onInsertPrompt(p.content);
+                        onClose();
+                      }}
+                      className="rounded-full bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] px-3 py-1.5 text-xs font-medium hover:bg-[#E8805A]/25 cursor-pointer"
+                    >
+                      Insert
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(p.id)}
+                      className="p-1.5 rounded-full text-slate-400 hover:text-red-500 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </div>
     </div>

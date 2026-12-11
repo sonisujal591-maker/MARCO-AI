@@ -1,9 +1,4 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import Chart from 'chart.js/auto';
-import DOMPurify from 'dompurify';
-import katex from 'katex';
-import { marked } from 'marked';
-import mermaid from 'mermaid';
 import { Check, Copy, Download, Eye, Play } from 'lucide-react';
 import type { ArtifactPayload } from '../../shared/types';
 
@@ -17,16 +12,32 @@ type Segment =
   | { type: 'markdown'; text: string }
   | { type: 'code'; language: string; code: string };
 
-let mermaidInitialized = false;
+interface MarkdownLibs {
+  marked: typeof import('marked').marked;
+  katex: typeof import('katex').default;
+  DOMPurify: typeof import('dompurify').default;
+}
 
-function ensureMermaidInit() {
-  if (mermaidInitialized) return;
-  mermaid.initialize({
-    startOnLoad: false,
-    securityLevel: 'strict',
-    theme: document.documentElement.classList.contains('dark') ? 'dark' : 'default',
-  });
-  mermaidInitialized = true;
+let cachedMarkdownLibs: MarkdownLibs | null = null;
+let markdownLibsPromise: Promise<MarkdownLibs> | null = null;
+
+function loadMarkdownLibs(): Promise<MarkdownLibs> {
+  if (cachedMarkdownLibs) return Promise.resolve(cachedMarkdownLibs);
+  if (!markdownLibsPromise) {
+    markdownLibsPromise = Promise.all([
+      import('marked'),
+      import('katex'),
+      import('dompurify'),
+    ]).then(([markedMod, katexMod, purifyMod]) => {
+      cachedMarkdownLibs = {
+        marked: markedMod.marked,
+        katex: katexMod.default,
+        DOMPurify: purifyMod.default,
+      };
+      return cachedMarkdownLibs;
+    });
+  }
+  return markdownLibsPromise;
 }
 
 function splitFencedSegments(markdown: string): Segment[] {
@@ -52,9 +63,10 @@ function splitFencedSegments(markdown: string): Segment[] {
   return segments;
 }
 
-function renderMarkdownWithKatex(mdText: string): string {
-  // Preserve math blocks around markdown parsing using placeholders
+function renderMarkdownWithLibs(mdText: string, libs: MarkdownLibs): string {
+  const { marked, katex, DOMPurify } = libs;
   const mathPlaceholders: string[] = [];
+
   const withDisplayMath = mdText.replace(/\$\$([\s\S]+?)\$\$/g, (_full, expr: string) => {
     const idx = mathPlaceholders.length;
     try {
@@ -110,6 +122,54 @@ function renderMarkdownWithKatex(mdText: string): string {
   });
 }
 
+const MarkdownSegmentView: React.FC<{ text: string }> = ({ text }) => {
+  const [libs, setLibs] = useState<MarkdownLibs | null>(() => cachedMarkdownLibs);
+
+  useEffect(() => {
+    if (libs) return;
+    let active = true;
+    loadMarkdownLibs().then((loaded) => {
+      if (active) setLibs(loaded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [libs]);
+
+  const sanitizedHtml = useMemo(() => {
+    if (!libs) return null;
+    return renderMarkdownWithLibs(text, libs);
+  }, [libs, text]);
+
+  if (sanitizedHtml === null) {
+    return <div className="whitespace-pre-wrap text-sm sm:text-[15px]">{text}</div>;
+  }
+
+  return (
+    <div
+      className="space-y-2 [&>p]:my-1.5 [&>ul]:list-disc [&>ul]:pl-5 [&>ol]:list-decimal [&>ol]:pl-5 [&>h1]:text-xl [&>h1]:font-semibold [&>h2]:text-lg [&>h2]:font-semibold [&>h3]:text-base [&>h3]:font-semibold [&_code]:font-mono-code [&_code]:text-[0.86em] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:bg-stone-200/70 dark:[&_code]:bg-stone-800"
+      // Sanitized via DOMPurify before rendering
+      dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
+    />
+  );
+};
+
+let mermaidInitPromise: Promise<typeof import('mermaid').default> | null = null;
+function getLazyMermaid() {
+  if (!mermaidInitPromise) {
+    mermaidInitPromise = import('mermaid').then((mod) => {
+      const m = mod.default;
+      m.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        theme: document.documentElement.classList.contains('dark') ? 'dark' : 'default',
+      });
+      return m;
+    });
+  }
+  return mermaidInitPromise;
+}
+
 const MermaidDiagramBlock: React.FC<{ code: string }> = ({ code }) => {
   const uniqueId = useId().replace(/:/g, '');
   const [svgMarkup, setSvgMarkup] = useState<string>('');
@@ -117,12 +177,15 @@ const MermaidDiagramBlock: React.FC<{ code: string }> = ({ code }) => {
 
   useEffect(() => {
     let active = true;
-    ensureMermaidInit();
-    mermaid
-      .render(`marco-mermaid-${uniqueId}`, code)
-      .then((res) => {
+    Promise.all([getLazyMermaid(), import('dompurify')])
+      .then(async ([mermaid, purifyMod]) => {
+        const res = await mermaid.render(`marco-mermaid-${uniqueId}`, code);
         if (active) {
-          setSvgMarkup(DOMPurify.sanitize(res.svg, { USE_PROFILES: { svg: true, svgFilters: true } }));
+          setSvgMarkup(
+            purifyMod.default.sanitize(res.svg, {
+              USE_PROFILES: { svg: true, svgFilters: true },
+            })
+          );
           setErr(null);
         }
       })
@@ -158,16 +221,24 @@ const ChartJsBlock: React.FC<{ code: string }> = ({ code }) => {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let chart: Chart | null = null;
-    try {
-      const config = JSON.parse(code);
-      chart = new Chart(canvas, config);
-      setErr(null);
-    } catch {
-      setErr('Invalid Chart.js specification.');
-    }
+    let active = true;
+    let chartInstance: { destroy: () => void } | null = null;
+
+    import('chart.js/auto')
+      .then((mod) => {
+        if (!active || !canvasRef.current) return;
+        const Chart = mod.default;
+        const config = JSON.parse(code);
+        chartInstance = new Chart(canvasRef.current, config);
+        setErr(null);
+      })
+      .catch(() => {
+        if (active) setErr('Invalid Chart.js specification.');
+      });
+
     return () => {
-      chart?.destroy();
+      active = false;
+      chartInstance?.destroy();
     };
   }, [code]);
 
@@ -309,15 +380,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
           );
         }
 
-        const sanitizedHtml = renderMarkdownWithKatex(seg.text);
-        return (
-          <div
-            key={idx}
-            className="space-y-2 [&>p]:my-1.5 [&>ul]:list-disc [&>ul]:pl-5 [&>ol]:list-decimal [&>ol]:pl-5 [&>h1]:text-xl [&>h1]:font-semibold [&>h2]:text-lg [&>h2]:font-semibold [&>h3]:text-base [&>h3]:font-semibold [&_code]:font-mono-code [&_code]:text-[0.86em] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:rounded [&_code]:bg-stone-200/70 dark:[&_code]:bg-stone-800"
-            // Sanitized via DOMPurify before rendering
-            dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
-          />
-        );
+        return <MarkdownSegmentView key={idx} text={seg.text} />;
       })}
     </div>
   );

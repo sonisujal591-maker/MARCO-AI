@@ -1,65 +1,43 @@
-import { INTEGRATIONS, LLM_PROVIDER_ORDER } from '../../shared/modelClassifier';
-import { GUEST_MAX_FILE_SIZE_BYTES, MAX_FILE_SIZE_BYTES } from '../../shared/schemas';
+import { INTEGRATIONS, LLM_PROVIDER_ORDER, isLlmProviderId } from '../../shared/modelClassifier';
+import { MAX_FILE_SIZE_BYTES } from '../../shared/schemas';
 import type {
   GuestConfig,
-  GuestModeKeys,
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
   ProviderSummary,
 } from '../../shared/types';
-import {
-  deleteUserIntegrationKey,
-  getCachedModelsForKey,
-  getRuntimeHiddenReason,
-  isSharedApiKeysEnabled,
-  markModelRuntimeHidden,
-  resolveUserIntegrationKey,
-  saveUserIntegrationKey,
-  setCachedModelsForKey,
-} from '../db';
-import { logWarn } from '../logger';
 import { discoverAnthropicModels, streamAnthropicChat, streamAnthropicEvents } from './anthropicAdapter';
 import { discoverGeminiModels, generateGeminiImage, streamGeminiChat, streamGeminiEvents } from './geminiAdapter';
 import { discoverGroqModels, streamGroqChat, streamGroqEvents } from './groqAdapter';
 import { discoverOpenAiModels, generateOpenAiImage, streamOpenAiChat, streamOpenAiEvents } from './openaiAdapter';
 import {
-  type AdapterStreamResult,
+  type AdapterStreamEvent,
   type ModelDiscoveryResult,
   type ProviderAdapter,
+  type ProviderChatInputMessage,
   ProviderFriendlyError,
-  type StreamChatOptions,
+  type ProviderStreamOptions,
   toFriendlyNetworkError,
 } from './types';
 
-const MODEL_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
-
-export function getGuestModeKeys(): GuestModeKeys {
-  const raw = String(process.env.GUEST_MODE_KEYS || 'byok').trim().toLowerCase();
-  if (raw === 'admin' || raw === 'none' || raw === 'byok') return raw;
-  return 'byok';
-}
-
-export function getGuestConfig(): GuestConfig {
-  const rawLimit = Number(process.env.GUEST_RATE_LIMIT || '20');
-  const rateLimitPerHour = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 20;
-  return {
-    mode: getGuestModeKeys(),
-    rateLimitPerHour,
-    allowImageGen: String(process.env.GUEST_ENABLE_IMAGE_GEN || '').toLowerCase() === 'true',
-    allowWebSearch: String(process.env.GUEST_ENABLE_WEB_SEARCH || '').toLowerCase() === 'true',
-    maxUploadBytes:
-      String(process.env.GUEST_ALLOW_LARGE_UPLOADS || '').toLowerCase() === 'true'
-        ? MAX_FILE_SIZE_BYTES
-        : GUEST_MAX_FILE_SIZE_BYTES,
-  };
-}
-
-function getEnvApiKeyForProvider(providerId: LlmProviderId): string | null {
-  const descriptor = INTEGRATIONS.find((item) => item.id === providerId);
+export function getEnvApiKeyForIntegration(id: IntegrationKeyId): string | null {
+  const descriptor = INTEGRATIONS.find((item) => item.id === id);
   if (!descriptor) return null;
   const val = (process.env[descriptor.envVarName] || '').trim();
   return val || null;
+}
+
+export function getStatelessWorkspaceConfig(): GuestConfig {
+  const rawLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || process.env.GUEST_RATE_LIMIT || '30');
+  const rateLimitPerHour = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 30;
+  return {
+    mode: 'byok',
+    rateLimitPerHour,
+    allowImageGen: true,
+    allowWebSearch: true,
+    maxUploadBytes: MAX_FILE_SIZE_BYTES,
+  };
 }
 
 export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
@@ -97,76 +75,26 @@ export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
   },
 };
 
-async function runModelDiscovery(
+export async function runStatelessModelDiscovery(
   providerId: LlmProviderId,
   apiKey: string
 ): Promise<ModelDiscoveryResult> {
-  const adapter = PROVIDER_ADAPTERS[providerId];
-  const hiddenLookup = (modelId: string) => getRuntimeHiddenReason(providerId, modelId);
-  return adapter.discoverModels(apiKey, hiddenLookup);
+  return PROVIDER_ADAPTERS[providerId].discoverModels(apiKey);
 }
 
-export async function syncProviderModelsForUser(
-  userId: string,
-  providerId: LlmProviderId,
-  apiKeyOverride?: string,
-  sourceOverride?: 'vault' | 'shared' | 'env'
-): Promise<ProviderSummary> {
-  const adapter = PROVIDER_ADAPTERS[providerId];
-  const resolved = apiKeyOverride
-    ? {
-        apiKey: apiKeyOverride,
-        source: sourceOverride || ('vault' as const),
-        last4: apiKeyOverride.slice(-4),
-      }
-    : resolveUserIntegrationKey(userId, providerId);
-
-  if (!resolved.apiKey) {
-    return {
-      id: providerId,
-      name: adapter.name,
-      shortName: adapter.shortName,
-      connected: false,
-      source: 'none',
-      lastSyncedAt: null,
-      statusMessage: 'Not connected',
-      models: [],
-      hiddenModels: [],
-    };
-  }
-
-  const discovered = await runModelDiscovery(providerId, resolved.apiKey);
-  const now = new Date().toISOString();
-  setCachedModelsForKey(providerId, resolved.apiKey, {
-    models: discovered.models,
-    hiddenModels: discovered.hiddenModels,
-    lastSyncedAt: now,
-  });
-
-  return {
-    id: providerId,
-    name: adapter.name,
-    shortName: adapter.shortName,
-    connected: true,
-    source: resolved.source,
-    last4: resolved.last4,
-    lastSyncedAt: now,
-    statusMessage: `Connected (${discovered.models.length} models)`,
-    models: discovered.models,
-    hiddenModels: discovered.hiddenModels,
-  };
-}
-
-export async function getProvidersOverviewForUser(
-  userId: string,
-  forceRefresh = false
-): Promise<ProviderSummary[]> {
-  return Promise.all(
+/**
+ * Queries providers that have server environment variables configured.
+ * Does NOT persist user keys, chats, or session state.
+ */
+export async function getEnvProvidersOverview(): Promise<{
+  providers: ProviderSummary[];
+  envKeys: IntegrationKeyStatus[];
+}> {
+  const providers = await Promise.all(
     LLM_PROVIDER_ORDER.map(async (providerId): Promise<ProviderSummary> => {
       const adapter = PROVIDER_ADAPTERS[providerId];
-      const resolved = resolveUserIntegrationKey(userId, providerId);
-
-      if (!resolved.apiKey) {
+      const envKey = getEnvApiKeyForIntegration(providerId);
+      if (!envKey) {
         return {
           id: providerId,
           name: adapter.name,
@@ -180,84 +108,50 @@ export async function getProvidersOverviewForUser(
         };
       }
 
-      const cached = getCachedModelsForKey(providerId, resolved.apiKey);
-      const isStale =
-        !cached ||
-        Date.now() - new Date(cached.lastSyncedAt).getTime() > MODEL_CACHE_TTL_MS;
-
-      if (forceRefresh || isStale) {
-        try {
-          return await syncProviderModelsForUser(
-            userId,
-            providerId,
-            resolved.apiKey,
-            resolved.source === 'none' ? undefined : resolved.source
-          );
-        } catch (err) {
-          logWarn('provider_sync_failed', {
-            providerId,
-            reason: err instanceof Error ? err.message : 'unknown',
-          });
-          if (cached) {
-            return {
-              id: providerId,
-              name: adapter.name,
-              shortName: adapter.shortName,
-              connected: true,
-              source: resolved.source,
-              last4: resolved.last4,
-              lastSyncedAt: cached.lastSyncedAt,
-              statusMessage: 'Using cached model list',
-              models: cached.models,
-              hiddenModels: cached.hiddenModels,
-            };
-          }
-          return {
-            id: providerId,
-            name: adapter.name,
-            shortName: adapter.shortName,
-            connected: true,
-            source: resolved.source,
-            last4: resolved.last4,
-            lastSyncedAt: null,
-            statusMessage:
-              err instanceof ProviderFriendlyError ? err.message : 'Unable to fetch models',
-            models: [],
-            hiddenModels: [],
-          };
-        }
+      try {
+        const discovered = await runStatelessModelDiscovery(providerId, envKey);
+        return {
+          id: providerId,
+          name: adapter.name,
+          shortName: adapter.shortName,
+          connected: true,
+          source: 'env',
+          lastSyncedAt: new Date().toISOString(),
+          statusMessage: `Server proxy ready (${discovered.models.length} models)`,
+          models: discovered.models,
+          hiddenModels: discovered.hiddenModels,
+        };
+      } catch (err) {
+        return {
+          id: providerId,
+          name: adapter.name,
+          shortName: adapter.shortName,
+          connected: false,
+          source: 'none',
+          lastSyncedAt: null,
+          statusMessage:
+            err instanceof ProviderFriendlyError ? err.message : 'Server key unavailable',
+          models: [],
+          hiddenModels: [],
+        };
       }
-
-      return {
-        id: providerId,
-        name: adapter.name,
-        shortName: adapter.shortName,
-        connected: true,
-        source: resolved.source,
-        last4: resolved.last4,
-        lastSyncedAt: cached.lastSyncedAt,
-        statusMessage: `Connected (${cached.models.length} models)`,
-        models: cached.models,
-        hiddenModels: cached.hiddenModels,
-      };
     })
   );
-}
 
-export function getAllIntegrationKeyStatusesForUser(userId: string): IntegrationKeyStatus[] {
-  return INTEGRATIONS.map((item) => {
-    const resolved = resolveUserIntegrationKey(userId, item.id);
+  const envKeys: IntegrationKeyStatus[] = INTEGRATIONS.map((item) => {
+    const hasEnv = Boolean(getEnvApiKeyForIntegration(item.id));
     return {
       id: item.id,
       name: item.name,
       category: item.category,
       envVarName: item.envVarName,
-      connected: Boolean(resolved.apiKey),
-      source: resolved.source,
-      last4: resolved.last4,
+      connected: hasEnv,
+      source: hasEnv ? 'env' : 'none',
       description: item.description,
     };
   });
+
+  return { providers, envKeys };
 }
 
 async function verifyOptionalIntegrationKey(id: IntegrationKeyId, apiKey: string): Promise<void> {
@@ -309,40 +203,36 @@ async function verifyOptionalIntegrationKey(id: IntegrationKeyId, apiKey: string
   }
 }
 
-export async function verifyAndStoreKeyForUser(opts: {
-  userId: string;
-  isAdmin: boolean;
-  providerId: IntegrationKeyId;
-  apiKey: string;
-  shared?: boolean;
-}): Promise<{ status: IntegrationKeyStatus; providerSummary?: ProviderSummary }> {
-  const storeShared = Boolean(opts.shared && opts.isAdmin && isSharedApiKeysEnabled());
+/**
+ * Transiently verifies a user-supplied key against the upstream provider.
+ * Never persists the key in memory, disk, or logs.
+ */
+export async function discoverIntegrationTransient(
+  providerId: IntegrationKeyId,
+  apiKey: string
+): Promise<{ status: IntegrationKeyStatus; providerSummary?: ProviderSummary }> {
+  const descriptor = INTEGRATIONS.find((item) => item.id === providerId)!;
   let providerSummary: ProviderSummary | undefined;
 
-  if (
-    opts.providerId === 'groq' ||
-    opts.providerId === 'openai' ||
-    opts.providerId === 'anthropic' ||
-    opts.providerId === 'gemini'
-  ) {
-    providerSummary = await syncProviderModelsForUser(
-      opts.userId,
-      opts.providerId,
-      opts.apiKey,
-      storeShared ? 'shared' : 'vault'
-    );
+  if (isLlmProviderId(providerId)) {
+    const adapter = PROVIDER_ADAPTERS[providerId];
+    const discovered = await runStatelessModelDiscovery(providerId, apiKey);
+    providerSummary = {
+      id: providerId,
+      name: adapter.name,
+      shortName: adapter.shortName,
+      connected: true,
+      source: 'vault',
+      last4: apiKey.slice(-4),
+      lastSyncedAt: new Date().toISOString(),
+      statusMessage: `Encrypted in browser (${discovered.models.length} models)`,
+      models: discovered.models,
+      hiddenModels: discovered.hiddenModels,
+    };
   } else {
-    await verifyOptionalIntegrationKey(opts.providerId, opts.apiKey);
+    await verifyOptionalIntegrationKey(providerId, apiKey);
   }
 
-  saveUserIntegrationKey({
-    userId: opts.userId,
-    providerId: opts.providerId,
-    rawKey: opts.apiKey,
-    isShared: storeShared,
-  });
-
-  const descriptor = INTEGRATIONS.find((item) => item.id === opts.providerId)!;
   return {
     status: {
       id: descriptor.id,
@@ -350,352 +240,64 @@ export async function verifyAndStoreKeyForUser(opts: {
       category: descriptor.category,
       envVarName: descriptor.envVarName,
       connected: true,
-      source: storeShared ? 'shared' : 'vault',
-      last4: opts.apiKey.slice(-4),
+      source: 'vault',
+      last4: apiKey.slice(-4),
       description: descriptor.description,
     },
     providerSummary,
   };
 }
 
-export function removeStoredKeyForUser(opts: {
-  userId: string;
-  isAdmin: boolean;
-  providerId: IntegrationKeyId;
-  shared?: boolean;
-}): IntegrationKeyStatus {
-  const removeShared = Boolean(opts.shared && opts.isAdmin);
-  deleteUserIntegrationKey({
-    userId: opts.userId,
-    providerId: opts.providerId,
-    isShared: removeShared,
-  });
-  const resolved = resolveUserIntegrationKey(opts.userId, opts.providerId);
-  const descriptor = INTEGRATIONS.find((item) => item.id === opts.providerId)!;
-  return {
-    id: descriptor.id,
-    name: descriptor.name,
-    category: descriptor.category,
-    envVarName: descriptor.envVarName,
-    connected: Boolean(resolved.apiKey),
-    source: resolved.source,
-    last4: resolved.last4,
-    description: descriptor.description,
-  };
-}
-
-export async function executeProviderChatForUser(
-  userId: string,
-  providerId: LlmProviderId,
-  opts: Omit<StreamChatOptions, 'apiKey'>
-): Promise<AdapterStreamResult> {
-  const adapter = PROVIDER_ADAPTERS[providerId];
-  const resolved = resolveUserIntegrationKey(userId, providerId);
-  if (!resolved.apiKey) {
+export function resolveStatelessLlmKey(providerId: LlmProviderId, byokKey?: string): string {
+  const candidate = byokKey?.trim() || getEnvApiKeyForIntegration(providerId);
+  if (!candidate) {
     throw new ProviderFriendlyError(
-      'Add your API key in Settings to chat.',
+      'Add your API key in Settings or configure the server environment variable to chat.',
       { code: 'PROVIDER_NOT_CONNECTED', providerId, statusCode: 400 }
     );
   }
+  return candidate;
+}
 
+export async function* streamStatelessProviderChat(opts: {
+  providerId: LlmProviderId;
+  modelId: string;
+  messages: ProviderChatInputMessage[];
+  byokKey?: string;
+  streamOptions: Omit<ProviderStreamOptions, 'apiKey'>;
+}): AsyncGenerator<AdapterStreamEvent> {
+  const apiKey = resolveStatelessLlmKey(opts.providerId, opts.byokKey);
+  const adapter = PROVIDER_ADAPTERS[opts.providerId];
   try {
-    return await adapter.streamChat({ ...opts, apiKey: resolved.apiKey });
-  } catch (err) {
-    if (err instanceof ProviderFriendlyError) {
-      if (err.runtimeHideReason) {
-        markModelRuntimeHidden(providerId, opts.modelId, err.runtimeHideReason);
-      }
-      throw err;
+    for await (const ev of adapter.stream(opts.messages, opts.modelId, {
+      ...opts.streamOptions,
+      apiKey,
+    })) {
+      yield ev;
     }
-    throw toFriendlyNetworkError(providerId);
-  }
-}
-
-export async function runProviderDiagnosticsForUser(
-  userId: string,
-  providerId: LlmProviderId
-): Promise<{ status: 'ok' | 'not_configured' | 'error'; provider: LlmProviderId; model?: string; message: string }> {
-  const adapter = PROVIDER_ADAPTERS[providerId];
-  const resolved = resolveUserIntegrationKey(userId, providerId);
-  if (!resolved.apiKey) {
-    return {
-      status: 'not_configured',
-      provider: providerId,
-      message: `No ${adapter.name} API key configured for this account.`,
-    };
-  }
-
-  try {
-    const discovered = await runModelDiscovery(providerId, resolved.apiKey);
-    const chatModels = discovered.models.filter((m) => m.capability !== 'image-gen');
-    const fallbackId =
-      providerId === 'openai'
-        ? chatModels.find((m) => m.id === 'gpt-4o-mini')?.id || chatModels[0]?.id || 'gpt-4o-mini'
-        : chatModels[0]?.id ||
-          (providerId === 'groq'
-            ? 'llama-3.3-70b-versatile'
-            : providerId === 'anthropic'
-            ? 'claude-3-5-haiku-latest'
-            : 'gemini-2.5-flash');
-
-    await adapter.streamChat({
-      apiKey: resolved.apiKey,
-      modelId: fallbackId,
-      messages: [{ role: 'user', content: 'Reply with OK.' }],
-      temperature: 0.2,
-      maxTokens: 16,
-      topP: 1,
-      signal: AbortSignal.timeout(15_000),
-      onText: () => undefined,
-    });
-
-    return {
-      status: 'ok',
-      provider: providerId,
-      model: fallbackId,
-      message: `${adapter.name} responded normally (${chatModels.length} chat models available).`,
-    };
   } catch (err) {
-    const msg =
-      err instanceof ProviderFriendlyError
-        ? err.message
-        : 'Could not reach the provider. Retry in a moment.';
-    return {
-      status: 'error',
-      provider: providerId,
-      message: msg,
-    };
+    if (err instanceof ProviderFriendlyError) throw err;
+    throw toFriendlyNetworkError(opts.providerId);
   }
 }
 
-export async function executeImageGenerationForUser(
-  userId: string,
-  opts: {
-    providerId?: 'openai' | 'gemini';
-    modelId?: string;
-    prompt: string;
-    size: string;
-  }
-): Promise<{ dataUrl: string; modelId: string; providerId: 'openai' | 'gemini' }> {
-  const openaiKey = resolveUserIntegrationKey(userId, 'openai').apiKey;
-  const geminiKey = resolveUserIntegrationKey(userId, 'gemini').apiKey;
-
-  let chosen: 'openai' | 'gemini' | null = null;
-  if (opts.providerId === 'openai' && openaiKey) chosen = 'openai';
-  else if (opts.providerId === 'gemini' && geminiKey) chosen = 'gemini';
-  else if (openaiKey) chosen = 'openai';
-  else if (geminiKey) chosen = 'gemini';
-
-  if (!chosen) {
-    throw new ProviderFriendlyError(
-      'Image generation requires an OpenAI or Google Gemini API key. Connect one in Settings to create images.',
-      { code: 'IMAGE_KEY_REQUIRED', providerId: 'openai', statusCode: 400 }
-    );
-  }
-
-  if (chosen === 'openai' && openaiKey) {
-    const out = await generateOpenAiImage({
-      apiKey: openaiKey,
-      modelId: opts.modelId,
-      prompt: opts.prompt,
-      size: opts.size,
-    });
-    return { ...out, providerId: 'openai' };
-  }
-
-  const out = await generateGeminiImage({
-    apiKey: geminiKey!,
-    modelId: opts.modelId,
-    prompt: opts.prompt,
-  });
-  return { ...out, providerId: 'gemini' };
-}
-
-/* ----------------------------- Guest Mode Support ------------------------- */
-
-export async function getProvidersOverviewForGuest(
-  forceRefresh = false
-): Promise<ProviderSummary[]> {
-  const mode = getGuestModeKeys();
-
-  return Promise.all(
-    LLM_PROVIDER_ORDER.map(async (providerId): Promise<ProviderSummary> => {
-      const adapter = PROVIDER_ADAPTERS[providerId];
-      if (mode !== 'admin') {
-        return {
-          id: providerId,
-          name: adapter.name,
-          shortName: adapter.shortName,
-          connected: false,
-          source: 'none',
-          lastSyncedAt: null,
-          statusMessage:
-            mode === 'byok'
-              ? 'Add API key in Settings'
-              : 'Sign in or add your own API key in Settings to chat.',
-          models: [],
-          hiddenModels: [],
-        };
-      }
-
-      const envKey = getEnvApiKeyForProvider(providerId);
-      if (!envKey) {
-        return {
-          id: providerId,
-          name: adapter.name,
-          shortName: adapter.shortName,
-          connected: false,
-          source: 'none',
-          lastSyncedAt: null,
-          statusMessage: 'Not configured by admin',
-          models: [],
-          hiddenModels: [],
-        };
-      }
-
-      const cached = getCachedModelsForKey(providerId, envKey);
-      const isStale =
-        !cached || Date.now() - new Date(cached.lastSyncedAt).getTime() > MODEL_CACHE_TTL_MS;
-
-      if (forceRefresh || isStale) {
-        try {
-          const discovered = await runModelDiscovery(providerId, envKey);
-          const now = new Date().toISOString();
-          setCachedModelsForKey(providerId, envKey, {
-            models: discovered.models,
-            hiddenModels: discovered.hiddenModels,
-            lastSyncedAt: now,
-          });
-          return {
-            id: providerId,
-            name: adapter.name,
-            shortName: adapter.shortName,
-            connected: true,
-            source: 'env',
-            lastSyncedAt: now,
-            statusMessage: `Ready (${discovered.models.length} models)`,
-            models: discovered.models,
-            hiddenModels: discovered.hiddenModels,
-          };
-        } catch (err) {
-          logWarn('guest_provider_sync_failed', {
-            providerId,
-            reason: err instanceof Error ? err.message : 'unknown',
-          });
-          if (cached) {
-            return {
-              id: providerId,
-              name: adapter.name,
-              shortName: adapter.shortName,
-              connected: true,
-              source: 'env',
-              lastSyncedAt: cached.lastSyncedAt,
-              statusMessage: 'Ready (cached)',
-              models: cached.models,
-              hiddenModels: cached.hiddenModels,
-            };
-          }
-          return {
-            id: providerId,
-            name: adapter.name,
-            shortName: adapter.shortName,
-            connected: false,
-            source: 'none',
-            lastSyncedAt: null,
-            statusMessage: 'Unavailable',
-            models: [],
-            hiddenModels: [],
-          };
-        }
-      }
-
-      return {
-        id: providerId,
-        name: adapter.name,
-        shortName: adapter.shortName,
-        connected: true,
-        source: 'env',
-        lastSyncedAt: cached.lastSyncedAt,
-        statusMessage: `Ready (${cached.models.length} models)`,
-        models: cached.models,
-        hiddenModels: cached.hiddenModels,
-      };
-    })
-  );
-}
-
-/**
- * Verifies a guest's BYOK API key transiently against the provider's model-list endpoint.
- * Never persists the key or model cache to SQLite.
- */
-export async function verifyGuestByokKeyTransient(
-  providerId: LlmProviderId,
-  apiKey: string
-): Promise<ProviderSummary> {
-  const adapter = PROVIDER_ADAPTERS[providerId];
-  const discovered = await runModelDiscovery(providerId, apiKey);
-  return {
-    id: providerId,
-    name: adapter.name,
-    shortName: adapter.shortName,
-    connected: true,
-    source: 'none',
-    lastSyncedAt: new Date().toISOString(),
-    statusMessage: `Connected in browser (${discovered.models.length} models)`,
-    models: discovered.models,
-    hiddenModels: discovered.hiddenModels,
-  };
-}
-
-export async function executeGuestProviderChat(
-  providerId: LlmProviderId,
-  opts: Omit<StreamChatOptions, 'apiKey'> & { byokKey?: string }
-): Promise<AdapterStreamResult> {
-  const adapter = PROVIDER_ADAPTERS[providerId];
-  const mode = getGuestModeKeys();
-
-  let apiKey: string | null = null;
-  if (mode === 'admin') {
-    apiKey = getEnvApiKeyForProvider(providerId);
-  } else if (mode === 'byok') {
-    apiKey = opts.byokKey?.trim() || null;
-  }
-
-  if (!apiKey) {
-    throw new ProviderFriendlyError(
-      mode === 'byok'
-        ? 'Add your API key in Settings to chat'
-        : 'Sign in or add your own API key in Settings to chat.',
-      { code: 'GUEST_KEY_REQUIRED', providerId, statusCode: 400 }
-    );
-  }
-
-  try {
-    const { byokKey: _omit, ...streamOpts } = opts;
-    return await adapter.streamChat({ ...streamOpts, apiKey });
-  } catch (err) {
-    if (err instanceof ProviderFriendlyError) {
-      throw err;
-    }
-    throw toFriendlyNetworkError(providerId);
-  }
-}
-
-export async function executeGuestImageGeneration(opts: {
+export async function generateStatelessImage(opts: {
   providerId?: 'openai' | 'gemini';
   modelId?: string;
   prompt: string;
   size: string;
+  byokKey?: string;
 }): Promise<{ dataUrl: string; modelId: string; providerId: 'openai' | 'gemini' }> {
-  if (getGuestModeKeys() !== 'admin') {
-    throw new ProviderFriendlyError('Sign in to use image generation.', {
-      code: 'SIGN_IN_REQUIRED',
-      providerId: 'openai',
-      statusCode: 401,
-    });
-  }
-  const openaiKey = getEnvApiKeyForProvider('openai');
-  const geminiKey = getEnvApiKeyForProvider('gemini');
+  const userKey = opts.byokKey?.trim();
+  const openaiKey =
+    (opts.providerId === 'openai' && userKey ? userKey : null) ||
+    (!opts.providerId && userKey?.startsWith('sk-') ? userKey : null) ||
+    getEnvApiKeyForIntegration('openai');
+  const geminiKey =
+    (opts.providerId === 'gemini' && userKey ? userKey : null) ||
+    (!opts.providerId && userKey && !userKey.startsWith('sk-') ? userKey : null) ||
+    getEnvApiKeyForIntegration('gemini');
+
   let chosen: 'openai' | 'gemini' | null = null;
   if (opts.providerId === 'openai' && openaiKey) chosen = 'openai';
   else if (opts.providerId === 'gemini' && geminiKey) chosen = 'gemini';
@@ -703,12 +305,12 @@ export async function executeGuestImageGeneration(opts: {
   else if (geminiKey) chosen = 'gemini';
 
   if (!chosen) {
-    throw new ProviderFriendlyError('Image generation is unavailable in guest mode.', {
-      code: 'IMAGE_KEY_REQUIRED',
-      providerId: 'openai',
-      statusCode: 400,
-    });
+    throw new ProviderFriendlyError(
+      'Image generation requires an OpenAI or Google Gemini API key. Add one in Settings.',
+      { code: 'IMAGE_KEY_REQUIRED', providerId: opts.providerId || 'openai', statusCode: 400 }
+    );
   }
+
   if (chosen === 'openai' && openaiKey) {
     const out = await generateOpenAiImage({
       apiKey: openaiKey,
@@ -718,6 +320,7 @@ export async function executeGuestImageGeneration(opts: {
     });
     return { ...out, providerId: 'openai' };
   }
+
   const out = await generateGeminiImage({
     apiKey: geminiKey!,
     modelId: opts.modelId,

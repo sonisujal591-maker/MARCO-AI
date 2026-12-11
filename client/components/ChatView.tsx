@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Check,
   ChevronDown,
@@ -38,13 +39,14 @@ import {
   estimateTokens,
   isChatCapableModel,
 } from '../../shared/modelClassifier';
-import { FREE_MAX_UPLOAD_BYTES } from '../../shared/plans';
+import { MAX_FILE_SIZE_BYTES } from '../../shared/schemas';
 import type {
   ArtifactPayload,
   BillingStatusResponse,
   ChatMessage,
   Conversation,
   GuestConfig,
+  IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
   MarcoSettings,
@@ -55,25 +57,29 @@ import type {
 } from '../../shared/types';
 import {
   ApiClientError,
-  exportChatDocument,
   fetchPlacesCardData,
   fetchWeatherCardData,
   generateImage,
-  shareConversation,
   streamChatCompletion,
-  uploadAndExtractFiles,
 } from '../services/api';
-import { ArtifactPanel } from './ArtifactPanel';
+import type { DecryptedIntegrationEntry } from '../services/localDb';
+import { exportChatDocumentInBrowser } from '../utils/clientDocExport';
+import { extractFilesInBrowser } from '../utils/clientFileParser';
 import { MarcoLogo } from './MarcoLogo';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ModelDropdown } from './ModelDropdown';
 import { ProviderLogo } from './ProviderLogo';
+import { encodeSharePayload } from '../utils/shareLink';
+
+const ArtifactPanel = lazy(() =>
+  import('./ArtifactPanel').then((m) => ({ default: m.ArtifactPanel }))
+);
 
 interface ChatViewProps {
   currentUser: UserPublic | null;
   billing: BillingStatusResponse | null;
   guestConfig: GuestConfig;
-  guestByokKeys: Partial<Record<LlmProviderId, string>>;
+  localKeys: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>;
   conversation: Conversation;
   providers: ProviderSummary[];
   keys: IntegrationKeyStatus[];
@@ -124,7 +130,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   billing,
   guestConfig,
-  guestByokKeys,
+  localKeys,
   conversation,
   providers,
   keys,
@@ -151,7 +157,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [hasFirstToken, setHasFirstToken] = useState(false);
   const [thinkingElapsedMs, setThinkingElapsedMs] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [errorUpgradeCta, setErrorUpgradeCta] = useState(false);
   const [modelSwitchNotice, setModelSwitchNotice] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [compareTarget, setCompareTarget] = useState<{
@@ -186,33 +191,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const scrollParentRef = useRef<HTMLDivElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const convRef = useRef(conversation);
-  convRef.current = conversation;
 
   const isGuest = !currentUser;
-  const isSignedFreePlan = Boolean(currentUser && billing?.plan === 'free');
-  const maxUploadLimitBytes = isGuest
-    ? guestConfig.maxUploadBytes
-    : billing?.maxUploadBytes ?? FREE_MAX_UPLOAD_BYTES;
-  const canUseProWebSearch = !isSignedFreePlan;
-  const canUseProImageGen = !isSignedFreePlan;
-  const hasSearchKey = isGuest
-    ? guestConfig.allowWebSearch
-    : canUseProWebSearch && keys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected);
-  const hasImageKey = isGuest
-    ? guestConfig.allowImageGen
-    : canUseProImageGen && keys.some((k) => (k.id === 'openai' || k.id === 'gemini') && k.connected);
-  const hasWeatherKey = !isGuest && keys.some((k) => k.id === 'openweather' && k.connected);
-  const hasPlacesKey = !isGuest && keys.some((k) => k.id === 'google_places' && k.connected);
+  const maxUploadLimitBytes = guestConfig.maxUploadBytes || MAX_FILE_SIZE_BYTES;
+  const hasSearchKey = keys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected);
+  const hasImageKey = keys.some((k) => (k.id === 'openai' || k.id === 'gemini') && k.connected);
+  const hasWeatherKey = keys.some((k) => k.id === 'openweather' && k.connected);
+  const hasPlacesKey = keys.some((k) => k.id === 'google_places' && k.connected);
   const anyConnectedProvider = providers.some((p) => p.connected && p.models.length > 0);
-  const showUsageMeter = Boolean(
-    currentUser &&
-      billing &&
-      billing.dailyLimit > 0 &&
-      billing.usageToday >= Math.ceil(billing.dailyLimit * 0.8)
-  );
 
   // Sync draft prompt insertion from Prompt Library
   useEffect(() => {
@@ -239,7 +227,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [providers, conversation.providerId, conversation.modelId]);
 
-  // Auto-switch away from non-chat-capable models and notify the user
+  // Auto-switch away from non-chat-capable models
   useEffect(() => {
     const selectedProv = providers.find((p) => p.id === conversation.providerId);
     if (!selectedProv?.connected) return;
@@ -292,9 +280,45 @@ export const ChatView: React.FC<ChatViewProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [input]);
 
+  // Group compare-mode paired assistant replies
+  const renderedRows = useMemo(() => {
+    const rows: Array<
+      | { kind: 'single'; msg: ChatMessage; idx: number }
+      | { kind: 'compare'; left: ChatMessage; right: ChatMessage; idx: number }
+    > = [];
+    const consumed = new Set<string>();
+
+    conversation.messages.forEach((msg, idx) => {
+      if (consumed.has(msg.id)) return;
+      if (msg.role === 'assistant' && msg.comparePeerId) {
+        const peer = conversation.messages.find((m) => m.id === msg.comparePeerId);
+        if (peer) {
+          consumed.add(msg.id);
+          consumed.add(peer.id);
+          rows.push({ kind: 'compare', left: msg, right: peer, idx });
+          return;
+        }
+      }
+      consumed.add(msg.id);
+      rows.push({ kind: 'single', msg, idx });
+    });
+
+    return rows;
+  }, [conversation.messages]);
+
+  const rowVirtualizer = useVirtualizer({
+    count: renderedRows.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => 180,
+    overscan: 6,
+  });
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [conversation.messages.length, isGenerating]);
+    if (renderedRows.length === 0) return;
+    const el = scrollParentRef.current;
+    if (!el) return;
+    rowVirtualizer.scrollToIndex(renderedRows.length - 1, { align: 'end' });
+  }, [renderedRows.length, isGenerating, rowVirtualizer]);
 
   const findModelMeta = (providerId: LlmProviderId, modelId: string) => {
     const prov = providers.find((p) => p.id === providerId);
@@ -306,37 +330,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const handleFilesSelected = async (files: File[]) => {
     if (files.length === 0) return;
-    if (isGuest) {
-      const oversized = files.find((f) => f.size > guestConfig.maxUploadBytes);
-      if (oversized) {
-        setErrorUpgradeCta(false);
-        setErrorBanner(
-          'Guest file uploads are limited to 5 MB. Sign in to unlock higher upload limits.'
-        );
-        return;
-      }
-    } else if (isSignedFreePlan) {
-      const oversized = files.find((f) => f.size > maxUploadLimitBytes);
-      if (oversized) {
-        setErrorUpgradeCta(true);
-        setErrorBanner(
-          'Free plan file uploads are limited to 5 MB. Upgrade to Pro for uploads up to 20 MB.'
-        );
-        return;
-      }
-    }
     setUploadingFiles(true);
     setErrorBanner(null);
-    setErrorUpgradeCta(false);
     try {
-      const processed = await uploadAndExtractFiles(files);
+      const processed = await extractFilesInBrowser(files, maxUploadLimitBytes);
       setAttachments((prev) => [...prev, ...processed].slice(0, 6));
     } catch (err) {
-      const upgradeNeeded =
-        err instanceof ApiClientError &&
-        (err.code === 'FREE_FILE_TOO_LARGE' || err.code === 'PRO_PLAN_REQUIRED');
-      setErrorUpgradeCta(upgradeNeeded);
-      setErrorBanner(err instanceof Error ? err.message : 'Unable to process uploaded file.');
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to parse file in browser.');
     } finally {
       setUploadingFiles(false);
     }
@@ -361,7 +361,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const parts: string[] = [];
     if (settings.systemPrompt.trim()) parts.push(settings.systemPrompt.trim());
     if (activeProject?.customInstruction?.trim()) {
-      parts.push(`Project instructions (${activeProject.name}):\n${activeProject.customInstruction.trim()}`);
+      parts.push(
+        `Project instructions (${activeProject.name}):\n${activeProject.customInstruction.trim()}`
+      );
     }
     if (activeProject?.files && activeProject.files.length > 0) {
       const projectFilesCtx = activeProject.files
@@ -381,6 +383,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsGenerating(false);
   };
 
+  const resolveSearchCredentials = (): {
+    searchKey?: string;
+    searchProvider?: 'tavily' | 'brave';
+  } => {
+    if (localKeys.tavily?.apiKey) {
+      return { searchKey: localKeys.tavily.apiKey, searchProvider: 'tavily' };
+    }
+    if (localKeys.brave?.apiKey) {
+      return { searchKey: localKeys.brave.apiKey, searchProvider: 'brave' };
+    }
+    return {};
+  };
+
   const runSingleStream = async (opts: {
     targetConv: Conversation;
     historyMessages: ChatMessage[];
@@ -398,6 +413,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     const modelMeta = findModelMeta(opts.providerId, opts.modelId);
     const inputTextForTokens = opts.historyMessages.map((m) => m.content).join('\n');
+    const searchCreds = webSearchActive && hasSearchKey ? resolveSearchCredentials() : {};
 
     const completion = await streamChatCompletion({
       providerId: opts.providerId,
@@ -419,7 +435,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       topP: settings.topP,
       systemPrompt: buildEffectiveSystemPrompt(),
       useWebSearch: webSearchActive && hasSearchKey,
-      byokKey: isGuest && guestConfig.mode === 'byok' ? guestByokKeys[opts.providerId] : undefined,
+      byokKey: localKeys[opts.providerId]?.apiKey,
+      ...searchCreds,
       signal: opts.signal,
       onReasoning: (chunk) => {
         if (!receivedFirst) {
@@ -489,24 +506,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (isGenerating) return;
 
     setErrorBanner(null);
-    setErrorUpgradeCta(false);
 
     // Image generation mode
     if (imageModeActive && !overridePrompt) {
-      if (isGuest && !guestConfig.allowImageGen) {
-        setErrorUpgradeCta(false);
-        setErrorBanner('Sign in to use image generation.');
-        return;
-      }
-      if (isSignedFreePlan) {
-        setErrorUpgradeCta(true);
-        setErrorBanner('Image generation requires a Pro plan. Upgrade to Pro to create images.');
-        return;
-      }
       if (!hasImageKey) {
-        setErrorUpgradeCta(false);
         setErrorBanner(
-          'No image generation key connected. Add an OpenAI or Google Gemini API key in Settings to generate images.'
+          'No image generation key connected. Add an OpenAI or Google Gemini API key in Settings.'
         );
         return;
       }
@@ -518,10 +523,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       };
       const nextConv: Conversation = {
         ...conversation,
-        title:
-          conversation.messages.length === 0
-            ? rawPrompt.slice(0, 48)
-            : conversation.title,
+        title: conversation.messages.length === 0 ? rawPrompt.slice(0, 48) : conversation.title,
         updatedAt: new Date().toISOString(),
         messages: [...conversation.messages, userMsg],
       };
@@ -531,12 +533,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setHasFirstToken(false);
       const started = Date.now();
       try {
+        const chosenImageProvider =
+          conversation.providerId === 'openai' || conversation.providerId === 'gemini'
+            ? conversation.providerId
+            : localKeys.openai?.apiKey
+            ? 'openai'
+            : localKeys.gemini?.apiKey
+            ? 'gemini'
+            : undefined;
         const imgRes = await generateImage({
-          providerId:
-            conversation.providerId === 'openai' || conversation.providerId === 'gemini'
-              ? conversation.providerId
-              : undefined,
+          providerId: chosenImageProvider,
           prompt: rawPrompt,
+          byokKey: chosenImageProvider ? localKeys[chosenImageProvider]?.apiKey : undefined,
         });
         const assistantMsg: ChatMessage = {
           id: crypto.randomUUID(),
@@ -564,12 +572,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           messages: [...nextConv.messages, assistantMsg],
         });
       } catch (err) {
-        const upgradeNeeded =
-          err instanceof ApiClientError &&
-          (err.code === 'PRO_PLAN_REQUIRED' ||
-            err.code === 'DAILY_LIMIT_REACHED' ||
-            err.status === 429);
-        setErrorUpgradeCta(upgradeNeeded);
         setErrorBanner(
           err instanceof Error ? err.message : 'Unable to generate an image right now.'
         );
@@ -611,11 +613,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
     }
 
-    if (isGuest && guestConfig.mode === 'none') {
-      setErrorBanner('Sign in or add your own API key in Settings to chat.');
-      return;
-    }
-    if (isGuest && guestConfig.mode === 'byok' && !guestByokKeys[activeProviderId]) {
+    const activeProvObj = providers.find((p) => p.id === activeProviderId);
+    if (!activeProvObj?.connected && !localKeys[activeProviderId]?.apiKey) {
       setErrorBanner('Add your API key in Settings to chat');
       return;
     }
@@ -737,18 +736,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (err instanceof ApiClientError && err.modelHidden) {
           onSyncModels().catch(() => undefined);
         }
-        const upgradeNeeded =
-          err instanceof ApiClientError &&
-          (err.code === 'DAILY_LIMIT_REACHED' ||
-            err.code === 'PRO_PLAN_REQUIRED' ||
-            err.status === 429);
-        setErrorUpgradeCta(upgradeNeeded);
         setErrorBanner(
           err instanceof Error
             ? err.message
             : 'Something went wrong generating a response. Please retry.'
         );
-        // Remove empty assistant placeholder on hard failure
         applyUpdate((c) => ({
           ...c,
           messages: c.messages.filter(
@@ -855,7 +847,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setShowExportMenu(false);
     if (conversation.messages.length === 0) return;
     try {
-      const res = await exportChatDocument({
+      await exportChatDocumentInBrowser({
         format,
         title: conversation.title || 'MARCO AI Conversation',
         messages: conversation.messages.map((m) => ({
@@ -865,59 +857,23 @@ export const ChatView: React.FC<ChatViewProps> = ({
           createdAt: m.createdAt,
         })),
       });
-      const link = document.createElement('a');
-      link.href = res.downloadUrl;
-      link.download = res.fileName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Export failed.');
     }
   };
 
   const handleShare = async () => {
-    if (isGuest) {
-      setErrorBanner('Sign in to use this — sharing saved conversations requires an account.');
-      return;
-    }
     if (conversation.messages.length === 0) return;
     try {
-      const res = await shareConversation(conversation.id);
-      const url = `${window.location.origin}/?share=${res.shareId}`;
+      const encoded = encodeSharePayload(conversation);
+      const url = `${window.location.origin}/#share=${encoded}`;
       await navigator.clipboard.writeText(url);
       setShareCopied(true);
       setTimeout(() => setShareCopied(false), 2000);
     } catch {
-      setErrorBanner('Save at least one exchange before creating a share link.');
+      setErrorBanner('Unable to copy share link to clipboard.');
     }
   };
-
-  // Group compare-mode paired assistant replies so they render side-by-side cleanly
-  const renderedRows = useMemo(() => {
-    const rows: Array<
-      | { kind: 'single'; msg: ChatMessage; idx: number }
-      | { kind: 'compare'; left: ChatMessage; right: ChatMessage; idx: number }
-    > = [];
-    const consumed = new Set<string>();
-
-    conversation.messages.forEach((msg, idx) => {
-      if (consumed.has(msg.id)) return;
-      if (msg.role === 'assistant' && msg.comparePeerId) {
-        const peer = conversation.messages.find((m) => m.id === msg.comparePeerId);
-        if (peer) {
-          consumed.add(msg.id);
-          consumed.add(peer.id);
-          rows.push({ kind: 'compare', left: msg, right: peer, idx });
-          return;
-        }
-      }
-      consumed.add(msg.id);
-      rows.push({ kind: 'single', msg, idx });
-    });
-
-    return rows;
-  }, [conversation.messages]);
 
   const lastUserMessageId = useMemo(() => {
     const rev = [...conversation.messages].reverse().find((m) => m.role === 'user');
@@ -931,12 +887,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return (
       <div
         key={m.id}
-        className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#171411] p-4 sm:p-5 space-y-3 animate-marco-fade"
+        className="rounded-2xl border border-slate-200/85 dark:border-white/[0.08] bg-white/90 dark:bg-[#0D0F16]/90 backdrop-blur-md p-4 sm:p-5 space-y-3 animate-marco-fade shadow-xs"
       >
-        <div className="flex items-center justify-between gap-2 text-xs text-stone-500 dark:text-stone-400">
+        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-[#8E99B2]">
           <div className="flex items-center gap-2">
-            {m.providerId && <ProviderLogo providerId={m.providerId} className="w-3.5 h-3.5 text-[#E07A5F]" />}
-            <span className="font-semibold text-stone-800 dark:text-stone-200">
+            {m.providerId && <ProviderLogo providerId={m.providerId} className="w-3.5 h-3.5 text-[#E8805A]" />}
+            <span className="font-semibold text-slate-900 dark:text-[#F5F6FA]">
               {m.modelId || 'MARCO AI'}
             </span>
           </div>
@@ -952,8 +908,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         {isEmptyStreaming && (
-          <div className="flex items-center gap-2 text-xs text-[#E07A5F] py-1 font-mono-code tabular-nums">
-            <span className="w-2 h-2 rounded-full bg-[#E07A5F] animate-pulse" />
+          <div className="flex items-center gap-2 text-xs text-[#E8805A] py-1 font-mono-code tabular-nums">
+            <span className="w-2 h-2 rounded-full bg-[#E8805A] animate-pulse" />
             <span>
               {strings.thinking}... ({(thinkingElapsedMs / 1000).toFixed(1)}s)
             </span>
@@ -961,16 +917,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         {m.reasoning && (
-          <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#12100E] overflow-hidden">
+          <div className="rounded-xl border border-slate-200 dark:border-white/[0.07] bg-slate-50 dark:bg-[#07080C] overflow-hidden">
             <button
               type="button"
               onClick={() =>
                 setExpandedReasoning((prev) => ({ ...prev, [m.id]: !prev[m.id] }))
               }
-              className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800/50 cursor-pointer"
+              className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/[0.04] transition-colors cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-[#E07A5F]" />
+                <Sparkles className="w-3.5 h-3.5 text-[#E8805A]" />
                 <span>{strings.reasoning}</span>
               </span>
               {isReasoningOpen ? (
@@ -980,7 +936,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
             </button>
             {isReasoningOpen && (
-              <div className="px-3 pb-3 pt-1 text-xs text-stone-600 dark:text-stone-400 whitespace-pre-wrap border-t border-stone-200 dark:border-stone-800">
+              <div className="px-3 pb-3 pt-1 text-xs text-slate-600 dark:text-[#909BB3] whitespace-pre-wrap border-t border-slate-200 dark:border-white/[0.07]">
                 {m.reasoning}
               </div>
             )}
@@ -995,9 +951,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 href={src.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#12100E] px-2.5 py-1 text-[11px] text-stone-700 dark:text-stone-300 hover:border-[#E07A5F] max-w-[260px]"
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/[0.03] px-3 py-1 text-[11px] text-slate-700 dark:text-slate-300 hover:border-[#E8805A]/60 max-w-[260px] transition-colors"
               >
-                <Globe className="w-3 h-3 text-[#E07A5F] shrink-0" />
+                <Globe className="w-3 h-3 text-[#E8805A] shrink-0" />
                 <span className="truncate">
                   [{sIdx + 1}] {src.title}
                 </span>
@@ -1019,13 +975,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <img
               src={m.generatedImage.dataUrl}
               alt={m.generatedImage.prompt}
-              className="rounded-xl border border-stone-200 dark:border-stone-800 max-h-[420px] w-auto object-contain bg-stone-950"
+              className="rounded-xl border border-slate-200 dark:border-white/10 max-h-[420px] w-auto object-contain bg-[#050507]"
             />
             <div className="flex items-center gap-2">
               <a
                 href={m.generatedImage.dataUrl}
                 download={`marco-image-${m.id.slice(0, 6)}.png`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-stone-700 px-2.5 py-1 text-xs text-stone-700 dark:text-stone-200 hover:border-[#E07A5F]"
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/10 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:border-[#E8805A]/60 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download PNG</span>
@@ -1033,7 +989,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <button
                 type="button"
                 onClick={() => handleMakeVariation(m.generatedImage!.prompt)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] px-2.5 py-1 text-xs font-medium hover:bg-[#E07A5F]/25 cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] px-3 py-1.5 text-xs font-medium hover:bg-[#E8805A]/25 transition-colors cursor-pointer"
               >
                 <Wand2 className="w-3.5 h-3.5" />
                 <span>Make variation</span>
@@ -1043,14 +999,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         {m.content && (
-          <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px] text-stone-400">
+          <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 dark:text-[#8E99B2]">
             <button
               type="button"
               onClick={() => handleCopyMessage(m.id, m.content)}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-slate-100 dark:hover:bg-white/[0.06] hover:text-slate-800 dark:hover:text-white transition-colors cursor-pointer"
             >
               {copiedMessageId === m.id ? (
-                <Check className="w-3 h-3 text-emerald-500" />
+                <Check className="w-3 h-3 text-emerald-400" />
               ) : (
                 <Copy className="w-3 h-3" />
               )}
@@ -1061,10 +1017,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <button
                 type="button"
                 onClick={() => handleSpeakMessage(m.id, m.content)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-slate-100 dark:hover:bg-white/[0.06] hover:text-slate-800 dark:hover:text-white transition-colors cursor-pointer"
               >
                 {speakingMessageId === m.id ? (
-                  <VolumeX className="w-3 h-3 text-[#E07A5F]" />
+                  <VolumeX className="w-3 h-3 text-[#E8805A]" />
                 ) : (
                   <Volume2 className="w-3 h-3" />
                 )}
@@ -1076,7 +1032,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <button
                 type="button"
                 onClick={handleRegenerate}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 hover:bg-stone-100 dark:hover:bg-stone-800 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 hover:bg-slate-100 dark:hover:bg-white/[0.06] hover:text-slate-800 dark:hover:text-white transition-colors cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3" />
                 <span>Regenerate</span>
@@ -1090,7 +1046,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   return (
     <div
-      className="flex-1 flex h-full min-w-0 relative bg-[#F9F6F2] dark:bg-[#11100E]"
+      className="flex-1 flex h-full min-w-0 relative bg-[#F6F7FB] dark:bg-[#050507] overflow-hidden"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1102,246 +1058,283 @@ export const ChatView: React.FC<ChatViewProps> = ({
         handleFilesSelected(Array.from(e.dataTransfer.files));
       }}
     >
+      {/* Subtle Aurora & Light-Beam Backdrop */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 marco-aurora-backdrop"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-28 left-1/2 -translate-x-1/2 w-[780px] h-[260px] rounded-full bg-gradient-to-r from-[#5B8DEF]/15 via-[#E8805A]/18 to-[#8B5CF6]/15 blur-3xl opacity-70 dark:opacity-90"
+      />
+
       {isDragging && (
-        <div className="fixed inset-0 z-40 bg-[#E07A5F]/15 border-2 border-dashed border-[#E07A5F] flex items-center justify-center pointer-events-none">
-          <div className="rounded-2xl bg-white dark:bg-[#181512] px-6 py-4 shadow-xl text-sm font-medium text-stone-900 dark:text-[#F5EFE6]">
-            Drop PDF, DOCX, XLSX, CSV, code, or images to attach
+        <div className="fixed inset-0 z-40 bg-[#E8805A]/12 border-2 border-dashed border-[#E8805A] flex items-center justify-center pointer-events-none">
+          <div className="rounded-2xl bg-white dark:bg-[#0D0F16] px-6 py-4 shadow-2xl text-sm font-medium text-slate-900 dark:text-[#F5F6FA] border border-slate-200 dark:border-white/10">
+            Drop PDF, DOCX, XLSX, CSV, code, or images to parse locally
           </div>
         </div>
       )}
 
       {/* Main Column */}
-      <div className="flex-1 flex flex-col min-w-0 h-full">
-        {/* Top Bar */}
-        <header className="px-3 sm:px-5 py-2.5 border-b border-stone-200 dark:border-stone-800/90 flex flex-wrap items-center justify-between gap-2 bg-white/70 dark:bg-[#151310]/80 backdrop-blur-md">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={onOpenMobileMenu}
-              className="lg:hidden p-2 rounded-xl border border-stone-300/70 dark:border-stone-700 text-stone-700 dark:text-stone-200"
-              aria-label="Open menu"
-            >
-              <Menu className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onReturnHome}
-              title="MARCO AI Home"
-              aria-label="MARCO AI Home"
-              className="inline-flex items-center rounded-xl hover:opacity-90 transition-opacity cursor-pointer"
-            >
-              <MarcoLogo
-                variant="compact"
-                priority
-                className="w-[28px] h-[28px] sm:w-[32px] sm:h-[32px]"
-              />
-            </button>
-
-            <ModelDropdown
-              providers={providers}
-              selectedProviderId={conversation.providerId}
-              selectedModelId={conversation.modelId}
-              showHiddenModels={settings.showHiddenModels}
-              onSelect={onModelChange}
-              onSync={onSyncModels}
-              onOpenSettings={onOpenSettings}
-              labelPrefix={compareMode ? 'Model A' : undefined}
-            />
-
-            {compareMode && (
-              <ModelDropdown
-                providers={providers}
-                selectedProviderId={compareTarget.providerId}
-                selectedModelId={compareTarget.modelId}
-                showHiddenModels={settings.showHiddenModels}
-                onSelect={(providerId, modelId) => setCompareTarget({ providerId, modelId })}
-                onSync={onSyncModels}
-                onOpenSettings={onOpenSettings}
-                compact
-                labelPrefix="Model B"
-              />
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setCompareMode((v) => !v)}
-              title="Compare 2 models side-by-side"
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
-                compareMode
-                  ? 'border-[#E07A5F] bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88]'
-                  : 'border-stone-300/80 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F]'
-              }`}
-            >
-              <SplitSquareHorizontal className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{strings.compareMode}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowSystemPromptBar((v) => !v)}
-              title="Per-chat system prompt"
-              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs cursor-pointer ${
-                conversation.systemPrompt
-                  ? 'border-[#E07A5F] text-[#E07A5F]'
-                  : 'border-stone-300/80 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F]'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-            </button>
-
-            {conversation.messages.length > 0 && (
-              <>
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={() => setShowExportMenu((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-xl border border-stone-300/80 dark:border-stone-700 px-2.5 py-1.5 text-xs text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
-                    title="Export conversation"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span className="hidden md:inline">Export</span>
-                  </button>
-                  {showExportMenu && (
-                    <div className="absolute right-0 mt-1.5 z-40 w-36 rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] shadow-xl p-1 text-xs">
-                      {(['md', 'pdf', 'docx', 'pptx', 'xlsx'] as const).map((fmt) => (
-                        <button
-                          key={fmt}
-                          type="button"
-                          onClick={() => handleExport(fmt)}
-                          className="w-full text-left rounded-lg px-2.5 py-1.5 hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-700 dark:text-stone-200 uppercase cursor-pointer"
-                        >
-                          Export .{fmt}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleShare}
-                  title="Copy read-only share link"
-                  className="inline-flex items-center gap-1 rounded-xl border border-stone-300/80 dark:border-stone-700 px-2.5 py-1.5 text-xs text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
-                >
-                  {shareCopied ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-500" />
-                  ) : (
-                    <Share2 className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              onClick={onOpenPricing}
-              className="inline-flex items-center gap-1 rounded-xl border border-stone-300/80 dark:border-stone-700 px-2.5 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#E07A5F]" />
-              <span className="hidden sm:inline">
-                {currentUser && billing?.plan === 'pro' ? 'Pro' : strings.pricing}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              title="Settings & API Keys"
-              className="p-2 rounded-xl border border-stone-300/80 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
-            >
-              <Settings className="w-3.5 h-3.5" />
-            </button>
-
-            {isGuest && (
+      <div className="relative z-10 flex-1 flex flex-col min-w-0 h-full">
+        {/* Floating Centered Pill Navbar */}
+        <header className="px-3 sm:px-6 pt-3 pb-1.5 relative z-20 shrink-0">
+          <div className="max-w-5xl mx-auto w-full rounded-full border border-slate-200/85 dark:border-white/10 bg-white/80 dark:bg-[#0D0F16]/75 backdrop-blur-xl px-2.5 sm:px-3.5 py-1.5 shadow-[0_10px_35px_-18px_rgba(15,23,42,0.18)] dark:shadow-[0_14px_42px_-12px_rgba(0,0,0,0.8)] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
               <button
                 type="button"
-                onClick={onOpenSignIn}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-3 py-1.5 text-xs font-medium text-white shadow-xs transition-colors cursor-pointer"
+                onClick={onOpenMobileMenu}
+                className="lg:hidden p-1.5 rounded-full border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 hover:border-[#E8805A]/60 transition-colors cursor-pointer shrink-0"
+                aria-label="Open menu"
               >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>Sign in</span>
+                <Menu className="w-4 h-4" />
               </button>
-            )}
+
+              <button
+                type="button"
+                onClick={onReturnHome}
+                title="MARCO AI Home"
+                aria-label="MARCO AI Home"
+                className="inline-flex items-center rounded-full hover:opacity-90 transition-opacity cursor-pointer shrink-0"
+              >
+                <MarcoLogo
+                  variant="compact"
+                  priority
+                  className="w-[28px] h-[28px] sm:w-[30px] sm:h-[30px]"
+                />
+              </button>
+
+              <ModelDropdown
+                providers={providers}
+                selectedProviderId={conversation.providerId}
+                selectedModelId={conversation.modelId}
+                showHiddenModels={settings.showHiddenModels}
+                onSelect={onModelChange}
+                onSync={onSyncModels}
+                onOpenSettings={onOpenSettings}
+                labelPrefix={compareMode ? 'Model A' : undefined}
+              />
+
+              {compareMode && (
+                <div className="hidden md:block">
+                  <ModelDropdown
+                    providers={providers}
+                    selectedProviderId={compareTarget.providerId}
+                    selectedModelId={compareTarget.modelId}
+                    showHiddenModels={settings.showHiddenModels}
+                    onSelect={(providerId, modelId) => setCompareTarget({ providerId, modelId })}
+                    onSync={onSyncModels}
+                    onOpenSettings={onOpenSettings}
+                    compact
+                    labelPrefix="Model B"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCompareMode((v) => !v)}
+                title="Compare 2 models side-by-side"
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 sm:px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                  compareMode
+                    ? 'border-[#E8805A]/70 bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284]'
+                    : 'border-transparent hover:border-slate-200 dark:hover:border-white/10 text-slate-600 dark:text-[#A3AFC7] hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <SplitSquareHorizontal className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{strings.compareMode}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSystemPromptBar((v) => !v)}
+                title="Per-chat system prompt"
+                className={`inline-flex items-center justify-center rounded-full border p-1.5 text-xs transition-colors cursor-pointer shrink-0 ${
+                  conversation.systemPrompt
+                    ? 'border-[#E8805A]/70 text-[#E8805A] bg-[#E8805A]/10'
+                    : 'border-transparent hover:border-slate-200 dark:hover:border-white/10 text-slate-600 dark:text-[#A3AFC7] hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+              </button>
+
+              {conversation.messages.length > 0 && (
+                <>
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => setShowExportMenu((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-full border border-transparent hover:border-slate-200 dark:hover:border-white/10 px-2.5 py-1.5 text-xs text-slate-600 dark:text-[#A3AFC7] hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                      title="Export conversation locally"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span className="hidden md:inline">Export</span>
+                    </button>
+                    {showExportMenu && (
+                      <div className="absolute right-0 mt-2 z-40 w-36 rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#0D0F16]/95 backdrop-blur-xl shadow-2xl p-1.5 text-xs">
+                        {(['md', 'pdf', 'docx', 'pptx', 'xlsx'] as const).map((fmt) => (
+                          <button
+                            key={fmt}
+                            type="button"
+                            onClick={() => handleExport(fmt)}
+                            className="w-full text-left rounded-xl px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-white/[0.06] text-slate-700 dark:text-slate-200 uppercase cursor-pointer"
+                          >
+                            Export .{fmt}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleShare}
+                    title="Copy read-only share link"
+                    className="inline-flex items-center justify-center rounded-full border border-transparent hover:border-slate-200 dark:hover:border-white/10 p-1.5 text-xs text-slate-600 dark:text-[#A3AFC7] hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer shrink-0"
+                  >
+                    {shareCopied ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Share2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenPricing}
+                className="inline-flex items-center gap-1.5 rounded-full border border-transparent hover:border-slate-200 dark:hover:border-white/10 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-[#D1D8E8] hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#E8805A]" />
+                <span className="hidden sm:inline">
+                  {currentUser && billing?.plan === 'pro' ? 'Pro' : strings.pricing}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                title="Settings & API Keys"
+                className="p-1.5 rounded-full border border-transparent hover:border-slate-200 dark:hover:border-white/10 text-slate-600 dark:text-[#A3AFC7] hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer shrink-0"
+              >
+                <Settings className="w-3.5 h-3.5" />
+              </button>
+
+              {isGuest && (
+                <button
+                  type="button"
+                  onClick={onOpenSignIn}
+                  className="marco-gradient-border inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-[#F5F6FA] hover:-translate-y-0.5 transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <LogIn className="w-3.5 h-3.5 text-[#E8805A]" />
+                  <span>Sign in</span>
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
+        {/* Mobile Compare Target selector row */}
+        {compareMode && (
+          <div className="md:hidden px-4 pt-1 flex justify-center">
+            <ModelDropdown
+              providers={providers}
+              selectedProviderId={compareTarget.providerId}
+              selectedModelId={compareTarget.modelId}
+              showHiddenModels={settings.showHiddenModels}
+              onSelect={(providerId, modelId) => setCompareTarget({ providerId, modelId })}
+              onSync={onSyncModels}
+              onOpenSettings={onOpenSettings}
+              compact
+              labelPrefix="Model B"
+            />
+          </div>
+        )}
+
+        {/* Slim Local-First Notice Strip */}
         {isGuest && (
-          <div className="px-4 sm:px-6 py-2 border-b border-[#E07A5F]/20 bg-[#E07A5F]/8 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-700 dark:text-stone-300">
-            <span>
-              Sign in to save your chats and keys across devices.
-            </span>
-            <button
-              type="button"
-              onClick={onOpenSignIn}
-              className="font-semibold text-[#E07A5F] hover:underline cursor-pointer"
-            >
-              Sign in →
-            </button>
+          <div className="px-3 sm:px-6 pt-1">
+            <div className="max-w-3xl mx-auto rounded-full border border-slate-200/80 dark:border-white/[0.07] bg-white/60 dark:bg-white/[0.025] backdrop-blur-md px-4 py-1 flex items-center justify-between gap-3 text-[11px] text-slate-600 dark:text-[#909BB3]">
+              <span className="truncate">
+                Your chats are saved on this device only.
+              </span>
+              <button
+                type="button"
+                onClick={onOpenSignIn}
+                className="font-semibold text-[#E8805A] hover:underline cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Profiles →
+              </button>
+            </div>
           </div>
         )}
 
         {modelSwitchNotice && (
-          <div className="px-4 sm:px-6 py-2 border-b border-amber-500/25 bg-amber-500/10 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
-            <span>{modelSwitchNotice}</span>
-            <button
-              type="button"
-              onClick={() => setModelSwitchNotice(null)}
-              className="p-0.5 opacity-75 hover:opacity-100 cursor-pointer"
-              aria-label="Dismiss notice"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+          <div className="px-3 sm:px-6 pt-1.5">
+            <div className="max-w-4xl mx-auto rounded-full border border-amber-500/25 bg-amber-500/10 px-4 py-1.5 flex items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+              <span>{modelSwitchNotice}</span>
+              <button
+                type="button"
+                onClick={() => setModelSwitchNotice(null)}
+                className="p-0.5 opacity-75 hover:opacity-100 cursor-pointer"
+                aria-label="Dismiss notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
         {showSystemPromptBar && (
-          <div className="px-4 sm:px-6 py-3 border-b border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-[#15120F] flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
-            <input
-              type="text"
-              value={systemPromptDraft}
-              onChange={(e) => setSystemPromptDraft(e.target.value)}
-              placeholder="Per-chat custom system prompt (overrides or extends global instructions)..."
-              className="flex-1 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#11100E] px-3 py-1.5 text-xs text-stone-900 dark:text-[#F5EFE6]"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                onUpdateConversation({ ...conversation, systemPrompt: systemPromptDraft.trim() });
-                setShowSystemPromptBar(false);
-              }}
-              className="rounded-xl bg-[#E07A5F] px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
-            >
-              Apply
-            </button>
+          <div className="px-3 sm:px-6 pt-2">
+            <div className="max-w-4xl mx-auto rounded-2xl border border-slate-200 dark:border-white/10 bg-white/85 dark:bg-[#0D0F16]/90 backdrop-blur-md p-2.5 flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+              <input
+                type="text"
+                value={systemPromptDraft}
+                onChange={(e) => setSystemPromptDraft(e.target.value)}
+                placeholder="Per-chat custom system prompt (overrides or extends global instructions)..."
+                className="flex-1 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-1.5 text-xs text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateConversation({ ...conversation, systemPrompt: systemPromptDraft.trim() });
+                  setShowSystemPromptBar(false);
+                }}
+                className="rounded-xl marco-cta-gradient px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                Apply
+              </button>
+            </div>
           </div>
         )}
 
-        {/* Messages or Empty Hero State */}
-        <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
+        {/* Messages (Virtualized) or Empty Hero State */}
+        <div ref={scrollParentRef} className="flex-1 overflow-y-auto px-3 sm:px-6 py-5">
           {conversation.messages.length === 0 ? (
-            <div className="max-w-3xl mx-auto flex flex-col items-center text-center pt-3 sm:pt-6 pb-8 space-y-5">
-              <MarcoLogo variant="full" heroGlow className="w-44 sm:w-[220px]" />
+            <div className="max-w-4xl mx-auto flex flex-col items-center text-center pt-4 sm:pt-8 pb-8 space-y-6 animate-marco-fade">
+              <MarcoLogo variant="full" heroGlow className="w-44 sm:w-[210px]" />
 
-              <div className="space-y-2 max-w-xl">
-                <h1 className="font-serif-display text-2xl sm:text-4xl font-medium tracking-tight text-stone-900 dark:text-[#F5EFE6]">
+              <div className="space-y-3 max-w-2xl px-2">
+                <h1 className="text-[clamp(1.85rem,4vw,3.15rem)] font-bold tracking-tight leading-[1.1] text-slate-900 dark:text-[#F5F6FA] text-balance">
                   {strings.heroTitle}
                 </h1>
-                <p className="text-sm text-stone-600 dark:text-[#A3927D] leading-relaxed">
+                <p className="text-sm sm:text-[15px] text-slate-600 dark:text-[#909BB3] leading-relaxed">
                   {strings.heroSubtitle}
                 </p>
               </div>
 
-              {/* 5 Quick Actions */}
-              <div className="flex flex-wrap justify-center gap-2">
+              <div className="flex flex-wrap lg:flex-nowrap items-center justify-center gap-2 max-w-full">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-[#D5DCEA] hover:border-[#E8805A]/60 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <FileText className="w-3.5 h-3.5 text-[#E07A5F]" />
+                  <FileText className="w-3.5 h-3.5 text-[#E8805A]" />
                   <span>Summarize a file</span>
                 </button>
                 <button
@@ -1349,51 +1342,43 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   onClick={() =>
                     setInput('Write a clean, modular TypeScript function with unit tests to ')
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-[#D5DCEA] hover:border-[#E8805A]/60 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <Code2 className="w-3.5 h-3.5 text-[#E07A5F]" />
+                  <Code2 className="w-3.5 h-3.5 text-[#E8805A]" />
                   <span>Write code</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    if (isGuest && !guestConfig.allowImageGen) {
-                      setErrorUpgradeCta(false);
-                      setErrorBanner('Sign in to use image generation.');
-                      return;
-                    }
-                    if (isSignedFreePlan) {
-                      setErrorUpgradeCta(true);
-                      setErrorBanner('Image generation requires a Pro plan. Upgrade to Pro to create images.');
+                    if (!hasImageKey) {
+                      setErrorBanner(
+                        'Connect an OpenAI or Google Gemini key in Settings to generate images.'
+                      );
                       return;
                     }
                     setImageModeActive(true);
                     textareaRef.current?.focus();
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-[#D5DCEA] hover:border-[#E8805A]/60 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <ImageIcon className="w-3.5 h-3.5 text-[#E07A5F]" />
+                  <ImageIcon className="w-3.5 h-3.5 text-[#E8805A]" />
                   <span>Create an image</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    if (isGuest && !guestConfig.allowWebSearch) {
-                      setErrorUpgradeCta(false);
-                      setErrorBanner('Sign in to use web search.');
-                      return;
-                    }
-                    if (isSignedFreePlan) {
-                      setErrorUpgradeCta(true);
-                      setErrorBanner('Web search grounding requires a Pro plan. Upgrade to Pro to enable live search.');
+                    if (!hasSearchKey) {
+                      setErrorBanner(
+                        'Connect a Tavily or Brave Search key in Settings to enable web grounding.'
+                      );
                       return;
                     }
                     setWebSearchActive(true);
                     textareaRef.current?.focus();
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-[#D5DCEA] hover:border-[#E8805A]/60 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <Globe className="w-3.5 h-3.5 text-[#E07A5F]" />
+                  <Globe className="w-3.5 h-3.5 text-[#E8805A]" />
                   <span>Search the web</span>
                 </button>
                 <button
@@ -1403,80 +1388,92 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       'Analyze this dataset and highlight top trends, anomalies, and next steps:\n'
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-white/[0.03] px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-[#D5DCEA] hover:border-[#E8805A]/60 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 text-[#E07A5F]" />
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-[#E8805A]" />
                   <span>Analyze data</span>
                 </button>
               </div>
 
-              {isGuest && !anyConnectedProvider && (
-                <div className="w-full rounded-xl border border-stone-200 dark:border-stone-800 bg-white/80 dark:bg-[#171411] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-700 dark:text-stone-300">
-                  <span>
-                    {guestConfig.mode === 'byok'
-                      ? 'Add your API key in Settings to chat'
-                      : 'Sign in or add your own API key in Settings to chat.'}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    {guestConfig.mode === 'byok' && (
-                      <button
-                        type="button"
-                        onClick={onOpenSettings}
-                        className="rounded-lg border border-stone-300 dark:border-stone-700 px-2.5 py-1 font-medium hover:border-[#E07A5F] cursor-pointer"
-                      >
-                        {strings.openSettings}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={onOpenSignIn}
-                      className="rounded-lg bg-[#E07A5F] px-2.5 py-1 font-medium text-white hover:bg-[#cf6a4f] cursor-pointer"
-                    >
-                      Sign in
-                    </button>
-                  </div>
+              {!anyConnectedProvider && (
+                <div className="w-full max-w-3xl rounded-2xl border border-slate-200/85 dark:border-white/[0.08] bg-white/75 dark:bg-[#0D0F16]/80 backdrop-blur-md px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-[#909BB3]">
+                  <span>Add your API key in Settings to chat (stored encrypted on this device).</span>
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="rounded-full marco-cta-gradient px-3.5 py-1 font-medium text-white cursor-pointer"
+                  >
+                    {strings.openSettings}
+                  </button>
                 </div>
               )}
 
-              {/* 3 Suggestion Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full text-left">
-                {SUGGESTION_CARDS.map((card) => (
-                  <button
-                    key={card.title}
-                    type="button"
-                    onClick={() => handleSend(card.prompt)}
-                    className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white/90 dark:bg-[#171411] hover:border-[#E07A5F]/70 p-4 transition-colors cursor-pointer space-y-1.5"
-                  >
-                    <div className="text-xs font-semibold text-[#E07A5F]">{card.title}</div>
-                    <p className="text-xs text-stone-600 dark:text-stone-400 line-clamp-3 leading-relaxed">
-                      {card.prompt}
-                    </p>
-                  </button>
-                ))}
+              {/* 3-Column Bento Grid */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full text-left pt-1">
+                {SUGGESTION_CARDS.map((card, cardIdx) => {
+                  const glowTone =
+                    cardIdx === 0
+                      ? 'from-[#E8805A]/15 via-[#E8805A]/5 to-transparent'
+                      : cardIdx === 1
+                      ? 'from-violet-500/15 via-violet-500/5 to-transparent'
+                      : 'from-sky-500/15 via-sky-500/5 to-transparent';
+                  const bottomEdge =
+                    cardIdx === 0
+                      ? 'via-[#E8805A]/55'
+                      : cardIdx === 1
+                      ? 'via-violet-400/55'
+                      : 'via-sky-400/55';
+
+                  return (
+                    <button
+                      key={card.title}
+                      type="button"
+                      onClick={() => handleSend(card.prompt)}
+                      className="marco-card-lift group relative overflow-hidden rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md hover:border-[#E8805A]/45 p-5 transition-all duration-200 hover:-translate-y-1 cursor-pointer space-y-2 shadow-[0_12px_32px_-20px_rgba(15,23,42,0.18)] dark:shadow-[0_18px_40px_-22px_rgba(0,0,0,0.85)]"
+                    >
+                      <div className="text-[13px] font-semibold text-[#E8805A] tracking-tight">
+                        {card.title}
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-[#909BB3] line-clamp-3 leading-relaxed relative z-10">
+                        {card.prompt}
+                      </p>
+                      <div
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t ${glowTone} opacity-70 group-hover:opacity-100 transition-opacity`}
+                      />
+                      <div
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute inset-x-4 bottom-0 h-px bg-gradient-to-r from-transparent ${bottomEdge} to-transparent`}
+                      />
+                    </button>
+                  );
+                })}
               </div>
 
-              {/* Optional Weather / Places utility cards ONLY when configured */}
               {(hasWeatherKey || hasPlacesKey) && (
-                <div className="w-full rounded-2xl border border-stone-200 dark:border-stone-800 bg-white/80 dark:bg-[#171411] p-3.5 text-left space-y-2.5">
+                <div className="w-full rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-4 text-left space-y-2.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="text"
                       value={utilityQuery}
                       onChange={(e) => setUtilityQuery(e.target.value)}
                       placeholder="City for weather or place query..."
-                      className="flex-1 rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-1.5 text-xs"
+                      className="flex-1 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-1.5 text-xs text-slate-900 dark:text-[#F5F6FA]"
                     />
                     {hasWeatherKey && (
                       <button
                         type="button"
                         onClick={async () => {
                           if (!utilityQuery.trim()) return;
-                          const r = await fetchWeatherCardData(utilityQuery.trim());
+                          const r = await fetchWeatherCardData(
+                            utilityQuery.trim(),
+                            localKeys.openweather?.apiKey
+                          );
                           setWeatherResult(r.weather);
                         }}
-                        className="inline-flex items-center gap-1 rounded-xl bg-stone-900 dark:bg-stone-800 text-white px-3 py-1.5 text-xs cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-full bg-slate-900 dark:bg-white/[0.08] text-white px-3.5 py-1.5 text-xs cursor-pointer"
                       >
-                        <CloudSun className="w-3.5 h-3.5 text-[#E07A5F]" />
+                        <CloudSun className="w-3.5 h-3.5 text-[#E8805A]" />
                         <span>Weather</span>
                       </button>
                     )}
@@ -1485,27 +1482,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         type="button"
                         onClick={async () => {
                           if (!utilityQuery.trim()) return;
-                          const r = await fetchPlacesCardData(utilityQuery.trim());
+                          const r = await fetchPlacesCardData(
+                            utilityQuery.trim(),
+                            localKeys.google_places?.apiKey
+                          );
                           setPlacesResult(r.places);
                         }}
-                        className="inline-flex items-center gap-1 rounded-xl bg-stone-900 dark:bg-stone-800 text-white px-3 py-1.5 text-xs cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-full bg-slate-900 dark:bg-white/[0.08] text-white px-3.5 py-1.5 text-xs cursor-pointer"
                       >
-                        <MapPin className="w-3.5 h-3.5 text-[#E07A5F]" />
+                        <MapPin className="w-3.5 h-3.5 text-[#E8805A]" />
                         <span>Places</span>
                       </button>
                     )}
                   </div>
                   {weatherResult && (
-                    <div className="text-xs text-stone-700 dark:text-stone-300">
+                    <div className="text-xs text-slate-700 dark:text-slate-300">
                       <strong>{weatherResult.location}</strong>: {weatherResult.tempC}°C ({weatherResult.condition}), feels like {weatherResult.feelsLikeC}°C, humidity {weatherResult.humidity}%
                     </div>
                   )}
                   {placesResult && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                       {placesResult.map((p, idx) => (
-                        <div key={idx} className="rounded-lg border border-stone-200 dark:border-stone-800 p-2">
-                          <div className="font-medium">{p.name}</div>
-                          <div className="text-stone-400 text-[11px]">{p.address}</div>
+                        <div key={idx} className="rounded-xl border border-slate-200 dark:border-white/10 p-2.5">
+                          <div className="font-medium text-slate-900 dark:text-white">{p.name}</div>
+                          <div className="text-slate-400 text-[11px]">{p.address}</div>
                         </div>
                       ))}
                     </div>
@@ -1514,73 +1514,80 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
             </div>
           ) : (
-            <div className="max-w-4xl mx-auto space-y-5">
-              {renderedRows.map((row) => {
-                if (row.kind === 'compare') {
-                  return (
-                    <div key={row.left.id} className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
-                      {renderAssistantCard(row.left, false)}
-                      {renderAssistantCard(
-                        row.right,
-                        row.idx >= conversation.messages.length - 2
-                      )}
-                    </div>
-                  );
-                }
+            <div
+              className="max-w-4xl mx-auto relative w-full"
+              style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
+            >
+              {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                const row = renderedRows[virtualRow.index];
+                if (!row) return null;
 
-                const m = row.msg;
-                if (m.role === 'user') {
-                  const isLastUser = m.id === lastUserMessageId;
-                  return (
-                    <div key={m.id} className="flex justify-end animate-marco-fade">
-                      <div className="max-w-[85%] sm:max-w-[78%] rounded-2xl border border-[#E07A5F]/30 bg-[#E07A5F]/12 dark:bg-[#E07A5F]/15 px-4 py-3 space-y-2">
-                        {m.attachments && m.attachments.length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {m.attachments.map((att, aIdx) =>
-                              att.kind === 'image' && att.imageDataUrl ? (
-                                <img
-                                  key={aIdx}
-                                  src={att.imageDataUrl}
-                                  alt={att.name}
-                                  className="h-20 w-20 rounded-lg object-cover border border-stone-300 dark:border-stone-700"
-                                />
-                              ) : (
-                                <span
-                                  key={aIdx}
-                                  className="inline-flex items-center gap-1 rounded-lg bg-white/80 dark:bg-stone-900 px-2 py-1 text-[11px]"
-                                >
-                                  <FileText className="w-3 h-3 text-[#E07A5F]" />
-                                  {att.name}
-                                </span>
-                              )
-                            )}
-                          </div>
-                        )}
-
-                        <p className="text-sm whitespace-pre-wrap text-stone-900 dark:text-[#F5EFE6]">
-                          {m.content.split('\n\n[Attached file:')[0]}
-                        </p>
-
-                        {isLastUser && !isGenerating && (
-                          <div className="flex justify-end">
-                            <button
-                              type="button"
-                              onClick={handleEditLastUser}
-                              className="inline-flex items-center gap-1 text-[11px] text-stone-500 hover:text-[#E07A5F] cursor-pointer"
-                            >
-                              <Pencil className="w-3 h-3" />
-                              <span>Edit</span>
-                            </button>
-                          </div>
+                return (
+                  <div
+                    key={virtualRow.key}
+                    data-index={virtualRow.index}
+                    ref={rowVirtualizer.measureElement}
+                    className="absolute top-0 left-0 w-full pb-5"
+                    style={{ transform: `translateY(${virtualRow.start}px)` }}
+                  >
+                    {row.kind === 'compare' ? (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
+                        {renderAssistantCard(row.left, false)}
+                        {renderAssistantCard(
+                          row.right,
+                          row.idx >= conversation.messages.length - 2
                         )}
                       </div>
-                    </div>
-                  );
-                }
+                    ) : row.msg.role === 'user' ? (
+                      <div className="flex justify-end animate-marco-fade">
+                        <div className="max-w-[85%] sm:max-w-[78%] rounded-2xl border border-[#E8805A]/30 bg-[#E8805A]/10 dark:bg-[#E8805A]/12 px-4 py-3 space-y-2">
+                          {row.msg.attachments && row.msg.attachments.length > 0 && (
+                            <div className="flex flex-wrap gap-2">
+                              {row.msg.attachments.map((att, aIdx) =>
+                                att.kind === 'image' && att.imageDataUrl ? (
+                                  <img
+                                    key={aIdx}
+                                    src={att.imageDataUrl}
+                                    alt={att.name}
+                                    className="h-20 w-20 rounded-xl object-cover border border-slate-300 dark:border-white/10"
+                                  />
+                                ) : (
+                                  <span
+                                    key={aIdx}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-white/80 dark:bg-white/[0.06] px-2 py-1 text-[11px]"
+                                  >
+                                    <FileText className="w-3 h-3 text-[#E8805A]" />
+                                    {att.name}
+                                  </span>
+                                )
+                              )}
+                            </div>
+                          )}
 
-                return renderAssistantCard(m, row.idx === conversation.messages.length - 1);
+                          <p className="text-sm whitespace-pre-wrap text-slate-900 dark:text-[#F5F6FA]">
+                            {row.msg.content.split('\n\n[Attached file:')[0]}
+                          </p>
+
+                          {row.msg.id === lastUserMessageId && !isGenerating && (
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={handleEditLastUser}
+                                className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-[#E8805A] cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      renderAssistantCard(row.msg, row.idx === conversation.messages.length - 1)
+                    )}
+                  </div>
+                );
               })}
-              <div ref={messagesEndRef} />
             </div>
           )}
         </div>
@@ -1590,25 +1597,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <div className="px-3 sm:px-6 pb-2">
             <div
               role="alert"
-              className="max-w-4xl mx-auto rounded-xl border border-red-500/35 bg-red-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
+              className="max-w-4xl mx-auto rounded-2xl border border-red-500/35 bg-red-500/10 backdrop-blur-md px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-700 dark:text-red-300"
             >
               <span>{errorBanner}</span>
               <div className="flex items-center gap-2">
-                {errorUpgradeCta && (
-                  <button
-                    type="button"
-                    onClick={onOpenPricing}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-2.5 py-1 font-medium cursor-pointer"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    <span>{strings.upgradeToPro}</span>
-                  </button>
-                )}
-                {conversation.messages.some((m) => m.role === 'user') && !errorUpgradeCta && (
+                {conversation.messages.some((m) => m.role === 'user') && (
                   <button
                     type="button"
                     onClick={handleRegenerate}
-                    className="rounded-lg bg-red-600 text-white px-2.5 py-1 font-medium hover:bg-red-700 cursor-pointer"
+                    className="rounded-full bg-red-600 text-white px-3 py-1 font-medium hover:bg-red-700 cursor-pointer"
                   >
                     {strings.retry}
                   </button>
@@ -1616,16 +1613,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  className="rounded-lg border border-red-500/40 px-2.5 py-1 font-medium hover:bg-red-500/15 cursor-pointer"
+                  className="rounded-full border border-red-500/40 px-3 py-1 font-medium hover:bg-red-500/15 cursor-pointer"
                 >
                   {strings.openSettings}
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setErrorBanner(null);
-                    setErrorUpgradeCta(false);
-                  }}
+                  onClick={() => setErrorBanner(null)}
                   className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -1636,38 +1630,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         )}
 
         {/* Composer */}
-        <div className="px-3 sm:px-6 pb-2 pt-1 space-y-2">
-          {showUsageMeter && billing && (
-            <div className="max-w-4xl mx-auto rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
-              <div className="flex items-center gap-3 flex-1 min-w-[200px]">
-                <span className="font-medium shrink-0">{strings.dailyUsageNearLimit}:</span>
-                <div className="flex-1 max-w-xs h-1.5 rounded-full bg-amber-500/20 overflow-hidden">
-                  <div
-                    className="h-full bg-[#E07A5F] transition-all"
-                    style={{
-                      width: `${Math.min(100, Math.round((billing.usageToday / billing.dailyLimit) * 100))}%`,
-                    }}
-                  />
-                </div>
-                <span className="font-mono-code tabular-nums shrink-0">
-                  {billing.usageToday} / {billing.dailyLimit} {strings.messagesLabel}
-                </span>
-              </div>
-              {billing.plan === 'free' && (
-                <button
-                  type="button"
-                  onClick={onOpenPricing}
-                  className="font-semibold text-[#E07A5F] hover:underline cursor-pointer shrink-0"
-                >
-                  {strings.upgradeToPro} →
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="max-w-4xl mx-auto rounded-2xl border border-stone-300/90 dark:border-stone-700/90 bg-white dark:bg-[#181512] shadow-lg p-2.5 space-y-2">
+        <div className="px-3 sm:px-6 pb-3.5 pt-1 space-y-2 shrink-0">
+          <div className="max-w-4xl mx-auto rounded-[24px] border border-slate-200/90 dark:border-white/10 bg-white/95 dark:bg-[#0D0F16]/90 backdrop-blur-xl shadow-[0_18px_50px_-24px_rgba(15,23,42,0.2)] dark:shadow-[0_24px_60px_-20px_rgba(0,0,0,0.85)] marco-composer-shell p-3 sm:p-3.5 space-y-2.5">
             {editingLastUser && (
-              <div className="px-2 text-[11px] text-[#E07A5F] font-medium">
+              <div className="px-2 text-[11px] text-[#E8805A] font-medium">
                 Editing your last message — press Enter to resend
               </div>
             )}
@@ -1677,22 +1643,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 {attachments.map((att) => (
                   <div
                     key={att.id}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-2.5 py-1 text-xs"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/[0.04] px-3 py-1 text-xs"
                   >
                     {att.kind === 'image' && att.imageDataUrl ? (
                       <img
                         src={att.imageDataUrl}
                         alt={att.name}
-                        className="w-5 h-5 rounded object-cover"
+                        className="w-4 h-4 rounded-full object-cover"
                       />
                     ) : (
-                      <FileText className="w-3.5 h-3.5 text-[#E07A5F]" />
+                      <FileText className="w-3.5 h-3.5 text-[#E8805A]" />
                     )}
                     <span className="truncate max-w-[140px]">{att.name}</span>
                     <button
                       type="button"
                       onClick={() => setAttachments((prev) => prev.filter((f) => f.id !== att.id))}
-                      className="text-stone-400 hover:text-red-500 cursor-pointer"
+                      className="text-slate-400 hover:text-red-500 cursor-pointer"
                     >
                       <X className="w-3 h-3" />
                     </button>
@@ -1718,7 +1684,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   ? 'Describe the image you want MARCO AI to generate...'
                   : strings.sendPlaceholder
               }
-              className="w-full resize-none bg-transparent px-2.5 py-1.5 text-sm text-stone-900 dark:text-[#F5EFE6] placeholder:text-stone-400 focus:outline-none max-h-44"
+              className="w-full resize-none bg-transparent px-2 py-1.5 text-sm text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 dark:placeholder:text-[#69748C] focus:outline-none max-h-44"
             />
 
             <div className="flex flex-wrap items-center justify-between gap-2 px-1">
@@ -1737,16 +1703,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={uploadingFiles}
-                  title={
-                    isGuest || isSignedFreePlan
-                      ? 'Attach PDF, DOCX, XLSX, CSV, TXT, MD, JSON, or images (max 5 MB on Free/Guest; 20 MB on Pro)'
-                      : 'Attach PDF, DOCX, XLSX, CSV, TXT, MD, JSON, or images (max 20 MB)'
-                  }
-                  className="inline-flex items-center gap-1 rounded-xl border border-stone-200 dark:border-stone-700 px-2.5 py-1.5 text-xs text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
+                  title="Attach PDF, DOCX, XLSX, CSV, TXT, MD, JSON, or images (parsed locally, max 20 MB)"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] px-3 py-1.5 text-xs text-slate-600 dark:text-[#9AA5BC] hover:border-[#E8805A]/60 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Paperclip className="w-3.5 h-3.5" />
                   <span className="hidden sm:inline">
-                    {uploadingFiles ? 'Uploading...' : 'Attach'}
+                    {uploadingFiles ? 'Parsing...' : 'Attach'}
                   </span>
                 </button>
 
@@ -1754,20 +1716,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      if (isGuest && !guestConfig.allowWebSearch) {
-                        setErrorUpgradeCta(false);
-                        setErrorBanner('Sign in to use web search.');
-                        return;
-                      }
-                      if (isSignedFreePlan) {
-                        setErrorUpgradeCta(true);
-                        setErrorBanner(
-                          'Web search grounding requires a Pro plan. Upgrade to Pro to enable live search.'
-                        );
-                        return;
-                      }
                       if (!hasSearchKey) {
-                        setErrorUpgradeCta(false);
                         setErrorBanner(
                           'Connect a Tavily or Brave Search key in Settings to ground answers with live web search.'
                         );
@@ -1775,10 +1724,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       }
                       setWebSearchActive((v) => !v);
                     }}
-                    className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap ${
                       webSearchActive
-                        ? 'border-[#E07A5F] bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] font-medium'
-                        : 'border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F]'
+                        ? 'border-[#E8805A]/70 bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] font-medium'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] text-slate-600 dark:text-[#9AA5BC] hover:border-[#E8805A]/60 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     <Globe className="w-3.5 h-3.5" />
@@ -1789,25 +1738,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 {settings.features.imageGen && (
                   <button
                     type="button"
-                    onClick={() => {
-                      if (isGuest && !guestConfig.allowImageGen) {
-                        setErrorUpgradeCta(false);
-                        setErrorBanner('Sign in to use image generation.');
-                        return;
-                      }
-                      if (isSignedFreePlan) {
-                        setErrorUpgradeCta(true);
-                        setErrorBanner(
-                          'Image generation requires a Pro plan. Upgrade to Pro to create images.'
-                        );
-                        return;
-                      }
-                      setImageModeActive((v) => !v);
-                    }}
-                    className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs cursor-pointer ${
+                    onClick={() => setImageModeActive((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors cursor-pointer whitespace-nowrap ${
                       imageModeActive
-                        ? 'border-[#E07A5F] bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] font-medium'
-                        : 'border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F]'
+                        ? 'border-[#E8805A]/70 bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] font-medium'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] text-slate-600 dark:text-[#9AA5BC] hover:border-[#E8805A]/60 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     <ImageIcon className="w-3.5 h-3.5" />
@@ -1820,10 +1755,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     type="button"
                     onClick={toggleVoiceInput}
                     title="Voice input"
-                    className={`p-1.5 rounded-xl border cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
                       isListeningVoice
                         ? 'border-red-500 bg-red-500/15 text-red-500'
-                        : 'border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F]'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.03] text-slate-600 dark:text-[#9AA5BC] hover:border-[#E8805A]/60 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     {isListeningVoice ? (
@@ -1831,6 +1766,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     ) : (
                       <Mic className="w-3.5 h-3.5" />
                     )}
+                    <span className="hidden sm:inline">Voice</span>
                   </button>
                 )}
               </div>
@@ -1840,7 +1776,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <button
                     type="button"
                     onClick={handleStop}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-stone-800 dark:bg-stone-200 text-white dark:text-stone-900 px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-full bg-slate-900 dark:bg-white text-white dark:text-slate-950 px-4 py-1.5 text-xs font-semibold transition-all duration-200 cursor-pointer"
                   >
                     <Square className="w-3 h-3 fill-current" />
                     <span>{strings.stop}</span>
@@ -1850,7 +1786,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     type="button"
                     onClick={() => handleSend()}
                     disabled={!input.trim() && attachments.length === 0}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] disabled:opacity-45 text-white px-4 py-1.5 text-xs font-medium shadow-sm transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-full marco-cta-gradient disabled:opacity-40 text-white px-4 py-1.5 text-xs font-semibold shadow-[0_8px_24px_-6px_rgba(232,128,90,0.65)] transition-all duration-200 cursor-pointer"
                   >
                     <Send className="w-3.5 h-3.5" />
                     <span>Send</span>
@@ -1859,24 +1795,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
               </div>
             </div>
           </div>
-          <footer className="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-stone-500 dark:text-stone-400">
-            <div className="flex items-center gap-2">
-              <MarcoLogo variant="full" className="w-16" />
-              <span>Multi-Model AI Studio</span>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenPricing}
-              className="hover:text-[#E07A5F] transition-colors cursor-pointer"
-            >
-              {strings.plansAndPricing}
-            </button>
-          </footer>
         </div>
       </div>
 
-      {/* Live Sandboxed Code Artifact & Pyodide Runner Side Panel */}
-      {artifact && <ArtifactPanel artifact={artifact} onClose={() => setArtifact(null)} />}
+      {/* Lazy-Loaded Sandboxed Code Artifact & Pyodide Runner Side Panel */}
+      {artifact && (
+        <Suspense
+          fallback={
+            <aside className="w-full lg:w-[46%] xl:w-[44%] border-l border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#08090E] flex items-center justify-center text-xs text-slate-500 dark:text-[#909BB3]">
+              Loading artifact preview...
+            </aside>
+          }
+        >
+          <ArtifactPanel artifact={artifact} onClose={() => setArtifact(null)} />
+        </Suspense>
+      )}
     </div>
   );
 };

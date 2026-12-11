@@ -19,7 +19,7 @@ interface ModelDropdownProps {
 const CAPABILITY_BADGES: Record<ModelCapability, { label: string; className: string }> = {
   chat: {
     label: 'Chat',
-    className: 'bg-stone-200/70 dark:bg-stone-800 text-stone-700 dark:text-stone-300',
+    className: 'bg-slate-200/80 dark:bg-white/[0.06] text-slate-700 dark:text-slate-300',
   },
   vision: {
     label: 'Vision',
@@ -27,15 +27,15 @@ const CAPABILITY_BADGES: Record<ModelCapability, { label: string; className: str
   },
   reasoning: {
     label: 'Reasoning',
-    className: 'bg-[#E07A5F]/15 text-[#b5553b] dark:text-[#f09b82]',
+    className: 'bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284]',
   },
   'image-gen': {
     label: 'Image',
-    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+    className: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
   },
   hidden: {
     label: 'Hidden',
-    className: 'bg-stone-500/15 text-stone-500 dark:text-stone-400',
+    className: 'bg-slate-500/15 text-slate-500 dark:text-slate-400',
   },
 };
 
@@ -91,7 +91,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   const renderCapabilityBadge = (cap: ModelCapability) => {
     const cfg = CAPABILITY_BADGES[cap];
     return (
-      <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${cfg.className}`}>
+      <span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 ${cfg.className}`}>
         {cap === 'vision' && <Eye className="w-2.5 h-2.5" />}
         {cap === 'reasoning' && <Sparkles className="w-2.5 h-2.5" />}
         {cap === 'image-gen' && <ImageIcon className="w-2.5 h-2.5" />}
@@ -107,35 +107,42 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className={`inline-flex items-center gap-2 rounded-xl border border-stone-300/80 dark:border-stone-700/80 bg-white/90 dark:bg-[#1B1815] hover:border-[#E07A5F]/60 text-left transition-colors cursor-pointer ${
-          compact ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-xs sm:text-sm'
+        className={`inline-flex items-center gap-2 rounded-full border border-slate-200/90 dark:border-white/10 bg-white/80 dark:bg-white/[0.04] hover:border-[#E8805A]/55 text-left transition-all duration-200 cursor-pointer whitespace-nowrap shrink-0 ${
+          compact ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-1.5 text-xs sm:text-[13px]'
         }`}
       >
         <span
           className={`w-2 h-2 rounded-full shrink-0 ${
-            currentProvider?.connected ? 'bg-emerald-500' : 'bg-stone-400'
+            currentProvider?.connected
+              ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+              : 'bg-slate-400'
           }`}
         />
-        <ProviderLogo providerId={selectedProviderId} className="w-3.5 h-3.5 shrink-0 text-stone-700 dark:text-stone-300" />
-        <span className="font-medium text-stone-900 dark:text-[#F5EFE6] truncate max-w-[150px] sm:max-w-[230px]">
+        <ProviderLogo
+          providerId={selectedProviderId}
+          className="w-3.5 h-3.5 shrink-0 text-slate-700 dark:text-slate-200"
+        />
+        <span className="font-medium text-slate-900 dark:text-[#F5F6FA] truncate max-w-[125px] sm:max-w-[200px]">
           {labelPrefix ? `${labelPrefix}: ` : ''}
           {currentModel?.label || selectedModelId || 'Select model'}
         </span>
-        {currentModel && !compact && renderCapabilityBadge(currentModel.capability)}
-        <ChevronDown className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+        {currentModel && !compact && (
+          <span className="hidden md:inline-flex">{renderCapabilityBadge(currentModel.capability)}</span>
+        )}
+        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
       </button>
 
       {open && (
-        <div className="absolute left-0 mt-2 z-50 w-[320px] sm:w-[370px] rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] shadow-2xl overflow-hidden">
-          <div className="p-2.5 border-b border-stone-200 dark:border-stone-800 flex items-center gap-2">
+        <div className="absolute left-0 mt-2.5 z-50 w-[310px] sm:w-[370px] rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#0D0F16]/95 backdrop-blur-xl shadow-2xl overflow-hidden animate-marco-fade">
+          <div className="p-2.5 border-b border-slate-200/80 dark:border-white/[0.07] flex items-center gap-2">
             <div className="relative flex-1">
-              <Search className="w-3.5 h-3.5 text-stone-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Filter models..."
-                className="w-full rounded-lg border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] pl-8 pr-2.5 py-1.5 text-xs text-stone-900 dark:text-[#F5EFE6] focus:outline-none focus:border-[#E07A5F]"
+                className="w-full rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#07080C] pl-8 pr-2.5 py-1.5 text-xs text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
               />
             </div>
             <button
@@ -143,7 +150,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
               onClick={handleSync}
               disabled={syncing}
               title="Re-sync models from connected providers"
-              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 dark:border-stone-700 px-2 py-1.5 text-[11px] font-medium text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] hover:text-[#E07A5F] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-[#E8805A]/60 hover:text-[#E8805A] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin' : ''}`} />
               <span>Re-sync</span>
@@ -152,8 +159,8 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
 
           <div className="max-h-[360px] overflow-y-auto p-1.5 space-y-2">
             {!anyConnected && (
-              <div className="p-4 text-center space-y-2">
-                <p className="text-xs text-stone-600 dark:text-stone-400">
+              <div className="p-4 text-center space-y-2.5">
+                <p className="text-xs text-slate-600 dark:text-[#909BB3]">
                   No API keys verified yet. Connect Groq, OpenAI, Anthropic, or Gemini to auto-populate models.
                 </p>
                 <button
@@ -162,7 +169,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                     setOpen(false);
                     onOpenSettings();
                   }}
-                  className="inline-flex items-center justify-center rounded-lg bg-[#E07A5F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#cf6a4f] cursor-pointer"
+                  className="inline-flex items-center justify-center rounded-xl marco-cta-gradient px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
                 >
                   Connect API Keys
                 </button>
@@ -182,20 +189,26 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
               const isHiddenExpanded = Boolean(expandedHidden[provider.id]);
 
               return (
-                <div key={provider.id} className="rounded-xl border border-stone-100 dark:border-stone-800/70 p-1">
+                <div
+                  key={provider.id}
+                  className="rounded-xl border border-slate-100 dark:border-white/[0.06] bg-slate-50/50 dark:bg-white/[0.02] p-1"
+                >
                   <div className="flex items-center justify-between px-2.5 py-1.5">
                     <div className="flex items-center gap-2">
                       <span
                         className={`w-2 h-2 rounded-full ${
-                          provider.connected ? 'bg-emerald-500' : 'bg-stone-400/70'
+                          provider.connected ? 'bg-emerald-400' : 'bg-slate-400/70'
                         }`}
                       />
-                      <ProviderLogo providerId={provider.id} className="w-3.5 h-3.5 text-stone-600 dark:text-stone-300" />
-                      <span className="text-xs font-semibold text-stone-800 dark:text-stone-200">
+                      <ProviderLogo
+                        providerId={provider.id}
+                        className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300"
+                      />
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
                         {provider.name}
                       </span>
                     </div>
-                    <span className="text-[11px] text-stone-400">
+                    <span className="text-[11px] text-slate-400">
                       {provider.connected ? `${chatModels.length} ready` : 'Not connected'}
                     </span>
                   </div>
@@ -207,7 +220,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                         setOpen(false);
                         onOpenSettings();
                       }}
-                      className="w-full text-left px-2.5 py-1.5 text-[11px] text-[#E07A5F] hover:underline cursor-pointer"
+                      className="w-full text-left px-2.5 py-1.5 text-[11px] text-[#E8805A] hover:underline cursor-pointer"
                     >
                       Add {provider.name} key in Settings →
                     </button>
@@ -227,8 +240,8 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                               }}
                               className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
                                 isSelected
-                                  ? 'bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] font-medium'
-                                  : 'text-stone-700 dark:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800/70'
+                                  ? 'bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] font-medium'
+                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/[0.05]'
                               }`}
                             >
                               <span className="truncate">{model.label}</span>
@@ -239,7 +252,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                       </div>
 
                       {showHiddenModels && filteredHidden.length > 0 && (
-                        <div className="mt-1 pt-1 border-t border-stone-100 dark:border-stone-800">
+                        <div className="mt-1 pt-1 border-t border-slate-200/70 dark:border-white/[0.06]">
                           <button
                             type="button"
                             onClick={() =>
@@ -248,7 +261,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                                 [provider.id]: !prev[provider.id],
                               }))
                             }
-                            className="w-full flex items-center gap-1 px-2.5 py-1 text-[11px] text-stone-400 hover:text-stone-600 dark:hover:text-stone-300 cursor-pointer"
+                            className="w-full flex items-center gap-1 px-2.5 py-1 text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                           >
                             {isHiddenExpanded ? (
                               <ChevronDown className="w-3 h-3" />
@@ -267,7 +280,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                                     onSelect(provider.id, model.id);
                                     setOpen(false);
                                   }}
-                                  className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-[11px] text-stone-500 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800/60 cursor-pointer"
+                                  className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-white/[0.05] cursor-pointer"
                                 >
                                   <span className="truncate">{model.label}</span>
                                   <span className="truncate max-w-[110px] text-[10px] opacity-80">

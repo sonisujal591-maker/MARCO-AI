@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
   CreditCard,
-  ExternalLink,
+  Database,
+  Download,
+  HardDrive,
   KeyRound,
   Lock,
   RefreshCw,
@@ -11,11 +13,11 @@ import {
   Sliders,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
 import type {
   BillingStatusResponse,
-  GuestConfig,
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
@@ -24,24 +26,24 @@ import type {
   UiLanguage,
   UserPublic,
 } from '../../shared/types';
+import { discoverIntegrationKey } from '../services/api';
 import {
-  changeOwnPassword,
-  createBillingCheckout,
-  createBillingPortal,
-  removeIntegrationKey,
-  syncModels,
-  updateSettings,
-  verifyGuestByokKey,
-  verifyIntegrationKey,
-} from '../services/api';
+  changeLocalAccountPassword,
+  clearAllLocalData,
+  exportFullBackup,
+  getStorageUsageEstimate,
+  importFullBackup,
+  removeEncryptedIntegrationKey,
+  saveEncryptedIntegrationKey,
+  saveLocalSettings,
+} from '../services/localDb';
 import { ProviderLogo } from './ProviderLogo';
 
 interface SettingsViewProps {
+  userId: string;
   currentUser: UserPublic | null;
   billing: BillingStatusResponse | null;
   language: UiLanguage;
-  sharedKeysEnabled: boolean;
-  guestConfig: GuestConfig;
   settings: MarcoSettings;
   providers: ProviderSummary[];
   keys: IntegrationKeyStatus[];
@@ -49,18 +51,21 @@ interface SettingsViewProps {
   onOpenSignIn: () => void;
   onOpenPricing: () => void;
   onSettingsUpdated: (next: MarcoSettings) => void;
-  onProvidersUpdated: (next: ProviderSummary[]) => void;
-  onKeysUpdated: (next: IntegrationKeyStatus[]) => void;
-  onSaveGuestByok: (providerId: LlmProviderId, apiKey: string, summary: ProviderSummary) => void;
-  onRemoveGuestByok: (providerId: LlmProviderId) => void;
+  onSyncModels: () => Promise<void>;
+  onWorkspaceDataChanged: () => Promise<void>;
+  onDataCleared: () => Promise<void>;
+}
+
+function formatBytesMb(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0.00 MB';
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  userId,
   currentUser,
   billing,
   language,
-  sharedKeysEnabled,
-  guestConfig,
   settings,
   providers,
   keys,
@@ -68,23 +73,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenSignIn,
   onOpenPricing,
   onSettingsUpdated,
-  onProvidersUpdated,
-  onKeysUpdated,
-  onSaveGuestByok,
-  onRemoveGuestByok,
+  onSyncModels,
+  onWorkspaceDataChanged,
+  onDataCleared,
 }) => {
   const strings = UI_STRINGS[language];
   const [draft, setDraft] = useState<MarcoSettings>(settings);
   const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
-  const [saveAsShared, setSaveAsShared] = useState<Record<string, boolean>>({});
   const [verifying, setVerifying] = useState<Record<string, boolean>>({});
   const [keyErrors, setKeyErrors] = useState<Record<string, string>>({});
   const [keyMessages, setKeyMessages] = useState<Record<string, string>>({});
   const [savingSettings, setSavingSettings] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
-  const [billingBusy, setBillingBusy] = useState<'checkout' | 'portal' | null>(null);
-  const [billingError, setBillingError] = useState<string | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -93,32 +94,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [pwError, setPwError] = useState<string | null>(null);
   const [changingPw, setChangingPw] = useState(false);
 
-  const isAdmin = currentUser?.role === 'admin';
-  const isGuest = !currentUser;
-  const isGuestByok = isGuest && guestConfig.mode === 'byok';
+  // Data & Privacy state
+  const [storageStats, setStorageStats] = useState<{
+    usageBytes: number;
+    quotaBytes: number;
+    persisted: boolean;
+  }>({ usageBytes: 0, quotaBytes: 0, persisted: false });
+  const [dataNotice, setDataNotice] = useState<string | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [confirmClearModal, setConfirmClearModal] = useState(false);
+  const [clearingData, setClearingData] = useState(false);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
-  const handleOpenCheckout = async () => {
-    setBillingError(null);
-    setBillingBusy('checkout');
-    try {
-      const res = await createBillingCheckout();
-      window.location.assign(res.url);
-    } catch (err) {
-      setBillingError(err instanceof Error ? err.message : 'Unable to start checkout right now.');
-      setBillingBusy(null);
-    }
-  };
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
 
-  const handleOpenPortal = async () => {
-    setBillingError(null);
-    setBillingBusy('portal');
-    try {
-      const res = await createBillingPortal();
-      window.location.assign(res.url);
-    } catch (err) {
-      setBillingError(err instanceof Error ? err.message : 'Unable to open billing portal.');
-      setBillingBusy(null);
-    }
+  useEffect(() => {
+    getStorageUsageEstimate().then(setStorageStats).catch(() => undefined);
+  }, []);
+
+  const refreshStorageStats = () => {
+    getStorageUsageEstimate().then(setStorageStats).catch(() => undefined);
   };
 
   const handleVerifyKey = async (id: IntegrationKeyId) => {
@@ -128,35 +125,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setKeyErrors((p) => ({ ...p, [id]: '' }));
     setKeyMessages((p) => ({ ...p, [id]: '' }));
     try {
-      if (isGuest) {
-        if (guestConfig.mode !== 'byok') {
-          throw new Error('Sign in or ask your administrator to enable guest BYOK keys.');
-        }
-        const llmId = id as LlmProviderId;
-        const res = await verifyGuestByokKey(llmId, rawKey);
-        setKeyInputs((p) => ({ ...p, [id]: '' }));
-        onSaveGuestByok(llmId, rawKey, res.providerSummary);
-        setKeyMessages((p) => ({
-          ...p,
-          [id]: `Connected in browser — ${res.providerSummary.models.length} models auto-detected`,
-        }));
-      } else {
-        const shared = Boolean(isAdmin && sharedKeysEnabled && saveAsShared[id]);
-        const res = await verifyIntegrationKey(id, rawKey, shared);
-        setKeyInputs((p) => ({ ...p, [id]: '' }));
-        onKeysUpdated(keys.map((k) => (k.id === id ? res.status : k)));
-        if (res.providerSummary) {
-          onProvidersUpdated(
-            providers.map((p) => (p.id === res.providerSummary!.id ? res.providerSummary! : p))
-          );
-          setKeyMessages((p) => ({
-            ...p,
-            [id]: `Connected — ${res.providerSummary!.models.length} models auto-detected`,
-          }));
-        } else {
-          setKeyMessages((p) => ({ ...p, [id]: 'Connected' }));
-        }
-      }
+      const res = await discoverIntegrationKey(id, rawKey);
+      await saveEncryptedIntegrationKey(userId, id, rawKey, res.providerSummary);
+      setKeyInputs((p) => ({ ...p, [id]: '' }));
+      await onWorkspaceDataChanged();
+      refreshStorageStats();
+      setKeyMessages((p) => ({
+        ...p,
+        [id]: res.providerSummary
+          ? `Encrypted in browser (${res.providerSummary.models.length} models detected)`
+          : 'Encrypted & saved in browser IndexedDB',
+      }));
     } catch (err) {
       setKeyErrors((p) => ({
         ...p,
@@ -168,38 +147,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleRemoveKey = async (item: IntegrationKeyStatus) => {
-    if (isGuest) {
-      onRemoveGuestByok(item.id as LlmProviderId);
-      setKeyMessages((p) => ({ ...p, [item.id]: '' }));
-      return;
-    }
-    try {
-      const res = await removeIntegrationKey(item.id, item.source === 'shared');
-      onKeysUpdated(keys.map((k) => (k.id === item.id ? res.status : k)));
-      if (
-        item.id === 'groq' ||
-        item.id === 'openai' ||
-        item.id === 'anthropic' ||
-        item.id === 'gemini'
-      ) {
-        const synced = await syncModels();
-        onProvidersUpdated(synced.providers);
-      }
-      setKeyMessages((p) => ({ ...p, [item.id]: '' }));
-    } catch {
-      // Ignore error
-    }
+    await removeEncryptedIntegrationKey(userId, item.id);
+    setKeyMessages((p) => ({ ...p, [item.id]: '' }));
+    await onWorkspaceDataChanged();
+    refreshStorageStats();
   };
 
   const handleSyncAll = async () => {
     setSyncingAll(true);
     try {
-      const res = await syncModels();
-      if (!isGuest) {
-        onProvidersUpdated(res.providers);
-      } else if (guestConfig.mode === 'admin') {
-        onProvidersUpdated(res.providers);
-      }
+      await onSyncModels();
     } finally {
       setSyncingAll(false);
     }
@@ -210,17 +167,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSavingSettings(true);
     setSaveNotice(null);
     try {
-      if (isGuest) {
-        onSettingsUpdated(draft);
-        setSaveNotice('Preferences saved to your browser.');
-      } else {
-        const res = await updateSettings(draft);
-        onSettingsUpdated(res.settings);
-        setSaveNotice('Settings saved.');
-      }
-      setTimeout(() => setSaveNotice(null), 2400);
+      const saved = await saveLocalSettings(userId, draft);
+      onSettingsUpdated(saved);
+      setSaveNotice('Preferences encrypted & saved on this device.');
+      window.setTimeout(() => setSaveNotice(null), 2400);
     } catch (err) {
-      setSaveNotice(err instanceof Error ? err.message : 'Could not save settings.');
+      setSaveNotice(err instanceof Error ? err.message : 'Could not save preferences.');
     } finally {
       setSavingSettings(false);
     }
@@ -231,12 +183,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!currentUser) return;
     setPwError(null);
     setPwNotice(null);
-    if (newPassword.length < 10) {
-      setPwError('New password must be at least 10 characters.');
-      return;
-    }
-    if (newPassword.toLowerCase() === currentUser.email.toLowerCase()) {
-      setPwError('Password must not equal your email address.');
+    if (newPassword.length < 6) {
+      setPwError('New password must be at least 6 characters.');
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -246,11 +194,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     setChangingPw(true);
     try {
-      await changeOwnPassword(currentPassword, newPassword, confirmNewPassword);
+      await changeLocalAccountPassword(currentUser.id, currentPassword, newPassword);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      setPwNotice('Password updated. Other active sessions were signed out.');
+      setPwNotice('Local profile password updated.');
     } catch (err) {
       setPwError(err instanceof Error ? err.message : 'Could not change password.');
     } finally {
@@ -258,13 +206,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleExportBackup = async () => {
+    setDataError(null);
+    setDataNotice(null);
+    try {
+      const bundle = await exportFullBackup(userId);
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `marco-ai-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setDataNotice('Backup JSON exported (API keys omitted for security).');
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : 'Failed to export backup.');
+    }
+  };
+
+  const handleImportBackup = async (file: File | undefined) => {
+    if (!file) return;
+    setDataError(null);
+    setDataNotice(null);
+    try {
+      const text = await file.text();
+      const res = await importFullBackup(userId, text);
+      await onWorkspaceDataChanged();
+      refreshStorageStats();
+      setDataNotice(
+        `Imported ${res.importedConversations} chats, ${res.importedProjects} projects, and ${res.importedPrompts} prompts.`
+      );
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : 'Invalid backup JSON file.');
+    }
+  };
+
+  const handleConfirmClearAll = async () => {
+    setClearingData(true);
+    setDataError(null);
+    try {
+      await clearAllLocalData();
+      setConfirmClearModal(false);
+      await onDataCleared();
+      refreshStorageStats();
+      setDataNotice('All local chats, projects, keys, and game saves have been erased.');
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : 'Failed to clear local data.');
+    } finally {
+      setClearingData(false);
+    }
+  };
+
   const allAvailableModels = providers.flatMap((p) => p.models);
 
   const renderKeyGroup = (title: string, subtitle: string, items: IntegrationKeyStatus[]) => (
-    <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4">
+    <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
       <div>
-        <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">{title}</h3>
-        <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">{subtitle}</p>
+        <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">{title}</h3>
+        <p className="text-xs text-slate-500 dark:text-[#909BB3] mt-0.5">{subtitle}</p>
       </div>
       <div className="space-y-3">
         {items.map((item) => {
@@ -273,31 +276,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             item.id === 'openai' ||
             item.id === 'anthropic' ||
             item.id === 'gemini';
-          const canDelete = isGuest
-            ? isGuestByok && isLlm && item.connected
-            : item.source === 'vault' || (item.source === 'shared' && isAdmin);
-          const allowInput = !isGuest || (isGuestByok && isLlm);
+          const canDelete = item.source === 'vault' && item.connected;
 
           return (
             <div
               key={item.id}
-              className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3.5 space-y-2.5"
+              className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/80 dark:bg-[#07080C] p-3.5 space-y-2.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   {isLlm ? (
                     <ProviderLogo
                       providerId={item.id as LlmProviderId}
-                      className="w-4 h-4 text-[#E07A5F]"
+                      className="w-4 h-4 text-[#E8805A]"
                     />
                   ) : (
-                    <KeyRound className="w-4 h-4 text-[#E07A5F]" />
+                    <KeyRound className="w-4 h-4 text-[#E8805A]" />
                   )}
                   <div>
-                    <div className="text-sm font-medium text-stone-900 dark:text-[#F5EFE6]">
+                    <div className="text-sm font-medium text-slate-900 dark:text-[#F5F6FA]">
                       {item.name}
                     </div>
-                    <div className="text-[11px] text-stone-500 dark:text-stone-400">
+                    <div className="text-[11px] text-slate-500 dark:text-[#909BB3]">
                       {item.description}
                     </div>
                   </div>
@@ -305,71 +305,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 {item.connected ? (
                   <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-xs font-medium">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-xs font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      {item.last4 ? `Connected ••••${item.last4}` : 'Ready'}
-                      {isGuest && isGuestByok
-                        ? ' (browser only)'
-                        : item.source === 'shared'
-                        ? ' (shared)'
-                        : item.source === 'env'
-                        ? ' (server)'
-                        : ''}
+                      {item.last4 ? `Encrypted ••••${item.last4}` : 'Server Env Ready'}
+                      {item.source === 'vault' ? ' (browser AES-GCM)' : ' (proxy env)'}
                     </span>
                     {canDelete && (
                       <button
                         type="button"
                         onClick={() => handleRemoveKey(item)}
                         title="Remove API key"
-                        className="p-1.5 rounded-lg text-stone-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                        className="p-1.5 rounded-full text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
                 ) : (
-                  <span className="text-xs text-stone-400">Not connected</span>
+                  <span className="text-xs text-slate-400">Not connected</span>
                 )}
               </div>
 
-              {allowInput && (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="password"
-                    value={keyInputs[item.id] || ''}
-                    onChange={(e) => setKeyInputs((p) => ({ ...p, [item.id]: e.target.value }))}
-                    placeholder={
-                      isGuest
-                        ? `Paste ${item.name} key (saved in browser only)...`
-                        : `Paste ${item.name} API key to verify & encrypt...`
-                    }
-                    autoComplete="off"
-                    className="flex-1 rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#181512] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6] placeholder:text-stone-400 focus:outline-none focus:border-[#E07A5F]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleVerifyKey(item.id)}
-                    disabled={verifying[item.id] || !(keyInputs[item.id] || '').trim()}
-                    className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] disabled:opacity-50 px-4 py-2 text-xs font-medium text-white transition-colors cursor-pointer"
-                  >
-                    {verifying[item.id] ? 'Verifying...' : 'Verify'}
-                  </button>
-                </div>
-              )}
-
-              {!isGuest && isAdmin && sharedKeysEnabled && (
-                <label className="inline-flex items-center gap-2 text-[11px] text-stone-500 dark:text-stone-400 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(saveAsShared[item.id])}
-                    onChange={(e) =>
-                      setSaveAsShared((p) => ({ ...p, [item.id]: e.target.checked }))
-                    }
-                    className="accent-[#E07A5F]"
-                  />
-                  <span>Save as shared key for all workspace users (SHARED_API_KEYS=true)</span>
-                </label>
-              )}
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  value={keyInputs[item.id] || ''}
+                  onChange={(e) => setKeyInputs((p) => ({ ...p, [item.id]: e.target.value }))}
+                  placeholder={`Paste ${item.name} key (AES-GCM encrypted in IndexedDB)...`}
+                  autoComplete="off"
+                  className="flex-1 rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-[#0D0F16] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleVerifyKey(item.id)}
+                  disabled={verifying[item.id] || !(keyInputs[item.id] || '').trim()}
+                  className="rounded-full marco-cta-gradient disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition-all cursor-pointer"
+                >
+                  {verifying[item.id] ? 'Verifying...' : 'Verify'}
+                </button>
+              </div>
 
               {keyErrors[item.id] && (
                 <p className="text-xs text-red-600 dark:text-red-400">{keyErrors[item.id]}</p>
@@ -386,265 +360,193 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     </section>
   );
 
-  const renderSignInToUseCard = (title: string, description: string) => (
-    <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 flex flex-wrap items-center justify-between gap-4">
-      <div className="space-y-1">
-        <div className="flex items-center gap-2">
-          <Lock className="w-4 h-4 text-[#E07A5F]" />
-          <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">{title}</h3>
-        </div>
-        <p className="text-xs text-stone-500 dark:text-stone-400">{description}</p>
-      </div>
-      <button
-        type="button"
-        onClick={onOpenSignIn}
-        className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-4 py-2 text-xs font-medium text-white cursor-pointer"
-      >
-        Sign in
-      </button>
-    </section>
-  );
-
   return (
-    <div className="flex-1 overflow-y-auto bg-[#F9F6F2] dark:bg-[#11100E] p-4 sm:p-8">
-      <div className="max-w-4xl mx-auto space-y-6 pb-12">
+    <div className="flex-1 overflow-y-auto bg-[#F6F7FB] dark:bg-[#050507] p-4 sm:p-8 relative">
+      <div aria-hidden="true" className="pointer-events-none absolute inset-0 marco-aurora-backdrop" />
+      <div className="relative z-10 max-w-4xl mx-auto space-y-6 pb-12 animate-marco-fade">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/10 bg-white/80 dark:bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[#E8805A] cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Back to chat</span>
             </button>
             <div>
-              <h1 className="font-serif-display text-2xl font-medium text-stone-900 dark:text-[#F5EFE6]">
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F5F6FA]">
                 MARCO AI Settings
               </h1>
-              <p className="text-xs text-stone-500 dark:text-stone-400">
+              <p className="text-xs text-slate-500 dark:text-[#909BB3]">
                 {currentUser ? (
                   <>
-                    Signed in as <strong>{currentUser.email}</strong> ({currentUser.role}). Keys are encrypted per account with AES-256-GCM.
+                    Local profile: <strong>{currentUser.email}</strong> ({currentUser.role}). Chats & AES-GCM keys live only in this browser.
                   </>
                 ) : (
-                  'Guest mode (saved in your browser). Sign in to save chats and encrypted keys across devices.'
+                  'Default local workspace. All chats, files, and AES-GCM encrypted keys live in your browser IndexedDB.'
                 )}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {isGuest && (
+            {!currentUser && (
               <button
                 type="button"
                 onClick={onOpenSignIn}
-                className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-3.5 py-2 text-xs font-medium text-white cursor-pointer"
+                className="marco-gradient-border rounded-full px-4 py-1.5 text-xs font-semibold text-slate-900 dark:text-[#F5F6FA] cursor-pointer"
               >
-                Sign in
+                Profiles / Sign in
               </button>
             )}
             <button
               type="button"
               onClick={handleSyncAll}
               disabled={syncingAll}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-2 text-xs font-medium text-stone-700 dark:text-stone-200 hover:border-[#E07A5F] cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/10 bg-white/80 dark:bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[#E8805A] cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
-              <span>Re-sync all models</span>
+              <span>Re-sync proxy models</span>
             </button>
           </div>
         </div>
 
-        <div className="rounded-xl border border-[#E07A5F]/30 bg-[#E07A5F]/8 px-4 py-3 flex items-center gap-2.5 text-xs text-stone-700 dark:text-stone-300">
-          <Shield className="w-4 h-4 text-[#E07A5F] shrink-0" />
+        <div className="rounded-2xl border border-[#E8805A]/25 bg-[#E8805A]/8 px-4 py-3 flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+          <Shield className="w-4 h-4 text-[#E8805A] shrink-0" />
           <span>
-            {isGuest
-              ? guestConfig.mode === 'byok'
-                ? 'Guest BYOK mode: Your API keys stay in this browser, are sent only per chat request, and are never stored or logged on the server.'
-                : guestConfig.mode === 'admin'
-                ? 'Guest mode uses administrator-configured server keys. Sign in to connect and encrypt your own personal keys.'
-                : 'Sign in or add your own API key in Settings to chat.'
-              : sharedKeysEnabled
-              ? 'Keys never reach the browser. Shared workspace keys are enabled (SHARED_API_KEYS=true); your personal keys take priority.'
-              : 'Keys never reach the browser. Each signed-in user maintains their own private encrypted keys.'}
+            Your API keys are encrypted with Web Crypto AES-GCM inside your browser&apos;s IndexedDB and sent only per request through the stateless proxy—never stored or logged on any MARCO AI server.
           </span>
         </div>
 
-        {/* Billing & Subscription */}
-        {isGuest ? (
-          <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <CreditCard className="w-4 h-4 text-[#E07A5F]" />
-                <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                  {strings.billingTitle}
-                </h3>
-              </div>
-              <p className="text-xs text-stone-500 dark:text-stone-400">{strings.billingSubtitle}</p>
-            </div>
+        {/* Data & Privacy Section */}
+        <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onOpenPricing}
-                className="rounded-xl border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] px-3.5 py-2 text-xs font-medium text-stone-700 dark:text-stone-200 cursor-pointer"
-              >
-                {strings.plansAndPricing}
-              </button>
-              <button
-                type="button"
-                onClick={onOpenSignIn}
-                className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-4 py-2 text-xs font-medium text-white cursor-pointer"
-              >
-                Sign in
-              </button>
+              <Database className="w-4 h-4 text-[#E8805A]" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                Data &amp; Privacy
+              </h3>
             </div>
-          </section>
-        ) : (
-          <section className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <CreditCard className="w-4 h-4 text-[#E07A5F]" />
-                  <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                    {strings.billingTitle}
-                  </h3>
-                </div>
-                <p className="text-xs text-stone-500 dark:text-stone-400 mt-0.5">
-                  {strings.billingSubtitle}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onOpenPricing}
-                  className="rounded-xl border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 cursor-pointer"
-                >
-                  {strings.plansAndPricing}
-                </button>
-                {billing?.hasStripeCustomer && (
-                  <button
-                    type="button"
-                    onClick={handleOpenPortal}
-                    disabled={billingBusy === 'portal'}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#E07A5F] text-[#c85d41] dark:text-[#f29f88] hover:bg-[#E07A5F]/10 px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
-                  >
-                    <span>
-                      {billingBusy === 'portal' ? 'Opening...' : strings.manageSubscription}
-                    </span>
-                    <ExternalLink className="w-3 h-3" />
-                  </button>
-                )}
-                {billing?.plan !== 'pro' && (
-                  <button
-                    type="button"
-                    onClick={handleOpenCheckout}
-                    disabled={billingBusy === 'checkout'}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-3.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-60"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>
-                      {billingBusy === 'checkout' ? 'Redirecting...' : strings.upgradeToPro}
-                    </span>
-                  </button>
-                )}
-              </div>
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-white/[0.05] px-3 py-1 text-[11px] font-mono-code text-slate-600 dark:text-[#909BB3]">
+              <HardDrive className="w-3.5 h-3.5 text-[#E8805A]" />
+              <span>
+                {formatBytesMb(storageStats.usageBytes)} used
+                {storageStats.quotaBytes > 0 ? ` / ${formatBytesMb(storageStats.quotaBytes)} quota` : ''}
+                {storageStats.persisted ? ' • Persistent' : ''}
+              </span>
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
+            Your chats are saved on this device only. Messages are sent to the AI provider you choose to answer them; MARCO AI does not store them on its servers.
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleExportBackup}
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/15 bg-white/80 dark:bg-white/[0.04] hover:border-[#E8805A] px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#E8805A]" />
+              <span>Export backup</span>
+            </button>
+
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                handleImportBackup(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/15 bg-white/80 dark:bg-white/[0.04] hover:border-[#E8805A] px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-[#E8805A]" />
+              <span>Import backup</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setConfirmClearModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-red-500/35 bg-red-500/10 hover:bg-red-500/20 px-4 py-2 text-xs font-semibold text-red-600 dark:text-red-300 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear all local data</span>
+            </button>
+          </div>
+
+          {dataNotice && (
+            <p className="text-xs text-emerald-600 dark:text-emerald-400">{dataNotice}</p>
+          )}
+          {dataError && <p className="text-xs text-red-600 dark:text-red-400">{dataError}</p>}
+        </section>
+
+        {/* Local Workspace Plan Summary */}
+        <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <CreditCard className="w-4 h-4 text-[#E8805A]" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                {strings.billingTitle}
+              </h3>
             </div>
+            <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+              {billing
+                ? `Active local plan: ${billing.plan.toUpperCase()} (${billing.status})`
+                : strings.billingSubtitle}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenPricing}
+              className="inline-flex items-center gap-1.5 rounded-full marco-cta-gradient text-white px-4 py-2 text-xs font-semibold cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{strings.plansAndPricing}</span>
+            </button>
+          </div>
+        </section>
 
-            {billing && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3">
-                  <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                    {strings.currentPlan}
-                  </div>
-                  <div className="mt-1 flex items-center gap-2 font-semibold text-stone-900 dark:text-[#F5EFE6] uppercase">
-                    <span>{billing.plan}</span>
-                    <span className="rounded bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] px-1.5 py-0.5 text-[10px]">
-                      {billing.status}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3">
-                  <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                    {strings.renewalDate}
-                  </div>
-                  <div className="mt-1 font-medium text-stone-900 dark:text-[#F5EFE6]">
-                    {billing.currentPeriodEnd
-                      ? new Date(billing.currentPeriodEnd).toLocaleDateString()
-                      : billing.manualGrantReason
-                      ? `Admin granted (${billing.manualGrantReason})`
-                      : '—'}
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-stone-200/80 dark:border-stone-800 bg-stone-50/70 dark:bg-[#12100E] p-3">
-                  <div className="text-[11px] text-stone-500 dark:text-stone-400">
-                    {strings.usageToday}
-                  </div>
-                  <div className="mt-1 font-mono-code tabular-nums font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                    {billing.usageToday} / {billing.dailyLimit} {strings.messagesLabel}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {billingError && (
-              <p className="text-xs text-red-600 dark:text-red-400">{billingError}</p>
-            )}
-          </section>
+        {renderKeyGroup(
+          'AI Model Providers',
+          'Paste a key and click Verify. Verified keys are encrypted with AES-GCM inside browser IndexedDB.',
+          keys.filter((k) => k.category === 'llm')
         )}
 
-        {isGuest && guestConfig.mode === 'none'
-          ? renderSignInToUseCard(
-              'AI Model Providers',
-              'Sign in or add your own API key in Settings to chat. Guest server keys are disabled on this workspace.'
-            )
-          : renderKeyGroup(
-              'AI Model Providers',
-              isGuest
-                ? guestConfig.mode === 'byok'
-                  ? 'Paste your own API key and click Verify. Stored in browser localStorage only and never saved on the server.'
-                  : 'Server-provided guest providers ready for immediate chat.'
-                : 'Paste a key and click Verify to query each provider model-list endpoint and auto-classify chat, vision, reasoning, and image models.',
-              keys.filter((k) => k.category === 'llm')
-            )}
+        {renderKeyGroup(
+          'Web Search Grounding (Optional)',
+          'Connect Tavily or Brave Search in your browser to ground answers with live cited web results.',
+          keys.filter((k) => k.category === 'search')
+        )}
 
-        {isGuest
-          ? renderSignInToUseCard(
-              'Saved Search, Weather & Places Keys',
-              'Sign in to use this — connecting saved Tavily, Brave, OpenWeather, and Google Places keys requires an account.'
-            )
-          : (
-            <>
-              {renderKeyGroup(
-                'Web Search Grounding (Optional)',
-                'Connect Tavily or Brave Search to enable live cited web results inside chat.',
-                keys.filter((k) => k.category === 'search')
-              )}
+        {renderKeyGroup(
+          'Optional Utility Cards',
+          'Enable live weather and places lookup cards directly from MARCO AI.',
+          keys.filter((k) => k.category === 'optional')
+        )}
 
-              {renderKeyGroup(
-                'Optional Utility Cards',
-                'Enable live weather and places lookup cards directly from the MARCO AI studio.',
-                keys.filter((k) => k.category === 'optional')
-              )}
-            </>
-          )}
-
+        {/* Model & Workspace Preferences */}
         <form
           onSubmit={handleSaveSettings}
-          className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-5"
+          className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-5"
         >
           <div className="flex items-center gap-2">
-            <Sliders className="w-4 h-4 text-[#E07A5F]" />
-            <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-              Model & Workspace Preferences
+            <Sliders className="w-4 h-4 text-[#E8805A]" />
+            <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+              Model &amp; Workspace Preferences
             </h3>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-medium text-stone-600 dark:text-stone-300 mb-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                 Default Model
               </label>
               <select
@@ -657,7 +559,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     defaultModel: rest.join(':'),
                   });
                 }}
-                className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
+                className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               >
                 {allAvailableModels.length === 0 ? (
                   <option value={`${draft.defaultProvider}:${draft.defaultModel}`}>
@@ -674,7 +576,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-stone-600 dark:text-stone-300 mb-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                 Max Output Tokens ({draft.maxTokens})
               </label>
               <input
@@ -686,12 +588,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) =>
                   setDraft({ ...draft, maxTokens: Math.max(64, Number(e.target.value) || 2048) })
                 }
-                className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
+                className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-stone-600 dark:text-stone-300 mb-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                 Temperature ({draft.temperature.toFixed(2)})
               </label>
               <input
@@ -701,12 +603,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 step={0.05}
                 value={draft.temperature}
                 onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })}
-                className="w-full accent-[#E07A5F]"
+                className="w-full accent-[#E8805A]"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-stone-600 dark:text-stone-300 mb-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
                 Top-P ({draft.topP.toFixed(2)})
               </label>
               <input
@@ -716,20 +618,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 step={0.05}
                 value={draft.topP}
                 onChange={(e) => setDraft({ ...draft, topP: Number(e.target.value) })}
-                className="w-full accent-[#E07A5F]"
+                className="w-full accent-[#E8805A]"
               />
             </div>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-stone-600 dark:text-stone-300 mb-1">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
               Global System Prompt
             </label>
             <textarea
               rows={3}
               value={draft.systemPrompt}
               onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
-              className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6] focus:outline-none focus:border-[#E07A5F]"
+              className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
             />
           </div>
 
@@ -739,9 +641,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="checkbox"
                 checked={draft.showHiddenModels}
                 onChange={(e) => setDraft({ ...draft, showHiddenModels: e.target.checked })}
-                className="accent-[#E07A5F]"
+                className="accent-[#E8805A]"
               />
-              <span className="text-stone-700 dark:text-stone-300">
+              <span className="text-slate-700 dark:text-slate-300">
                 Show collapsed &quot;Other models (hidden)&quot; toggle in dropdown
               </span>
             </label>
@@ -756,9 +658,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     features: { ...draft.features, webSearch: e.target.checked },
                   })
                 }
-                className="accent-[#E07A5F]"
+                className="accent-[#E8805A]"
               />
-              <span className="text-stone-700 dark:text-stone-300">Enable Web Search button</span>
+              <span className="text-slate-700 dark:text-slate-300">Enable Web Search button</span>
             </label>
 
             <label className="flex items-center gap-2.5 cursor-pointer">
@@ -771,9 +673,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     features: { ...draft.features, imageGen: e.target.checked },
                   })
                 }
-                className="accent-[#E07A5F]"
+                className="accent-[#E8805A]"
               />
-              <span className="text-stone-700 dark:text-stone-300">
+              <span className="text-slate-700 dark:text-slate-300">
                 Enable Image Generation mode
               </span>
             </label>
@@ -788,9 +690,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     features: { ...draft.features, codePreview: e.target.checked },
                   })
                 }
-                className="accent-[#E07A5F]"
+                className="accent-[#E8805A]"
               />
-              <span className="text-stone-700 dark:text-stone-300">
+              <span className="text-slate-700 dark:text-slate-300">
                 Enable HTML / React / Python / JS Artifact Preview
               </span>
             </label>
@@ -805,10 +707,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     features: { ...draft.features, voice: e.target.checked },
                   })
                 }
-                className="accent-[#E07A5F]"
+                className="accent-[#E8805A]"
               />
-              <span className="text-stone-700 dark:text-stone-300">
-                Enable Voice Input & Read-Aloud
+              <span className="text-slate-700 dark:text-slate-300">
+                Enable Voice Input &amp; Read-Aloud
               </span>
             </label>
           </div>
@@ -820,32 +722,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               type="submit"
               disabled={savingSettings}
-              className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] px-5 py-2.5 text-xs font-medium text-white shadow-sm cursor-pointer disabled:opacity-50"
+              className="rounded-full marco-cta-gradient px-5 py-2.5 text-xs font-semibold text-white shadow-sm cursor-pointer disabled:opacity-50"
             >
               {savingSettings ? 'Saving...' : 'Save Preferences'}
             </button>
           </div>
         </form>
 
-        {/* Change Password */}
-        {isGuest ? (
-          renderSignInToUseCard(
-            'Change Password',
-            'Sign in to use this — manage and update your account password.'
-          )
-        ) : (
+        {/* Change Local Profile Password */}
+        {currentUser && (
           <form
             onSubmit={handleChangePassword}
-            className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4"
+            className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4"
           >
             <div className="flex items-center gap-2">
-              <Lock className="w-4 h-4 text-[#E07A5F]" />
-              <h3 className="text-base font-semibold text-stone-900 dark:text-[#F5EFE6]">
-                Change Password
+              <Lock className="w-4 h-4 text-[#E8805A]" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                Change Local Profile Password
               </h3>
             </div>
-            <p className="text-xs text-stone-500 dark:text-stone-400">
-              Minimum 10 characters and must not equal your email ({currentUser.email}).
+            <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+              Update the password for <strong>{currentUser.email}</strong> on this device.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -856,16 +753,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 placeholder="Current password"
                 autoComplete="current-password"
                 required
-                className="rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
+                className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               />
               <input
                 type="password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="New password (min 10 chars)"
+                placeholder="New password (min 6 chars)"
                 autoComplete="new-password"
                 required
-                className="rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
+                className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               />
               <input
                 type="password"
@@ -874,7 +771,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 placeholder="Confirm new password"
                 autoComplete="new-password"
                 required
-                className="rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#11100E] px-3 py-2 text-xs text-stone-900 dark:text-[#F5EFE6]"
+                className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               />
             </div>
 
@@ -885,7 +782,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="submit"
                 disabled={changingPw}
-                className="rounded-xl border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] px-4 py-2 text-xs font-medium text-stone-800 dark:text-stone-200 cursor-pointer disabled:opacity-50"
+                className="rounded-full border border-slate-300 dark:border-white/15 hover:border-[#E8805A] px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer disabled:opacity-50"
               >
                 {changingPw ? 'Updating...' : 'Update Password'}
               </button>
@@ -893,6 +790,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </form>
         )}
       </div>
+
+      {/* Clear All Local Data Confirmation Modal */}
+      {confirmClearModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => setConfirmClearModal(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+              Clear all local data?
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
+              This will permanently erase all saved conversations, projects, prompts, encrypted API keys, local profiles, and game save slots from this browser.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmClearModal(false)}
+                className="rounded-full border border-slate-300 dark:border-white/15 px-4 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingData}
+                onClick={handleConfirmClearAll}
+                className="rounded-full bg-red-600 hover:bg-red-700 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {clearingData ? 'Clearing...' : 'Erase everything'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

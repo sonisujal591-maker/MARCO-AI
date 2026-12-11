@@ -3,6 +3,7 @@ import {
   BookOpen,
   Check,
   FolderKanban,
+  Gamepad2,
   Languages,
   LogOut,
   MessageSquare,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   Sun,
   Trash2,
+  User,
   X,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
@@ -34,6 +36,7 @@ interface SidebarProps {
   billing: BillingStatusResponse | null;
   conversations: Conversation[];
   activeConversationId: string | null;
+  activeView?: string;
   projects: Project[];
   activeProjectId: string | null;
   theme: ThemeMode;
@@ -48,6 +51,7 @@ interface SidebarProps {
   onSelectProject: (id: string | null) => void;
   onOpenProjects: () => void;
   onOpenPrompts: () => void;
+  onOpenGames: () => void;
   onOpenPricing: () => void;
   onOpenSettings: () => void;
   onOpenAdmin: () => void;
@@ -75,6 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   billing,
   conversations,
   activeConversationId,
+  activeView,
   projects,
   activeProjectId,
   theme,
@@ -89,6 +94,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectProject,
   onOpenProjects,
   onOpenPrompts,
+  onOpenGames,
   onOpenPricing,
   onOpenSettings,
   onOpenAdmin,
@@ -101,6 +107,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
+  const [privacyNoticeDismissed, setPrivacyNoticeDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('marco_privacy_notice_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const dismissPrivacyNotice = () => {
+    setPrivacyNoticeDismissed(true);
+    try {
+      localStorage.setItem('marco_privacy_notice_dismissed', '1');
+    } catch {
+      // Ignore storage error
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -137,10 +159,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return (
       <div
         key={conv.id}
-        className={`group flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs transition-colors ${
+        className={`group flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors duration-200 ${
           isActive
-            ? 'bg-[#E07A5F]/15 text-[#c85d41] dark:text-[#f29f88] font-medium'
-            : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+            ? 'bg-[#E8805A]/14 text-[#c85e38] dark:text-[#F4A284] font-medium'
+            : 'text-slate-700 dark:text-[#9AA5BC] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA]'
         }`}
       >
         <MessageSquare className="w-3.5 h-3.5 shrink-0 opacity-70" />
@@ -158,7 +180,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               value={editTitle}
               onChange={(e) => setEditTitle(e.target.value)}
               autoFocus
-              className="w-full rounded bg-white dark:bg-[#11100E] px-1.5 py-0.5 text-xs border border-[#E07A5F] focus:outline-none"
+              className="w-full rounded-lg bg-white dark:bg-[#050507] px-2 py-0.5 text-xs border border-[#E8805A] focus:outline-none"
             />
             <button type="submit" className="p-0.5 text-emerald-500 cursor-pointer">
               <Check className="w-3.5 h-3.5" />
@@ -183,8 +205,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               type="button"
               onClick={() => onPinConversation(conv.id)}
               title={conv.pinned ? 'Unpin' : 'Pin'}
-              className={`p-1 rounded hover:bg-stone-300/60 dark:hover:bg-stone-700 cursor-pointer ${
-                conv.pinned ? 'text-[#E07A5F] opacity-100' : 'text-stone-400'
+              className={`p-1 rounded hover:bg-slate-300/60 dark:hover:bg-white/10 cursor-pointer ${
+                conv.pinned ? 'text-[#E8805A] opacity-100' : 'text-slate-400'
               }`}
             >
               <Pin className="w-3 h-3" />
@@ -196,7 +218,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 setEditTitle(conv.title);
               }}
               title="Rename"
-              className="p-1 rounded text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 cursor-pointer"
+              className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
             >
               <Pencil className="w-3 h-3" />
             </button>
@@ -204,7 +226,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               type="button"
               onClick={() => onDeleteConversation(conv.id)}
               title="Delete"
-              className="p-1 rounded text-stone-400 hover:text-red-500 cursor-pointer"
+              className="p-1 rounded text-slate-400 hover:text-red-500 cursor-pointer"
             >
               <Trash2 className="w-3 h-3" />
             </button>
@@ -214,32 +236,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
+  const userInitial = currentUser?.email ? currentUser.email[0].toUpperCase() : null;
+
   const sidebarContent = (
-    <div className="flex flex-col h-full w-72 bg-[#F3EFE9] dark:bg-[#161411] border-r border-stone-200 dark:border-stone-800/90 select-none">
-      {/* Header */}
-      <div className="p-3.5 flex items-center justify-between border-b border-stone-200/80 dark:border-stone-800/80">
-        <div className="flex items-center gap-2.5">
-          <MarcoLogo variant="compact" className="w-[28px] h-[28px]" />
-          <div>
-            <div className="font-serif-display text-base font-medium tracking-tight text-stone-900 dark:text-[#F5EFE6]">
-              MARCO AI
-            </div>
-            <div className="text-[10px] uppercase tracking-widest text-stone-500 dark:text-[#A3927D]">
-              Multi-Model Studio
-            </div>
-          </div>
+    <div className="flex flex-col h-full w-72 bg-[#F0F2F7] dark:bg-[#08090E] border-r border-slate-200/80 dark:border-white/[0.07] select-none">
+      {/* Top Brand */}
+      <div className="px-4 py-3.5 flex items-center justify-between border-b border-slate-200/70 dark:border-white/[0.06]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <MarcoLogo variant="compact" size={28} />
+          <span className="font-serif-display text-base font-semibold tracking-tight text-slate-900 dark:text-[#F5F6FA] whitespace-nowrap">
+            MARCO{' '}
+            <span className="bg-gradient-to-r from-[#F4BE88] to-[#E8805A] bg-clip-text text-transparent">
+              AI
+            </span>
+          </span>
         </div>
         <button
           type="button"
           onClick={onCloseMobile}
-          className="lg:hidden p-1.5 rounded-lg text-stone-500 hover:text-stone-900 dark:hover:text-white"
+          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
           aria-label="Close sidebar"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {/* New Chat + Search */}
+      {/* Prominent New Chat (gradient border) + Search */}
       <div className="p-3 space-y-2.5">
         <button
           type="button"
@@ -247,20 +269,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onNewChat();
             onCloseMobile();
           }}
-          className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white text-xs font-medium py-2.5 px-3 shadow-sm transition-colors cursor-pointer"
+          className="w-full marco-gradient-border inline-flex items-center justify-center gap-2 rounded-xl py-2.5 px-3 text-xs font-semibold text-slate-900 dark:text-[#F5F6FA] shadow-[0_6px_22px_-10px_rgba(232,128,90,0.45)] hover:-translate-y-0.5 transition-transform duration-200 cursor-pointer"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-4 h-4 text-[#E8805A]" />
           <span>{strings.newChat}</span>
         </button>
 
         <div className="relative">
-          <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={strings.searchChats}
-            className="w-full rounded-xl border border-stone-300/70 dark:border-stone-800 bg-white/80 dark:bg-[#11100E] pl-8 pr-3 py-1.5 text-xs text-stone-900 dark:text-[#F5EFE6] placeholder:text-stone-400 focus:outline-none focus:border-[#E07A5F]"
+            className="w-full rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white/85 dark:bg-white/[0.03] pl-8 pr-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 dark:placeholder:text-[#69748C] focus:outline-none focus:border-[#E8805A]/60 transition-colors"
           />
         </div>
 
@@ -269,10 +291,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={() => onSelectProject(null)}
-              className={`shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium cursor-pointer ${
+              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium cursor-pointer transition-colors ${
                 !activeProjectId
-                  ? 'bg-stone-900 dark:bg-[#F5EFE6] text-white dark:text-stone-900'
-                  : 'bg-stone-200/70 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
+                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                  : 'bg-slate-200/70 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300'
               }`}
             >
               All
@@ -282,10 +304,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 key={p.id}
                 type="button"
                 onClick={() => onSelectProject(p.id)}
-                className={`shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium truncate max-w-[110px] cursor-pointer ${
+                className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium truncate max-w-[110px] cursor-pointer transition-colors ${
                   activeProjectId === p.id
-                    ? 'bg-[#E07A5F] text-white'
-                    : 'bg-stone-200/70 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
+                    ? 'bg-[#E8805A] text-white'
+                    : 'bg-slate-200/70 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300'
                 }`}
               >
                 {p.name}
@@ -295,11 +317,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
-      {/* Conversations */}
+      {/* Conversations List */}
       <div className="flex-1 overflow-y-auto px-2.5 space-y-3 pb-3">
         {pinned.length > 0 && (
           <div>
-            <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+            <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400 dark:text-[#6A758E]">
               Pinned
             </div>
             <div className="space-y-0.5">{pinned.map(renderConversationRow)}</div>
@@ -318,7 +340,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           if (items.length === 0) return null;
           return (
             <div key={bucket}>
-              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400 dark:text-[#6A758E]">
                 {label}
               </div>
               <div className="space-y-0.5">{items.map(renderConversationRow)}</div>
@@ -327,38 +349,53 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
 
         {filtered.length === 0 && (
-          <p className="px-3 py-6 text-center text-xs text-stone-400">
+          <p className="px-3 py-6 text-center text-xs text-slate-400 dark:text-[#6A758E]">
             No conversations yet. Start a new chat above.
           </p>
         )}
       </div>
 
-      {/* Studio Navigation Footer */}
-      <div className="p-2.5 border-t border-stone-200/80 dark:border-stone-800/80 space-y-1 text-xs">
-        <div className="grid grid-cols-2 gap-1">
-          <button
-            type="button"
-            onClick={() => {
-              onOpenProjects();
-              onCloseMobile();
-            }}
-            className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
-          >
-            <FolderKanban className="w-3.5 h-3.5 text-[#E07A5F]" />
-            <span className="truncate">{strings.projects}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              onOpenPrompts();
-              onCloseMobile();
-            }}
-            className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
-          >
-            <BookOpen className="w-3.5 h-3.5 text-[#E07A5F]" />
-            <span className="truncate">{strings.promptLibrary}</span>
-          </button>
-        </div>
+      {/* Minimal Bottom Navigation + Avatar Chip + Dismissible Privacy Notice */}
+      <div className="p-2.5 border-t border-slate-200/70 dark:border-white/[0.06] space-y-1 text-xs">
+        <button
+          type="button"
+          onClick={() => {
+            onOpenProjects();
+            onCloseMobile();
+          }}
+          className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA] transition-colors cursor-pointer"
+        >
+          <FolderKanban className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+          <span className="truncate">{strings.projects}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenPrompts();
+            onCloseMobile();
+          }}
+          className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA] transition-colors cursor-pointer"
+        >
+          <BookOpen className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+          <span className="truncate">{strings.promptLibrary}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenGames();
+            onCloseMobile();
+          }}
+          className={`w-full flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 transition-colors cursor-pointer ${
+            activeView === 'games'
+              ? 'bg-[#E8805A]/14 text-[#c85e38] dark:text-[#F4A284] font-medium'
+              : 'text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA]'
+          }`}
+        >
+          <Gamepad2 className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+          <span className="truncate">{strings.games}</span>
+        </button>
 
         <button
           type="button"
@@ -366,18 +403,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onOpenPricing();
             onCloseMobile();
           }}
-          className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
+          className="w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA] transition-colors cursor-pointer"
         >
-          <span className="flex items-center gap-2">
-            <Sparkles className="w-3.5 h-3.5 text-[#E07A5F]" />
-            <span>{strings.plansAndPricing}</span>
+          <span className="flex items-center gap-2.5 min-w-0">
+            <Sparkles className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+            <span className="truncate">{strings.plansAndPricing}</span>
           </span>
           {currentUser && billing && (
             <span
-              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+              className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase shrink-0 ${
                 billing.plan === 'pro'
-                  ? 'bg-[#E07A5F] text-white'
-                  : 'bg-stone-200 dark:bg-stone-800 text-stone-600 dark:text-stone-300'
+                  ? 'bg-[#E8805A] text-white'
+                  : 'bg-slate-200 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'
               }`}
             >
               {billing.plan}
@@ -391,10 +428,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onOpenSettings();
             onCloseMobile();
           }}
-          className="w-full flex items-center gap-2 rounded-xl px-2.5 py-2 text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
+          className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA] transition-colors cursor-pointer"
         >
-          <Settings className="w-3.5 h-3.5 text-[#E07A5F]" />
-          <span>{strings.settings}</span>
+          <Settings className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+          <span className="truncate">{strings.settings}</span>
         </button>
 
         {currentUser?.role === 'admin' && (
@@ -404,53 +441,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onOpenAdmin();
               onCloseMobile();
             }}
-            className="w-full flex items-center gap-2 rounded-xl px-2.5 py-2 text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60 cursor-pointer"
+            className="w-full flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA] transition-colors cursor-pointer"
           >
-            <ShieldCheck className="w-3.5 h-3.5 text-[#E07A5F]" />
-            <span>{strings.adminPanel}</span>
+            <ShieldCheck className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+            <span className="truncate">{strings.adminPanel}</span>
           </button>
         )}
 
-        {currentUser ? (
-          <div className="px-2 py-1 text-[11px] text-stone-500 dark:text-stone-400 flex items-center justify-between gap-2">
-            <span className="truncate" title={currentUser.email}>
-              <strong>{currentUser.email}</strong>
-            </span>
-            <span className="uppercase text-[10px] text-[#E07A5F] font-semibold shrink-0">
-              {currentUser.role}
-            </span>
-          </div>
-        ) : (
-          <div className="px-2 py-1 text-[11px] text-stone-500 dark:text-stone-400 flex items-center justify-between gap-2">
-            <span className="truncate">Guest (browser only)</span>
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSignIn();
-                onCloseMobile();
-              }}
-              className="text-[11px] font-semibold text-[#E07A5F] hover:underline cursor-pointer shrink-0"
-            >
-              Sign in
-            </button>
-          </div>
-        )}
-
-        <div className="flex items-center justify-between gap-1 pt-0.5">
+        {/* Theme & Language Row */}
+        <div className="flex items-center gap-1.5 pt-1">
           <button
             type="button"
             onClick={onToggleTheme}
-            className="flex-1 flex items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 border border-stone-300/70 dark:border-stone-800 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer"
+            className="flex-1 flex items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 border border-slate-200 dark:border-white/[0.08] bg-white/60 dark:bg-white/[0.02] text-slate-600 dark:text-[#9AA5BC] hover:border-[#E8805A]/50 transition-colors cursor-pointer"
             title="Toggle theme"
           >
-            {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-[#E8805A]" /> : <Moon className="w-3.5 h-3.5 text-[#E8805A]" />}
             <span>{theme === 'dark' ? strings.lightTheme : strings.darkTheme}</span>
           </button>
 
           <button
             type="button"
             onClick={onToggleLanguage}
-            className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 border border-stone-300/70 dark:border-stone-800 text-stone-600 dark:text-stone-300 hover:border-[#E07A5F] cursor-pointer font-medium"
+            className="inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 border border-slate-200 dark:border-white/[0.08] bg-white/60 dark:bg-white/[0.02] text-slate-600 dark:text-[#9AA5BC] hover:border-[#E8805A]/50 transition-colors cursor-pointer font-medium"
             title="Switch EN / ગુજરાતી"
           >
             <Languages className="w-3.5 h-3.5" />
@@ -461,7 +474,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               type="button"
               onClick={onLogout}
-              className="inline-flex items-center justify-center rounded-xl p-1.5 border border-stone-300/70 dark:border-stone-800 text-stone-500 hover:text-red-500 hover:border-red-400/60 cursor-pointer"
+              className="inline-flex items-center justify-center rounded-xl p-1.5 border border-slate-200 dark:border-white/[0.08] bg-white/60 dark:bg-white/[0.02] text-slate-500 hover:text-red-500 hover:border-red-400/60 transition-colors cursor-pointer"
               title={strings.logout}
               aria-label={strings.logout}
             >
@@ -469,6 +482,59 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           )}
         </div>
+
+        {/* Clean Avatar / Sign-in Chip */}
+        {currentUser ? (
+          <div className="mt-1 flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-white/75 dark:bg-white/[0.03] px-2.5 py-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-6 h-6 rounded-full marco-cta-gradient text-white text-[11px] font-semibold inline-flex items-center justify-center shrink-0">
+                {userInitial}
+              </span>
+              <span className="truncate text-[11px] font-medium text-slate-800 dark:text-[#F5F6FA]" title={currentUser.email}>
+                {currentUser.email}
+              </span>
+            </div>
+            <span className="text-[10px] font-medium text-[#E8805A] uppercase shrink-0">
+              {currentUser.role}
+            </span>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenSignIn();
+              onCloseMobile();
+            }}
+            className="mt-1 w-full flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-white/75 dark:bg-white/[0.03] hover:border-[#E8805A]/50 px-2.5 py-2 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <span className="w-6 h-6 rounded-full bg-slate-200 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300 inline-flex items-center justify-center shrink-0">
+                <User className="w-3.5 h-3.5" />
+              </span>
+              <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
+                Local workspace
+              </span>
+            </span>
+            <span className="text-[11px] font-semibold text-[#E8805A] shrink-0">Sign in</span>
+          </button>
+        )}
+
+        {/* Dismissible small cookie / privacy notice at bottom-left */}
+        {!privacyNoticeDismissed && (
+          <div className="mt-1.5 rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[#0D0F16]/90 px-2.5 py-2 flex items-start justify-between gap-2 text-[11px] text-slate-500 dark:text-[#8E99B2]">
+            <span className="leading-snug">
+              Chats & keys stay encrypted on this device only.
+            </span>
+            <button
+              type="button"
+              onClick={dismissPrivacyNotice}
+              aria-label="Dismiss privacy notice"
+              className="p-0.5 rounded text-slate-400 hover:text-slate-800 dark:hover:text-white shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -478,7 +544,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="hidden lg:block h-full shrink-0">{sidebarContent}</div>
       {openMobile && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="fixed inset-0 bg-black/55 backdrop-blur-xs" onClick={onCloseMobile} />
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs" onClick={onCloseMobile} />
           <div className="relative z-10 h-full">{sidebarContent}</div>
         </div>
       )}

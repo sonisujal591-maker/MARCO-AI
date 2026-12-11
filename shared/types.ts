@@ -25,6 +25,7 @@ export interface UserSubscriptionSummary {
 
 export interface PaymentTransactionRecord {
   id: string;
+  userId?: string;
   orderId: string;
   plan: PlanId;
   billingCycle: BillingCycle;

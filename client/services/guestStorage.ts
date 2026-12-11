@@ -1,174 +1,83 @@
-import { INTEGRATIONS } from '../../shared/modelClassifier';
+import { INTEGRATIONS, isLlmProviderId } from '../../shared/modelClassifier';
 import type {
-  Conversation,
-  GuestConfig,
+  IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
-  MarcoSettings,
   ProviderSummary,
 } from '../../shared/types';
+import type { DecryptedIntegrationEntry } from './localDb';
 
-const GUEST_CHATS_KEY = 'marco_guest_conversations_v1';
-const GUEST_SETTINGS_KEY = 'marco_guest_settings_v1';
-const GUEST_BYOK_KEY = 'marco_guest_byok_v1';
-
-export interface GuestByokStore {
-  keys: Partial<Record<LlmProviderId, string>>;
-  providerSummaries: Partial<Record<LlmProviderId, ProviderSummary>>;
-}
-
-export function loadGuestConversations(): Conversation[] {
-  try {
-    const raw = localStorage.getItem(GUEST_CHATS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as Conversation[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-export function saveGuestConversations(conversations: Conversation[]): void {
-  try {
-    const nonEmpty = conversations.filter((c) => c.messages.length > 0);
-    localStorage.setItem(GUEST_CHATS_KEY, JSON.stringify(nonEmpty));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-export function loadGuestSettings(fallback: MarcoSettings): MarcoSettings {
-  try {
-    const raw = localStorage.getItem(GUEST_SETTINGS_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<MarcoSettings>;
-    return {
-      ...fallback,
-      ...parsed,
-      features: { ...fallback.features, ...(parsed.features ?? {}) },
-    };
-  } catch {
-    return fallback;
-  }
-}
-
-export function saveGuestSettings(settings: MarcoSettings): void {
-  try {
-    localStorage.setItem(GUEST_SETTINGS_KEY, JSON.stringify(settings));
-  } catch {
-    // Ignore storage error
-  }
-}
-
-export function loadGuestByokStore(): GuestByokStore {
-  try {
-    const raw = localStorage.getItem(GUEST_BYOK_KEY);
-    if (!raw) return { keys: {}, providerSummaries: {} };
-    const parsed = JSON.parse(raw) as Partial<GuestByokStore>;
-    return {
-      keys: parsed.keys || {},
-      providerSummaries: parsed.providerSummaries || {},
-    };
-  } catch {
-    return { keys: {}, providerSummaries: {} };
-  }
-}
-
-export function saveGuestByokKey(
-  providerId: LlmProviderId,
-  apiKey: string,
-  summary: ProviderSummary
-): GuestByokStore {
-  const current = loadGuestByokStore();
-  const next: GuestByokStore = {
-    keys: { ...current.keys, [providerId]: apiKey },
-    providerSummaries: { ...current.providerSummaries, [providerId]: summary },
-  };
-  try {
-    localStorage.setItem(GUEST_BYOK_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage error
-  }
-  return next;
-}
-
-export function removeGuestByokKey(providerId: LlmProviderId): GuestByokStore {
-  const current = loadGuestByokStore();
-  const nextKeys = { ...current.keys };
-  const nextSummaries = { ...current.providerSummaries };
-  delete nextKeys[providerId];
-  delete nextSummaries[providerId];
-  const next: GuestByokStore = { keys: nextKeys, providerSummaries: nextSummaries };
-  try {
-    localStorage.setItem(GUEST_BYOK_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage error
-  }
-  return next;
-}
-
-export function mergeGuestProviders(
-  serverProviders: ProviderSummary[],
-  guestConfig: GuestConfig,
-  byokStore: GuestByokStore
+export function mergeProvidersWithLocalKeys(
+  envProviders: ProviderSummary[],
+  localEntries: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>
 ): ProviderSummary[] {
-  if (guestConfig.mode !== 'byok') {
-    return serverProviders;
-  }
-  return serverProviders.map((prov) => {
-    const hasLocalKey = Boolean(byokStore.keys[prov.id]);
-    const localSummary = byokStore.providerSummaries[prov.id];
-    if (hasLocalKey && localSummary) {
+  const baseList: ProviderSummary[] =
+    envProviders.length > 0
+      ? envProviders
+      : (['groq', 'openai', 'anthropic', 'gemini'] as LlmProviderId[]).map((id) => ({
+          id,
+          name:
+            id === 'groq'
+              ? 'Groq'
+              : id === 'openai'
+              ? 'OpenAI'
+              : id === 'anthropic'
+              ? 'Anthropic'
+              : 'Google Gemini',
+          shortName: id === 'anthropic' ? 'Claude' : id === 'gemini' ? 'Gemini' : id.toUpperCase(),
+          connected: false,
+          source: 'none',
+          lastSyncedAt: null,
+          statusMessage: 'Add API key in Settings',
+          models: [],
+          hiddenModels: [],
+        }));
+
+  return baseList.map((prov) => {
+    const localEntry = localEntries[prov.id];
+    if (localEntry?.providerSummary) {
       return {
-        ...localSummary,
+        ...localEntry.providerSummary,
         connected: true,
-        source: 'none',
-        statusMessage: `Browser key (${localSummary.models.length} models)`,
+        source: 'vault',
+        last4: localEntry.last4,
+        statusMessage: `Encrypted in browser (${localEntry.providerSummary.models.length} models)`,
       };
     }
     return prov;
   });
 }
 
-export function buildGuestKeyStatuses(
-  providers: ProviderSummary[],
-  guestConfig: GuestConfig,
-  byokStore: GuestByokStore
+export function buildMergedKeyStatuses(
+  envKeys: IntegrationKeyStatus[],
+  localEntries: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>
 ): IntegrationKeyStatus[] {
   return INTEGRATIONS.map((item) => {
-    const isLlm =
-      item.id === 'groq' ||
-      item.id === 'openai' ||
-      item.id === 'anthropic' ||
-      item.id === 'gemini';
-
-    if (isLlm && guestConfig.mode === 'byok') {
-      const key = byokStore.keys[item.id as LlmProviderId];
+    const localEntry = localEntries[item.id];
+    if (localEntry) {
       return {
         id: item.id,
         name: item.name,
         category: item.category,
         envVarName: item.envVarName,
-        connected: Boolean(key),
-        source: 'none',
-        last4: key ? key.slice(-4) : undefined,
+        connected: true,
+        source: 'vault',
+        last4: localEntry.last4,
         description: item.description,
       };
     }
-
-    if (isLlm && guestConfig.mode === 'admin') {
-      const prov = providers.find((p) => p.id === item.id);
+    const serverEnv = envKeys.find((k) => k.id === item.id);
+    if (serverEnv?.connected) {
       return {
         id: item.id,
         name: item.name,
         category: item.category,
         envVarName: item.envVarName,
-        connected: Boolean(prov?.connected),
-        source: prov?.connected ? 'env' : 'none',
+        connected: true,
+        source: 'env',
         description: item.description,
       };
     }
-
     return {
       id: item.id,
       name: item.name,
@@ -179,4 +88,16 @@ export function buildGuestKeyStatuses(
       description: item.description,
     };
   });
+}
+
+export function extractLlmKeysMap(
+  entries: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>
+): Partial<Record<LlmProviderId, string>> {
+  const map: Partial<Record<LlmProviderId, string>> = {};
+  for (const [id, entry] of Object.entries(entries)) {
+    if (isLlmProviderId(id) && entry?.apiKey) {
+      map[id] = entry.apiKey;
+    }
+  }
+  return map;
 }

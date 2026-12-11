@@ -52,6 +52,7 @@ export const UI_STRINGS: Record<
     grantProPlaceholder: string;
     revokePro: string;
     proRequiredHint: string;
+    games: string;
   }
 > = {
   en: {
@@ -85,7 +86,7 @@ export const UI_STRINGS: Record<
     upgradeToPro: 'Upgrade to Pro',
     manageSubscription: 'Manage subscription',
     billingTitle: 'Billing & Subscription',
-    billingSubtitle: 'View your active plan, daily message allowance, and manage your Stripe subscription.',
+    billingSubtitle: 'View your active plan, local allowance, and manage your workspace plan.',
     currentPlan: 'Current plan',
     planStatus: 'Status',
     renewalDate: 'Renewal date',
@@ -94,7 +95,7 @@ export const UI_STRINGS: Record<
     dailyLimitReached: 'Daily limit reached. Upgrade to Pro for more messages.',
     dailyUsageNearLimit: 'Daily usage approaching limit',
     billingSuccessTitle: 'Welcome to MARCO AI Pro!',
-    billingSuccessSubtitle: 'Thank you for subscribing. Your account limits and Pro features are refreshed directly from our server.',
+    billingSuccessSubtitle: 'Thank you for upgrading. Your local workspace Pro features are active on this device.',
     billingSuccessRefreshing: 'Confirming your updated plan status...',
     backToChat: 'Back to chat',
     viewBillingSettings: 'View billing in Settings',
@@ -102,9 +103,10 @@ export const UI_STRINGS: Record<
     activePlanBadge: 'Current plan',
     grantPro: 'Grant Pro',
     grantProTitle: 'Grant Pro plan manually',
-    grantProPlaceholder: 'Reason for granting Pro (logged to audit log)...',
+    grantProPlaceholder: 'Reason for granting Pro...',
     revokePro: 'Revoke Pro',
     proRequiredHint: 'Pro plan unlocks Image Generation, Web Search, 20 MB uploads, and 1,000 messages/day.',
+    games: 'Games',
   },
   gu: {
     newChat: 'નવી ચેટ',
@@ -137,7 +139,7 @@ export const UI_STRINGS: Record<
     upgradeToPro: 'Pro પર અપગ્રેડ કરો',
     manageSubscription: 'સબ્સ્ક્રિપ્શન મેનેજ કરો',
     billingTitle: 'બિલિંગ અને સબ્સ્ક્રિપ્શન',
-    billingSubtitle: 'તમારો હાલનો પ્લાન, દૈનિક સંદેશ મર્યાદા અને Stripe સબ્સ્ક્રિપ્શન મેનેજ કરો.',
+    billingSubtitle: 'તમારો હાલનો પ્લાન અને લોકલ વર્કસ્પેસ વિગતો મેનેજ કરો.',
     currentPlan: 'વર્તમાન પ્લાન',
     planStatus: 'સ્થિતિ',
     renewalDate: 'નવીકરણ તારીખ',
@@ -146,7 +148,7 @@ export const UI_STRINGS: Record<
     dailyLimitReached: 'દૈનિક મર્યાદા પૂર્ણ થઈ ગઈ છે. વધુ સંદેશા માટે Pro પર અપગ્રેડ કરો.',
     dailyUsageNearLimit: 'દૈનિક ઉપયોગ મર્યાદા નજીક છે',
     billingSuccessTitle: 'MARCO AI Pro માં તમારું સ્વાગત છે!',
-    billingSuccessSubtitle: 'સબ્સ્ક્રાઇબ કરવા બદલ આભાર. તમારો પ્લાન અને Pro સુવિધાઓ સર્વર પરથી અપડેટ કરવામાં આવી છે.',
+    billingSuccessSubtitle: 'અપગ્રેડ કરવા બદલ આભાર. તમારો Pro પ્લાન આ ડિવાઇસ પર સક્રિય છે.',
     billingSuccessRefreshing: 'તમારા પ્લાનની સ્થિતિ ચકાસી રહ્યા છીએ...',
     backToChat: 'ચેટ પર પાછા જાઓ',
     viewBillingSettings: 'સેટિંગ્સમાં બિલિંગ જુઓ',
@@ -154,8 +156,9 @@ export const UI_STRINGS: Record<
     activePlanBadge: 'હાલનો પ્લાન',
     grantPro: 'Pro આપો',
     grantProTitle: 'મેન્યુઅલી Pro પ્લાન આપો',
-    grantProPlaceholder: 'Pro આપવાનું કારણ (ઓડિટ લૉગમાં નોંધાશે)...',
+    grantProPlaceholder: 'Pro આપવાનું કારણ...',
     revokePro: 'Pro પાછો લો',
     proRequiredHint: 'Pro પ્લાન ઇમેજ જનરેશન, વેબ શોધ, 20 MB અપલોડ અને દરરોજ 1,000 સંદેશા આપે છે.',
+    games: 'ગેમ્સ',
   },
 };

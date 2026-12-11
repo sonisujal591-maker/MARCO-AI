@@ -132,6 +132,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
   });
 
+  // Modal state for alerts & confirmations
+  const [modalAlert, setModalAlert] = useState<string | null>(null);
+  const [confirmDeleteEmail, setConfirmDeleteEmail] = useState<string | null>(null);
+
   // Users state
   const [usersList, setUsersList] = useState<UserItem[]>(() => {
     try {
@@ -182,7 +186,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     if (file.size > 500 * 1024) {
-      alert('Logo file size must be under ~500KB.');
+      setModalAlert('Logo file size must be under ~500KB.');
       return;
     }
     const reader = new FileReader();
@@ -279,18 +283,22 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   // User management handlers
   const handleDeleteUser = (email: string) => {
     if (email === 'sonisujal591@gmail.com') {
-      alert('Cannot delete the main pre-seeded admin account!');
+      setModalAlert('Cannot delete the main pre-seeded admin account!');
       return;
     }
-    if (confirm(`Are you sure you want to delete user ${email}?`)) {
-      setUsersList(usersList.filter((u) => u.email !== email));
-      showToast('User deleted.');
-    }
+    setConfirmDeleteEmail(email);
+  };
+
+  const confirmDeleteUser = () => {
+    if (!confirmDeleteEmail) return;
+    setUsersList(usersList.filter((u) => u.email !== confirmDeleteEmail));
+    setConfirmDeleteEmail(null);
+    showToast('User deleted.');
   };
 
   const handleToggleRole = (email: string) => {
     if (email === 'sonisujal591@gmail.com') {
-      alert('Cannot change role of the main pre-seeded admin!');
+      setModalAlert('Cannot change role of the main pre-seeded admin!');
       return;
     }
     setUsersList(
@@ -302,22 +310,22 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col h-screen overflow-hidden bg-[#F9F6F2] dark:bg-[#11100E] text-stone-900 dark:text-[#F5EFE6]">
+    <div className="flex-1 flex flex-col h-screen overflow-hidden bg-[#F6F7FB] dark:bg-[#050507] text-[#11131C] dark:text-[#F5F6FA]">
       {/* Admin Top Header */}
-      <header className="h-16 border-b border-stone-200 dark:border-stone-800 bg-white/70 dark:bg-[#151310]/80 backdrop-blur-md px-6 flex items-center justify-between shrink-0">
+      <header className="h-16 border-b border-black/[0.08] dark:border-white/[0.08] bg-white/80 dark:bg-[#0B0D14]/85 backdrop-blur-xl px-4 sm:px-6 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-3">
           <MarcoLogo variant="compact" size={32} />
           <div>
             <h1 className="font-serif-display text-base font-medium">MARCO AI Admin Panel</h1>
-            <p className="text-[10px] text-stone-500 dark:text-stone-400">Signed in as Administrator ({currentUser.email})</p>
+            <p className="text-[10px] text-[#647087] dark:text-[#909BB3]">Signed in as Administrator ({currentUser.email})</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-1.5 text-xs font-medium hover:border-[#E07A5F] cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-full border border-black/[0.1] dark:border-white/[0.14] bg-white/70 dark:bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium hover:border-[#E8805A]/50 transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>Back to site</span>
@@ -326,7 +334,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           <button
             type="button"
             onClick={onLogout}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-1.5 text-xs font-medium text-red-600 hover:border-red-400 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-full border border-red-500/30 bg-red-500/[0.08] px-3.5 py-1.5 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/15 transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Logout</span>
@@ -335,16 +343,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       </header>
 
       {/* Admin Body Layout */}
-      <div className="flex-1 flex overflow-hidden">
+      <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
         {/* Admin Sidebar Tabs */}
-        <aside className="w-64 bg-[#F3EFE9] dark:bg-[#161411] border-r border-stone-200 dark:border-stone-800 p-4 space-y-1.5 shrink-0">
+        <aside className="w-full md:w-64 bg-white/70 dark:bg-[#08090E] border-b md:border-b-0 md:border-r border-black/[0.08] dark:border-white/[0.08] p-3 md:p-4 flex md:flex-col gap-1.5 overflow-x-auto shrink-0">
           <button
             type="button"
             onClick={() => setActiveSubTab('logo')}
-            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeSubTab === 'logo'
-                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
-                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+                ? 'bg-[#E8805A]/15 text-[#E8805A] font-semibold'
+                : 'text-[#4B5565] dark:text-[#909BB3] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
             }`}
           >
             <ImageIcon className="w-4 h-4" />
@@ -354,10 +362,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           <button
             type="button"
             onClick={() => setActiveSubTab('chips')}
-            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeSubTab === 'chips'
-                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
-                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+                ? 'bg-[#E8805A]/15 text-[#E8805A] font-semibold'
+                : 'text-[#4B5565] dark:text-[#909BB3] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
             }`}
           >
             <Sparkles className="w-4 h-4" />
@@ -367,10 +375,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           <button
             type="button"
             onClick={() => setActiveSubTab('settings')}
-            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeSubTab === 'settings'
-                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
-                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+                ? 'bg-[#E8805A]/15 text-[#E8805A] font-semibold'
+                : 'text-[#4B5565] dark:text-[#909BB3] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
             }`}
           >
             <Sliders className="w-4 h-4" />
@@ -380,10 +388,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           <button
             type="button"
             onClick={() => setActiveSubTab('users')}
-            className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium cursor-pointer ${
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeSubTab === 'users'
-                ? 'bg-[#E07A5F]/15 text-[#E07A5F] font-semibold'
-                : 'text-stone-700 dark:text-stone-300 hover:bg-stone-200/60 dark:hover:bg-stone-800/60'
+                ? 'bg-[#E8805A]/15 text-[#E8805A] font-semibold'
+                : 'text-[#4B5565] dark:text-[#909BB3] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
             }`}
           >
             <Users className="w-4 h-4" />
@@ -392,32 +400,32 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         </aside>
 
         {/* Admin Content Pane */}
-        <main className="flex-1 overflow-y-auto p-6 space-y-6">
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
           {/* SECTION A: LOGO MANAGEMENT */}
           {activeSubTab === 'logo' && (
             <div className="max-w-2xl space-y-6">
               <div className="space-y-1">
                 <h2 className="font-serif-display text-xl font-medium">Logo Management</h2>
-                <p className="text-xs text-stone-500 dark:text-stone-400">
+                <p className="text-xs text-[#647087] dark:text-[#909BB3]">
                   Upload a custom brand logo (PNG, JPG, SVG, max ~500KB) to display across the site.
                 </p>
               </div>
 
-              <div className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-6 space-y-6 shadow-sm">
+              <div className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-6 space-y-6 shadow-sm">
                 <div className="flex items-center gap-6">
-                  <div className="p-3 rounded-2xl border border-stone-200 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E]">
+                  <div className="p-3 rounded-2xl border border-black/[0.08] dark:border-white/[0.08] bg-[#F6F7FB] dark:bg-[#050507]">
                     <MarcoLogo variant="full" className="w-32" />
                   </div>
                   <div className="space-y-2">
                     <div className="text-xs font-medium">Current Logo Preview</div>
-                    <div className="text-[11px] text-stone-500">
+                    <div className="text-[11px] text-[#647087] dark:text-[#909BB3]">
                       Applied instantly to header, sidebar, welcome screen, and footer.
                     </div>
                   </div>
                 </div>
 
                 <div className="space-y-3 pt-2">
-                  <label className="block text-xs font-medium text-stone-700 dark:text-stone-300">
+                  <label className="block text-xs font-medium text-[#4B5565] dark:text-[#CBD3E3]">
                     Upload New Logo File
                   </label>
                   <div className="flex items-center gap-3">
@@ -425,16 +433,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       type="file"
                       accept="image/png, image/jpeg, image/svg+xml"
                       onChange={handleLogoUpload}
-                      className="text-xs text-stone-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-[#E07A5F] file:text-white hover:file:bg-[#cf6a4f] cursor-pointer"
+                      className="text-xs text-[#647087] dark:text-[#909BB3] file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-semibold file:bg-[#E8805A] file:text-white hover:file:opacity-90 cursor-pointer"
                     />
                   </div>
                 </div>
 
-                <div className="pt-4 border-t border-stone-200 dark:border-stone-800 flex justify-between items-center">
+                <div className="pt-4 border-t border-black/[0.08] dark:border-white/[0.08] flex justify-between items-center">
                   <button
                     type="button"
                     onClick={handleResetLogo}
-                    className="rounded-xl border border-stone-300 dark:border-stone-700 px-4 py-2 text-xs font-medium hover:border-red-400 hover:text-red-500 cursor-pointer"
+                    className="rounded-full border border-black/[0.1] dark:border-white/[0.14] px-4 py-2 text-xs font-medium hover:border-red-400 hover:text-red-500 transition-colors cursor-pointer"
                   >
                     Reset to Default Logo
                   </button>
@@ -446,43 +454,43 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           {/* SECTION B: SUGGESTION CHIPS */}
           {activeSubTab === 'chips' && (
             <div className="max-w-3xl space-y-6">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-3 flex-wrap">
                 <div>
                   <h2 className="font-serif-display text-xl font-medium">Suggestion Chips Management</h2>
-                  <p className="text-xs text-stone-500 dark:text-stone-400">
+                  <p className="text-xs text-[#647087] dark:text-[#909BB3]">
                     Configure quick prompt chips shown on the empty chat home screen.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleResetChips}
-                  className="rounded-xl border border-stone-300 dark:border-stone-700 px-3 py-2 text-xs font-medium hover:border-[#E07A5F] cursor-pointer"
+                  className="rounded-full border border-black/[0.1] dark:border-white/[0.14] px-3.5 py-2 text-xs font-medium hover:border-[#E8805A]/50 transition-colors cursor-pointer"
                 >
                   Reset to Default Chips
                 </button>
               </div>
 
               {/* Add / Edit Chip Form */}
-              <form onSubmit={handleSaveChip} className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-5 space-y-4 shadow-sm">
+              <form onSubmit={handleSaveChip} className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-5 space-y-4 shadow-sm">
                 <h3 className="text-sm font-semibold">{editingChipId ? 'Edit Suggestion Chip' : 'Add New Suggestion Chip'}</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Chip Label</label>
+                    <label className="block text-xs font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Chip Label</label>
                     <input
                       type="text"
                       value={chipLabel}
                       onChange={(e) => setChipLabel(e.target.value)}
                       placeholder="e.g. Summarize research"
                       required
-                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                      className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Icon</label>
+                    <label className="block text-xs font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Icon</label>
                     <select
                       value={chipIcon}
                       onChange={(e) => setChipIcon(e.target.value)}
-                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                      className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                     >
                       <option value="Cpu">Cpu / System</option>
                       <option value="Code">Code / Developer</option>
@@ -491,20 +499,20 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Full Prompt Text</label>
+                  <label className="block text-xs font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Full Prompt Text</label>
                   <textarea
                     rows={2}
                     value={chipPrompt}
                     onChange={(e) => setChipPrompt(e.target.value)}
                     placeholder="Full prompt inserted when clicked..."
                     required
-                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] p-3 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] p-3 text-xs focus:outline-none focus:border-[#E8805A]"
                   />
                 </div>
                 <div className="flex gap-2">
                   <button
                     type="submit"
-                    className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-4 py-2 text-xs font-medium cursor-pointer"
+                    className="marco-cta-gradient rounded-full text-white px-4 py-2 text-xs font-semibold cursor-pointer"
                   >
                     {editingChipId ? 'Save Chip' : 'Add Chip'}
                   </button>
@@ -516,7 +524,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         setChipLabel('');
                         setChipPrompt('');
                       }}
-                      className="rounded-xl border border-stone-300 px-4 py-2 text-xs cursor-pointer"
+                      className="rounded-full border border-black/[0.1] dark:border-white/[0.14] px-4 py-2 text-xs cursor-pointer"
                     >
                       Cancel
                     </button>
@@ -529,16 +537,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 {chips.map((c, idx) => (
                   <div
                     key={c.id}
-                    className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-4 flex items-center justify-between gap-4 shadow-sm"
+                    className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-4 flex items-center justify-between gap-4 shadow-sm"
                   >
                     <div className="min-w-0 space-y-1 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-xs">{c.label}</span>
-                        <span className={`px-2 py-0.5 rounded text-[10px] uppercase font-semibold ${c.enabled ? 'bg-emerald-500/15 text-emerald-600' : 'bg-stone-200 dark:bg-stone-800 text-stone-400'}`}>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] uppercase font-semibold ${c.enabled ? 'bg-emerald-500/15 text-emerald-500' : 'bg-black/[0.05] dark:bg-white/[0.08] text-[#647087] dark:text-[#909BB3]'}`}>
                           {c.enabled ? 'Enabled' : 'Disabled'}
                         </span>
                       </div>
-                      <p className="text-[11px] text-stone-500 truncate">{c.prompt}</p>
+                      <p className="text-[11px] text-[#647087] dark:text-[#909BB3] truncate">{c.prompt}</p>
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -547,7 +555,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         onClick={() => handleMoveChip(idx, 'up')}
                         disabled={idx === 0}
                         title="Move Up"
-                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 disabled:opacity-30 cursor-pointer"
+                        className="p-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] disabled:opacity-30 cursor-pointer"
                       >
                         <ArrowUp className="w-3.5 h-3.5" />
                       </button>
@@ -556,28 +564,28 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         onClick={() => handleMoveChip(idx, 'down')}
                         disabled={idx === chips.length - 1}
                         title="Move Down"
-                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 disabled:opacity-30 cursor-pointer"
+                        className="p-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] disabled:opacity-30 cursor-pointer"
                       >
                         <ArrowDown className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => handleToggleChip(c.id)}
-                        className="px-2.5 py-1 rounded-lg border border-stone-200 dark:border-stone-700 text-xs cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg border border-black/[0.08] dark:border-white/[0.1] text-xs cursor-pointer"
                       >
                         {c.enabled ? 'Disable' : 'Enable'}
                       </button>
                       <button
                         type="button"
                         onClick={() => handleEditChip(c)}
-                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 hover:border-[#E07A5F] cursor-pointer"
+                        className="p-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] hover:border-[#E8805A] cursor-pointer"
                       >
                         <Edit className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDeleteChip(c.id)}
-                        className="p-1.5 rounded-lg border border-stone-200 dark:border-stone-700 hover:text-red-500 cursor-pointer"
+                        className="p-1.5 rounded-lg border border-black/[0.08] dark:border-white/[0.1] hover:text-red-500 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -593,89 +601,89 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             <div className="max-w-2xl space-y-6">
               <div className="space-y-1">
                 <h2 className="font-serif-display text-xl font-medium">Site Text Settings</h2>
-                <p className="text-xs text-stone-500 dark:text-stone-400">
+                <p className="text-xs text-[#647087] dark:text-[#909BB3]">
                   Customize branding titles, tagline, hero heading, and greeting messages.
                 </p>
               </div>
 
-              <form onSubmit={handleSaveSettings} className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] p-6 space-y-4 shadow-sm">
+              <form onSubmit={handleSaveSettings} className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-6 space-y-4 shadow-sm">
                 <div>
-                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Site Name</label>
+                  <label className="block text-xs font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Site Name</label>
                   <input
                     type="text"
                     value={settings.siteName}
                     onChange={(e) => setSettings({ ...settings, siteName: e.target.value })}
                     required
-                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Tagline</label>
+                  <label className="block text-xs font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Tagline</label>
                   <input
                     type="text"
                     value={settings.tagline}
                     onChange={(e) => setSettings({ ...settings, tagline: e.target.value })}
                     required
-                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium mb-1 text-stone-600 dark:text-stone-300">Hero Heading</label>
+                  <label className="block text-xs font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Hero Heading</label>
                   <input
                     type="text"
                     value={settings.heroTitle}
                     onChange={(e) => setSettings({ ...settings, heroTitle: e.target.value })}
                     required
-                    className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                    className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                   />
                 </div>
 
-                <div className="pt-2 border-t border-stone-200 dark:border-stone-800 space-y-3">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-500">Greeting Message Patterns</h3>
+                <div className="pt-2 border-t border-black/[0.08] dark:border-white/[0.08] space-y-3">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[#647087] dark:text-[#909BB3]">Greeting Message Patterns</h3>
                   
                   <div>
-                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Morning (05:00 - 11:59)</label>
+                    <label className="block text-[11px] font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Morning (05:00 - 11:59)</label>
                     <input
                       type="text"
                       value={settings.greetings.morning}
                       onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, morning: e.target.value } })}
                       required
-                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                      className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Afternoon (12:00 - 16:59)</label>
+                    <label className="block text-[11px] font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Afternoon (12:00 - 16:59)</label>
                     <input
                       type="text"
                       value={settings.greetings.afternoon}
                       onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, afternoon: e.target.value } })}
                       required
-                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                      className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Evening (17:00 - 20:59)</label>
+                    <label className="block text-[11px] font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Evening (17:00 - 20:59)</label>
                     <input
                       type="text"
                       value={settings.greetings.evening}
                       onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, evening: e.target.value } })}
                       required
-                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                      className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                     />
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-medium mb-1 text-stone-600 dark:text-stone-300">Night (21:00 - 04:59)</label>
+                    <label className="block text-[11px] font-medium mb-1 text-[#4B5565] dark:text-[#CBD3E3]">Night (21:00 - 04:59)</label>
                     <input
                       type="text"
                       value={settings.greetings.night}
                       onChange={(e) => setSettings({ ...settings, greetings: { ...settings.greetings, night: e.target.value } })}
                       required
-                      className="w-full rounded-xl border border-stone-300 dark:border-stone-700 bg-stone-50 dark:bg-[#12100E] px-3 py-2 text-xs focus:outline-none focus:border-[#E07A5F]"
+                      className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-2 text-xs focus:outline-none focus:border-[#E8805A]"
                     />
                   </div>
                 </div>
@@ -683,7 +691,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                 <div className="pt-3">
                   <button
                     type="submit"
-                    className="rounded-xl bg-[#E07A5F] hover:bg-[#cf6a4f] text-white px-5 py-2.5 text-xs font-semibold cursor-pointer"
+                    className="marco-cta-gradient rounded-full text-white px-5 py-2.5 text-xs font-semibold cursor-pointer"
                   >
                     Save Site Settings
                   </button>
@@ -697,16 +705,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
             <div className="max-w-4xl space-y-6">
               <div className="space-y-1">
                 <h2 className="font-serif-display text-xl font-medium">User Accounts Management</h2>
-                <p className="text-xs text-stone-500 dark:text-stone-400">
+                <p className="text-xs text-[#647087] dark:text-[#909BB3]">
                   View all registered users, toggle admin privileges, or remove accounts.
                 </p>
               </div>
 
-              <div className="rounded-2xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#181512] overflow-hidden shadow-sm">
+              <div className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 overflow-hidden shadow-sm">
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
-                      <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500 font-medium">
+                      <tr className="border-b border-black/[0.08] dark:border-white/[0.08] text-[#647087] dark:text-[#909BB3] font-medium">
                         <th className="py-3 px-4">Name</th>
                         <th className="py-3 px-4">Email</th>
                         <th className="py-3 px-4">Role</th>
@@ -714,40 +722,40 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                         <th className="py-3 px-4 text-right">Actions</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-stone-100 dark:divide-stone-800/60">
+                    <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
                       {usersList.map((u) => {
                         const isMainAdmin = u.email === 'sonisujal591@gmail.com';
                         return (
-                          <tr key={u.email} className="hover:bg-stone-50 dark:hover:bg-stone-900/40">
+                          <tr key={u.email} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.03]">
                             <td className="py-3 px-4 font-medium">{u.name}</td>
-                            <td className="py-3 px-4 text-stone-500">{u.email}</td>
+                            <td className="py-3 px-4 text-[#647087] dark:text-[#909BB3]">{u.email}</td>
                             <td className="py-3 px-4">
-                              <span className={`px-2.5 py-1 rounded text-[10px] uppercase font-semibold ${u.role === 'admin' ? 'bg-[#E07A5F] text-white' : 'bg-stone-200 dark:bg-stone-800 text-stone-600 dark:text-stone-300'}`}>
+                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] uppercase font-semibold ${u.role === 'admin' ? 'bg-[#E8805A] text-white' : 'bg-black/[0.05] dark:bg-white/[0.08] text-[#647087] dark:text-[#909BB3]'}`}>
                                 {u.role}
                               </span>
                             </td>
-                            <td className="py-3 px-4 text-stone-500">{u.joinedDate || '2026-01-01'}</td>
+                            <td className="py-3 px-4 text-[#647087] dark:text-[#909BB3]">{u.joinedDate || '2026-01-01'}</td>
                             <td className="py-3 px-4 text-right space-x-2">
                               {!isMainAdmin && (
                                 <>
                                   <button
                                     type="button"
                                     onClick={() => handleToggleRole(u.email)}
-                                    className="px-2.5 py-1 rounded-lg border border-stone-300 dark:border-stone-700 hover:border-[#E07A5F] cursor-pointer"
+                                    className="px-2.5 py-1 rounded-full border border-black/[0.1] dark:border-white/[0.12] hover:border-[#E8805A] cursor-pointer"
                                   >
                                     Make {u.role === 'admin' ? 'User' : 'Admin'}
                                   </button>
                                   <button
                                     type="button"
                                     onClick={() => handleDeleteUser(u.email)}
-                                    className="px-2.5 py-1 rounded-lg border border-red-500/40 text-red-600 hover:bg-red-500/10 cursor-pointer"
+                                    className="px-2.5 py-1 rounded-full border border-red-500/40 text-red-500 hover:bg-red-500/10 cursor-pointer"
                                   >
                                     Delete
                                   </button>
                                 </>
                               )}
                               {isMainAdmin && (
-                                <span className="text-[11px] text-stone-400 italic">Primary Admin (Locked)</span>
+                                <span className="text-[11px] text-[#647087] dark:text-[#909BB3] italic">Primary Admin (Locked)</span>
                               )}
                             </td>
                           </tr>
@@ -761,6 +769,53 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           )}
         </main>
       </div>
+
+      {/* Modal Alert Dialog */}
+      {modalAlert && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-[24px] border border-black/[0.08] dark:border-white/[0.12] bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-semibold">Notice</h3>
+            <p className="text-xs text-[#647087] dark:text-[#909BB3]">{modalAlert}</p>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setModalAlert(null)}
+                className="marco-cta-gradient rounded-full px-5 py-2 text-xs font-semibold text-white cursor-pointer"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Confirm Delete User */}
+      {confirmDeleteEmail && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-[24px] border border-black/[0.08] dark:border-white/[0.12] bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4">
+            <h3 className="text-sm font-semibold">Delete User</h3>
+            <p className="text-xs text-[#647087] dark:text-[#909BB3]">
+              Are you sure you want to delete user <span className="font-medium text-[#11131C] dark:text-[#F5F6FA]">{confirmDeleteEmail}</span>?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteEmail(null)}
+                className="rounded-full border border-black/[0.1] dark:border-white/[0.12] px-4 py-2 text-xs font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={confirmDeleteUser}
+                className="rounded-full bg-red-600 hover:bg-red-500 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
