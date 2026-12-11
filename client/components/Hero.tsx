@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { PLANS, type BillingCycle } from '../../shared/plans';
 import type { LlmProviderId, UserPublic } from '../../shared/types';
+import { Logo } from './Logo';
 import { MarcoLogo } from './MarcoLogo';
 import { ProviderLogo } from './ProviderLogo';
 
@@ -105,15 +106,9 @@ export const Hero: React.FC<HeroProps> = ({
           <button
             type="button"
             onClick={() => scrollToSection('hero-top')}
-            className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E8805A] rounded-lg"
+            className="inline-flex items-center whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#FF7A4D] rounded-lg"
           >
-            <MarcoLogo variant="compact" size={30} />
-            <span className="font-serif-display text-lg font-semibold tracking-tight text-[#F5F6FA]">
-              MARCO{' '}
-              <span className="bg-gradient-to-r from-[#F4BE88] via-[#E8805A] to-[#38BDF8] bg-clip-text text-transparent">
-                AI
-              </span>
-            </span>
+            <Logo variant="full" height={36} className="h-[28px] sm:h-[36px] w-auto" />
           </button>
 
           <nav
@@ -303,7 +298,7 @@ export const Hero: React.FC<HeroProps> = ({
 
             <h1 className="marco-stagger-fade max-w-4xl text-[40px] sm:text-6xl lg:text-[72px] font-bold tracking-[-0.03em] leading-[1.03] text-[#F5F6FA] text-balance">
               Meet MARCO AI.
-              <span className="block mt-1 bg-gradient-to-r from-[#F4BE88] via-[#E8805A] to-[#38BDF8] bg-clip-text text-transparent">
+              <span className="block mt-1 bg-gradient-to-r from-[#FF7A4D] to-[#6CC8F5] bg-clip-text text-transparent">
                 Intelligence Beyond Limits.
               </span>
             </h1>
@@ -1177,9 +1172,9 @@ export const Hero: React.FC<HeroProps> = ({
           </div>
 
           <div className="pt-6 border-t border-white/[0.07] flex flex-col sm:flex-row items-center justify-between gap-4 text-[11px] text-[#7E89A3]">
-            <div className="flex items-center gap-2.5">
-              <MarcoLogo variant="compact" size={18} />
-              <span>MARCO AI — Multi-Model Intelligence Studio</span>
+            <div className="flex items-center gap-3">
+              <Logo variant="full" height={28} />
+              <span className="hidden sm:inline">— Multi-Model Intelligence Studio</span>
             </div>
             <span>Created &amp; developed by Sujal Soni</span>
           </div>
