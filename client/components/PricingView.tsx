@@ -22,10 +22,10 @@ import type {
   UserPublic,
 } from '../../shared/types';
 import {
-  cancelLocalProPlan,
-  listLocalTransactions,
-  recordLocalProUpgrade,
-} from '../services/localDb';
+  cancelServerBillingPlan,
+  listServerTransactions,
+  upgradeServerBillingPlan,
+} from '../services/api';
 import { MarcoLogo } from './MarcoLogo';
 
 interface PricingViewProps {
@@ -99,15 +99,14 @@ export const PricingView: React.FC<PricingViewProps> = ({
           ? bankName
           : walletProvider;
 
-      const res = await recordLocalProUpgrade({
-        userId: currentUser.id,
+      const res = await upgradeServerBillingPlan({
         billingCycle,
         paymentMethod,
         paymentDetailsMasked: masked,
       });
       setShowCheckoutModal(false);
       setSuccessMessage(
-        `Local workspace Pro plan activated via ${paymentMethod.toUpperCase()} (Receipt: ${
+        `MARCO Pro plan activated via ${paymentMethod.toUpperCase()} (Receipt: ${
           res.transaction.receiptNumber || 'MARCO-RCPT'
         }).`
       );
@@ -125,8 +124,8 @@ export const PricingView: React.FC<PricingViewProps> = ({
     setError(null);
     setBusyAction('cancel');
     try {
-      await cancelLocalProPlan(currentUser.id);
-      setSuccessMessage('Subscription canceled on this workspace.');
+      await cancelServerBillingPlan();
+      setSuccessMessage('Subscription canceled for your account.');
       onRefreshBilling?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to cancel subscription.');
@@ -138,11 +137,11 @@ export const PricingView: React.FC<PricingViewProps> = ({
   const loadTransactions = async () => {
     if (!currentUser) return;
     try {
-      const list = await listLocalTransactions(currentUser.id);
-      setTransactions(list);
+      const res = await listServerTransactions();
+      setTransactions(res.transactions);
       setShowTransactionsModal(true);
-    } catch {
-      setError('Unable to load transactions.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load transactions.');
     }
   };
 
@@ -815,7 +814,7 @@ export const PricingView: React.FC<PricingViewProps> = ({
                 disabled={busyAction === 'pay'}
                 className="w-full rounded-full marco-cta-gradient text-white px-4 py-2.5 text-xs font-semibold shadow-sm cursor-pointer disabled:opacity-60"
               >
-                {busyAction === 'pay' ? 'Processing...' : `Activate Local Pro ($${(checkoutAmountCents / 100).toFixed(2)})`}
+                {busyAction === 'pay' ? 'Processing...' : `Activate Pro Plan ($${(checkoutAmountCents / 100).toFixed(2)})`}
               </button>
             </form>
           </div>

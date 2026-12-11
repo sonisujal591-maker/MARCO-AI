@@ -14,26 +14,36 @@ export function mergeProvidersWithLocalKeys(
   const baseList: ProviderSummary[] =
     envProviders.length > 0
       ? envProviders
-      : (['groq', 'openai', 'anthropic', 'gemini'] as LlmProviderId[]).map((id) => ({
+      : (['openrouter', 'groq', 'openai', 'anthropic', 'gemini'] as LlmProviderId[]).map((id) => ({
           id,
           name:
-            id === 'groq'
+            id === 'openrouter'
+              ? 'MARCO Studio Models'
+              : id === 'groq'
               ? 'Groq'
               : id === 'openai'
               ? 'OpenAI'
               : id === 'anthropic'
               ? 'Anthropic'
               : 'Google Gemini',
-          shortName: id === 'anthropic' ? 'Claude' : id === 'gemini' ? 'Gemini' : id.toUpperCase(),
+          shortName:
+            id === 'openrouter'
+              ? 'MARCO AI'
+              : id === 'anthropic'
+              ? 'Claude'
+              : id === 'gemini'
+              ? 'Gemini'
+              : id.toUpperCase(),
           connected: false,
           source: 'none',
           lastSyncedAt: null,
-          statusMessage: 'Add API key in Settings',
+          statusMessage: id === 'openrouter' ? 'Server AI gateway' : 'Not configured',
           models: [],
           hiddenModels: [],
         }));
 
   return baseList.map((prov) => {
+    if (prov.id === 'openrouter') return prov;
     const localEntry = localEntries[prov.id];
     if (localEntry?.providerSummary) {
       return {

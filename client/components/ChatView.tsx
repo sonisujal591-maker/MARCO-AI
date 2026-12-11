@@ -11,6 +11,7 @@ import {
   FileSpreadsheet,
   FileText,
   Globe,
+  Home,
   Image as ImageIcon,
   LogIn,
   MapPin,
@@ -43,6 +44,7 @@ import { MAX_FILE_SIZE_BYTES } from '../../shared/schemas';
 import type {
   ArtifactPayload,
   BillingStatusResponse,
+  CentralAiPublicConfig,
   ChatMessage,
   Conversation,
   GuestConfig,
@@ -79,6 +81,7 @@ interface ChatViewProps {
   currentUser: UserPublic | null;
   billing: BillingStatusResponse | null;
   guestConfig: GuestConfig;
+  centralAi?: CentralAiPublicConfig | null;
   localKeys: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>;
   conversation: Conversation;
   providers: ProviderSummary[];
@@ -86,12 +89,14 @@ interface ChatViewProps {
   settings: MarcoSettings;
   activeProject: Project | null;
   draftInsertText: string | null;
+  focusComposerSignal?: number;
   onConsumeDraftInsert: () => void;
   onUpdateConversation: (conv: Conversation) => void;
   onModelChange: (providerId: LlmProviderId, modelId: string) => void;
   onSyncModels: () => Promise<void>;
   onRefreshBilling: () => void;
   onReturnHome: () => void;
+  onOpenHero?: () => void;
   onOpenPricing: () => void;
   onOpenSettings: () => void;
   onOpenSignIn: () => void;
@@ -130,6 +135,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   currentUser,
   billing,
   guestConfig,
+  centralAi,
   localKeys,
   conversation,
   providers,
@@ -137,12 +143,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   settings,
   activeProject,
   draftInsertText,
+  focusComposerSignal = 0,
   onConsumeDraftInsert,
   onUpdateConversation,
   onModelChange,
   onSyncModels,
   onRefreshBilling,
   onReturnHome,
+  onOpenHero,
   onOpenPricing,
   onOpenSettings,
   onOpenSignIn,
@@ -162,7 +170,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [compareTarget, setCompareTarget] = useState<{
     providerId: LlmProviderId;
     modelId: string;
-  }>({ providerId: 'openai', modelId: 'gpt-4o-mini' });
+  }>({ providerId: 'openrouter', modelId: 'anthropic/claude-haiku-5.5' });
   const [webSearchActive, setWebSearchActive] = useState(false);
   const [imageModeActive, setImageModeActive] = useState(false);
   const [showSystemPromptBar, setShowSystemPromptBar] = useState(false);
@@ -200,7 +208,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const hasImageKey = keys.some((k) => (k.id === 'openai' || k.id === 'gemini') && k.connected);
   const hasWeatherKey = keys.some((k) => k.id === 'openweather' && k.connected);
   const hasPlacesKey = keys.some((k) => k.id === 'google_places' && k.connected);
-  const anyConnectedProvider = providers.some((p) => p.connected && p.models.length > 0);
+  const isCentralReady = Boolean(
+    centralAi?.configured && centralAi.models.some((m) => m.enabled)
+  );
+  const anyConnectedProvider =
+    isCentralReady || providers.some((p) => p.connected && p.models.length > 0);
+  const activeCentralSlot = centralAi?.models.find((m) => m.id === conversation.modelId);
 
   // Sync draft prompt insertion from Prompt Library
   useEffect(() => {
@@ -211,13 +224,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [draftInsertText, onConsumeDraftInsert]);
 
+  // Focus composer smoothly when navigating from Hero -> Chat
+  useEffect(() => {
+    if (focusComposerSignal > 0) {
+      const id = window.requestAnimationFrame(() => {
+        textareaRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(id);
+    }
+  }, [focusComposerSignal]);
+
   useEffect(() => {
     setSystemPromptDraft(conversation.systemPrompt || '');
   }, [conversation.id, conversation.systemPrompt]);
 
   // Pick a second connected model automatically for Compare Mode
   useEffect(() => {
-    const allModels = providers.flatMap((p) => (p.connected ? p.models.filter(isChatCapableModel) : []));
+    const centralCandidates = isCentralReady
+      ? (centralAi?.models.filter((m) => m.enabled) || []).map((slot) => ({
+          providerId: 'openrouter' as LlmProviderId,
+          id: slot.id,
+        }))
+      : [];
+    const providerModels = providers
+      .filter((p) => p.id !== 'openrouter' && p.connected)
+      .flatMap((p) => p.models.filter(isChatCapableModel))
+      .map((m) => ({ providerId: m.providerId, id: m.id }));
+    const allModels = [...centralCandidates, ...providerModels];
     const alternate =
       allModels.find(
         (m) => m.providerId !== conversation.providerId || m.id !== conversation.modelId
@@ -225,7 +258,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (alternate) {
       setCompareTarget({ providerId: alternate.providerId, modelId: alternate.id });
     }
-  }, [providers, conversation.providerId, conversation.modelId]);
+  }, [centralAi, isCentralReady, providers, conversation.providerId, conversation.modelId]);
 
   // Auto-switch away from non-chat-capable models
   useEffect(() => {
@@ -614,8 +647,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
 
     const activeProvObj = providers.find((p) => p.id === activeProviderId);
-    if (!activeProvObj?.connected && !localKeys[activeProviderId]?.apiKey) {
-      setErrorBanner('Add your API key in Settings to chat');
+    const canRouteCentral = isCentralReady && activeProviderId === 'openrouter';
+    if (!canRouteCentral && !activeProvObj?.connected && !localKeys[activeProviderId]?.apiKey) {
+      setErrorBanner(
+        'Server AI gateway is not configured yet. Please contact the administrator to configure OPENROUTER_API_KEY.'
+      );
       return;
     }
 
@@ -1094,8 +1130,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <button
                 type="button"
                 onClick={onReturnHome}
-                title="MARCO AI Home"
-                aria-label="MARCO AI Home"
+                title="MARCO AI New / Blank Chat"
+                aria-label="MARCO AI Blank Chat"
                 className="inline-flex items-center rounded-full hover:opacity-90 transition-opacity cursor-pointer shrink-0"
               >
                 <MarcoLogo
@@ -1105,8 +1141,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 />
               </button>
 
+              {onOpenHero && (
+                <button
+                  type="button"
+                  onClick={onOpenHero}
+                  title="Back to Home"
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-[#A3AFC7] hover:border-[#E8805A]/55 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Home className="w-3.5 h-3.5 text-[#E8805A]" />
+                  <span className="hidden sm:inline">Home</span>
+                </button>
+              )}
+
               <ModelDropdown
                 providers={providers}
+                centralAi={centralAi}
                 selectedProviderId={conversation.providerId}
                 selectedModelId={conversation.modelId}
                 showHiddenModels={settings.showHiddenModels}
@@ -1120,6 +1169,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 <div className="hidden md:block">
                   <ModelDropdown
                     providers={providers}
+                    centralAi={centralAi}
                     selectedProviderId={compareTarget.providerId}
                     selectedModelId={compareTarget.modelId}
                     showHiddenModels={settings.showHiddenModels}
@@ -1243,6 +1293,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <div className="md:hidden px-4 pt-1 flex justify-center">
             <ModelDropdown
               providers={providers}
+              centralAi={centralAi}
               selectedProviderId={compareTarget.providerId}
               selectedModelId={compareTarget.modelId}
               showHiddenModels={settings.showHiddenModels}
@@ -1252,24 +1303,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
               compact
               labelPrefix="Model B"
             />
-          </div>
-        )}
-
-        {/* Slim Local-First Notice Strip */}
-        {isGuest && (
-          <div className="px-3 sm:px-6 pt-1">
-            <div className="max-w-3xl mx-auto rounded-full border border-slate-200/80 dark:border-white/[0.07] bg-white/60 dark:bg-white/[0.025] backdrop-blur-md px-4 py-1 flex items-center justify-between gap-3 text-[11px] text-slate-600 dark:text-[#909BB3]">
-              <span className="truncate">
-                Your chats are saved on this device only.
-              </span>
-              <button
-                type="button"
-                onClick={onOpenSignIn}
-                className="font-semibold text-[#E8805A] hover:underline cursor-pointer whitespace-nowrap shrink-0"
-              >
-                Profiles →
-              </button>
-            </div>
           </div>
         )}
 
@@ -1395,18 +1428,35 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 </button>
               </div>
 
-              {!anyConnectedProvider && (
-                <div className="w-full max-w-3xl rounded-2xl border border-slate-200/85 dark:border-white/[0.08] bg-white/75 dark:bg-[#0D0F16]/80 backdrop-blur-md px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700 dark:text-[#909BB3]">
-                  <span>Add your API key in Settings to chat (stored encrypted on this device).</span>
-                  <button
-                    type="button"
-                    onClick={onOpenSettings}
-                    className="rounded-full marco-cta-gradient px-3.5 py-1 font-medium text-white cursor-pointer"
-                  >
-                    {strings.openSettings}
-                  </button>
+              {isCentralReady ? (
+                <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-3.5 py-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+                  <span>
+                    24/7 Gateway Active ·{' '}
+                    <strong className="font-semibold">
+                      {activeCentralSlot
+                        ? `${activeCentralSlot.providerTag} · ${activeCentralSlot.label}`
+                        : conversation.modelId}
+                    </strong>
+                  </span>
                 </div>
-              )}
+              ) : !anyConnectedProvider ? (
+                <div className="w-full max-w-3xl rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] backdrop-blur-md px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+                  <span>
+                    Server AI gateway key is not configured yet. Ask the administrator to set{' '}
+                    <code className="font-mono-code">OPENROUTER_API_KEY</code> on the server.
+                  </span>
+                  {currentUser?.role === 'admin' && (
+                    <button
+                      type="button"
+                      onClick={onSyncModels}
+                      className="rounded-full marco-cta-gradient px-3.5 py-1 font-medium text-white cursor-pointer"
+                    >
+                      Refresh Status
+                    </button>
+                  )}
+                </div>
+              ) : null}
 
               {/* 3-Column Bento Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 w-full text-left pt-1">

@@ -6,6 +6,19 @@ export const ProviderLogo: React.FC<{ providerId: LlmProviderId; className?: str
   className = 'w-4 h-4',
 }) => {
   switch (providerId) {
+    case 'openrouter':
+      return (
+        <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5" stroke="currentColor" strokeWidth="1.8" />
+          <path
+            d="M7.5 14.5C9.5 10.5 14.5 9.5 17 9.5M14.5 7l2.5 2.5L14.5 12"
+            stroke="#E8805A"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
     case 'groq':
       return (
         <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">

@@ -1,0 +1,543 @@
+import crypto from 'node:crypto';
+import { Router, type Response } from 'express';
+import { z } from 'zod';
+import { getPlanAmountCents } from '../shared/plans';
+import {
+  adminCentralAiConfigSchema,
+  conversationSaveSchema,
+  projectSaveSchema,
+  promptSaveSchema,
+  settingsSchema,
+} from '../shared/schemas';
+import type {
+  Conversation,
+  MarcoSettings,
+  PaymentTransactionRecord,
+  Project,
+  PromptTemplate,
+} from '../shared/types';
+import {
+  type AuthenticatedRequest,
+  getUserBillingStatus,
+  recordAudit,
+  requireAuth,
+} from './auth';
+import {
+  getCentralAiAdminConfig,
+  saveCentralAiAdminConfig,
+  testCentralGatewayModels,
+} from './centralAiService';
+import { getMarcoDb } from './db';
+
+const upgradePlanSchema = z.object({
+  billingCycle: z.enum(['monthly', 'yearly']).default('monthly'),
+  paymentMethod: z.enum(['card', 'upi', 'netbanking', 'wallet', 'stripe_checkout']).default('card'),
+  paymentDetailsMasked: z.string().trim().max(120).optional(),
+});
+
+export function createWorkspaceRouter(): Router {
+  const router = Router();
+
+  /* --------------------------- Conversations ------------------------------- */
+
+  router.get('/conversations', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const rows = db
+      .prepare(
+        `SELECT id, title, pinned, project_id, system_prompt, provider_id, model_id, share_id, messages_json, created_at, updated_at
+         FROM conversations
+         WHERE user_id = ?
+         ORDER BY pinned DESC, updated_at DESC`
+      )
+      .all(req.authUser!.id) as Array<{
+      id: string;
+      title: string;
+      pinned: number;
+      project_id: string | null;
+      system_prompt: string | null;
+      provider_id: Conversation['providerId'];
+      model_id: string;
+      share_id: string | null;
+      messages_json: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const conversations: Conversation[] = rows.map((r) => ({
+      id: r.id,
+      title: r.title,
+      pinned: Boolean(r.pinned),
+      projectId: r.project_id,
+      systemPrompt: r.system_prompt || undefined,
+      providerId: r.provider_id,
+      modelId: r.model_id,
+      shareId: r.share_id,
+      messages: JSON.parse(r.messages_json) as Conversation['messages'],
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+    return res.json({ conversations });
+  });
+
+  router.put('/conversations/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = conversationSaveSchema.safeParse({
+      ...req.body,
+      id: req.params.id,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid conversation payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const db = getMarcoDb();
+    const userId = req.authUser!.id;
+    const existing = db
+      .prepare('SELECT user_id FROM conversations WHERE id = ?')
+      .get(parsed.data.id) as { user_id: string } | undefined;
+
+    if (existing && existing.user_id !== userId) {
+      return res.status(403).json({ error: 'Access denied.', code: 'FORBIDDEN' });
+    }
+
+    const conv = parsed.data;
+    db.prepare(
+      `INSERT INTO conversations (
+        id, user_id, title, pinned, project_id, system_prompt, provider_id, model_id, share_id, messages_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        pinned = excluded.pinned,
+        project_id = excluded.project_id,
+        system_prompt = excluded.system_prompt,
+        provider_id = excluded.provider_id,
+        model_id = excluded.model_id,
+        share_id = excluded.share_id,
+        messages_json = excluded.messages_json,
+        updated_at = excluded.updated_at`
+    ).run(
+      conv.id,
+      userId,
+      conv.title,
+      conv.pinned ? 1 : 0,
+      conv.projectId || null,
+      conv.systemPrompt || null,
+      conv.providerId,
+      conv.modelId,
+      conv.shareId || null,
+      JSON.stringify(conv.messages),
+      conv.createdAt,
+      conv.updatedAt
+    );
+
+    return res.json({ ok: true });
+  });
+
+  router.delete('/conversations/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    db.prepare('DELETE FROM conversations WHERE id = ? AND user_id = ?').run(
+      req.params.id,
+      req.authUser!.id
+    );
+    return res.json({ ok: true });
+  });
+
+  /* ------------------------------ Projects --------------------------------- */
+
+  router.get('/projects', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const rows = db
+      .prepare(
+        `SELECT id, name, custom_instruction, files_json, created_at, updated_at
+         FROM projects
+         WHERE user_id = ?
+         ORDER BY updated_at DESC`
+      )
+      .all(req.authUser!.id) as Array<{
+      id: string;
+      name: string;
+      custom_instruction: string;
+      files_json: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+    const projects: Project[] = rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      customInstruction: r.custom_instruction,
+      files: JSON.parse(r.files_json) as Project['files'],
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+    return res.json({ projects });
+  });
+
+  router.put('/projects/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = projectSaveSchema.safeParse({
+      ...req.body,
+      id: req.params.id,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid project payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const db = getMarcoDb();
+    const userId = req.authUser!.id;
+    const existing = db
+      .prepare('SELECT user_id FROM projects WHERE id = ?')
+      .get(parsed.data.id) as { user_id: string } | undefined;
+
+    if (existing && existing.user_id !== userId) {
+      return res.status(403).json({ error: 'Access denied.', code: 'FORBIDDEN' });
+    }
+
+    const proj = parsed.data;
+    db.prepare(
+      `INSERT INTO projects (
+        id, user_id, name, custom_instruction, files_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        custom_instruction = excluded.custom_instruction,
+        files_json = excluded.files_json,
+        updated_at = excluded.updated_at`
+    ).run(
+      proj.id,
+      userId,
+      proj.name,
+      proj.customInstruction,
+      JSON.stringify(proj.files),
+      proj.createdAt,
+      proj.updatedAt
+    );
+
+    return res.json({ ok: true });
+  });
+
+  router.delete('/projects/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    db.prepare('DELETE FROM projects WHERE id = ? AND user_id = ?').run(
+      req.params.id,
+      req.authUser!.id
+    );
+    return res.json({ ok: true });
+  });
+
+  /* ------------------------------ Prompts ---------------------------------- */
+
+  router.get('/prompts', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const rows = db
+      .prepare(
+        `SELECT id, title, tag, content, created_at
+         FROM prompts
+         WHERE user_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(req.authUser!.id) as Array<{
+      id: string;
+      title: string;
+      tag: string;
+      content: string;
+      created_at: string;
+    }>;
+
+    const prompts: PromptTemplate[] = rows.map((r) => ({
+      id: r.id,
+      title: r.title,
+      tag: r.tag,
+      content: r.content,
+      createdAt: r.created_at,
+    }));
+    return res.json({ prompts });
+  });
+
+  router.put('/prompts/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = promptSaveSchema.safeParse({
+      ...req.body,
+      id: req.params.id,
+    });
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid prompt payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const db = getMarcoDb();
+    const userId = req.authUser!.id;
+    const existing = db
+      .prepare('SELECT user_id FROM prompts WHERE id = ?')
+      .get(parsed.data.id) as { user_id: string } | undefined;
+
+    if (existing && existing.user_id !== userId) {
+      return res.status(403).json({ error: 'Access denied.', code: 'FORBIDDEN' });
+    }
+
+    const item = parsed.data;
+    db.prepare(
+      `INSERT INTO prompts (id, user_id, title, tag, content, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title = excluded.title,
+         tag = excluded.tag,
+         content = excluded.content`
+    ).run(item.id, userId, item.title, item.tag, item.content, item.createdAt);
+
+    return res.json({ ok: true });
+  });
+
+  router.delete('/prompts/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    db.prepare('DELETE FROM prompts WHERE id = ? AND user_id = ?').run(
+      req.params.id,
+      req.authUser!.id
+    );
+    return res.json({ ok: true });
+  });
+
+  /* --------------------------- User Settings ------------------------------- */
+
+  router.get('/user/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const row = db
+      .prepare('SELECT settings_json FROM user_settings WHERE user_id = ?')
+      .get(req.authUser!.id) as { settings_json: string } | undefined;
+
+    if (!row) {
+      return res.json({ settings: null });
+    }
+    try {
+      return res.json({ settings: JSON.parse(row.settings_json) as MarcoSettings });
+    } catch {
+      return res.json({ settings: null });
+    }
+  });
+
+  router.put('/user/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = settingsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid settings payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const db = getMarcoDb();
+    db.prepare(
+      `INSERT INTO user_settings (user_id, settings_json) VALUES (?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET settings_json = excluded.settings_json`
+    ).run(req.authUser!.id, JSON.stringify(parsed.data));
+
+    return res.json({ ok: true, settings: parsed.data });
+  });
+
+  /* ------------------------------- Billing --------------------------------- */
+
+  router.get('/billing/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    return res.json({ billing: getUserBillingStatus(req.authUser!.id) });
+  });
+
+  router.get('/billing/transactions', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const rows = db
+      .prepare(
+        `SELECT id, user_id, order_id, plan, billing_cycle, amount_cents, currency, gateway,
+                payment_method, payment_details_masked, status, receipt_number, failure_reason,
+                created_at, completed_at
+         FROM payment_transactions
+         WHERE user_id = ?
+         ORDER BY created_at DESC`
+      )
+      .all(req.authUser!.id) as Array<{
+      id: string;
+      user_id: string;
+      order_id: string;
+      plan: 'free' | 'pro';
+      billing_cycle: 'monthly' | 'yearly';
+      amount_cents: number;
+      currency: string;
+      gateway: 'stripe' | 'marco_pay';
+      payment_method: PaymentTransactionRecord['paymentMethod'];
+      payment_details_masked: string | null;
+      status: PaymentTransactionRecord['status'];
+      receipt_number: string | null;
+      failure_reason: string | null;
+      created_at: string;
+      completed_at: string | null;
+    }>;
+
+    const transactions: PaymentTransactionRecord[] = rows.map((r) => ({
+      id: r.id,
+      userId: r.user_id,
+      orderId: r.order_id,
+      plan: r.plan,
+      billingCycle: r.billing_cycle,
+      amountCents: r.amount_cents,
+      currency: r.currency,
+      gateway: r.gateway,
+      paymentMethod: r.payment_method,
+      paymentDetailsMasked: r.payment_details_masked,
+      status: r.status,
+      receiptNumber: r.receipt_number,
+      failureReason: r.failure_reason,
+      createdAt: r.created_at,
+      completedAt: r.completed_at,
+    }));
+
+    return res.json({ transactions });
+  });
+
+  router.post('/billing/upgrade', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = upgradePlanSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid billing upgrade request.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const db = getMarcoDb();
+    const userId = req.authUser!.id;
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const days = parsed.data.billingCycle === 'yearly' ? 365 : 30;
+    const periodEnd = new Date(now.getTime() + days * 24 * 60 * 60 * 1000).toISOString();
+    const amountCents = getPlanAmountCents('pro', parsed.data.billingCycle);
+    const txnId = `txn-${crypto.randomUUID()}`;
+    const orderId = `ORD-${Date.now().toString(36).toUpperCase()}`;
+    const receiptNumber = `MARCO-${Math.floor(100000 + Math.random() * 900000)}`;
+
+    const tx = db.transaction(() => {
+      db.prepare(
+        `INSERT INTO subscriptions (user_id, plan, status, current_period_end, manual_grant_reason, updated_at)
+         VALUES (?, 'pro', 'active', ?, 'Workspace Checkout', ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           plan = 'pro',
+           status = 'active',
+           current_period_end = excluded.current_period_end,
+           manual_grant_reason = excluded.manual_grant_reason,
+           updated_at = excluded.updated_at`
+      ).run(userId, periodEnd, nowIso);
+
+      db.prepare(
+        `INSERT INTO payment_transactions (
+          id, user_id, order_id, plan, billing_cycle, amount_cents, currency, gateway,
+          payment_method, payment_details_masked, status, receipt_number, failure_reason, created_at, completed_at
+        ) VALUES (?, ?, ?, 'pro', ?, ?, 'USD', 'marco_pay', ?, ?, 'succeeded', ?, NULL, ?, ?)`
+      ).run(
+        txnId,
+        userId,
+        orderId,
+        parsed.data.billingCycle,
+        amountCents,
+        parsed.data.paymentMethod,
+        parsed.data.paymentDetailsMasked || 'Sandbox',
+        receiptNumber,
+        nowIso,
+        nowIso
+      );
+    });
+
+    tx();
+    recordAudit({
+      actorUserId: userId,
+      actorEmail: req.authUser!.email,
+      action: 'billing_upgrade_pro',
+      targetEmail: req.authUser!.email,
+      details: `Upgraded to Pro (${parsed.data.billingCycle}) via ${parsed.data.paymentMethod}.`,
+    });
+
+    return res.json({
+      ok: true,
+      billing: getUserBillingStatus(userId),
+      transaction: {
+        id: txnId,
+        userId,
+        orderId,
+        plan: 'pro',
+        billingCycle: parsed.data.billingCycle,
+        amountCents,
+        currency: 'USD',
+        gateway: 'marco_pay',
+        paymentMethod: parsed.data.paymentMethod,
+        paymentDetailsMasked: parsed.data.paymentDetailsMasked || 'Sandbox',
+        status: 'succeeded',
+        receiptNumber,
+        failureReason: null,
+        createdAt: nowIso,
+        completedAt: nowIso,
+      } satisfies PaymentTransactionRecord,
+    });
+  });
+
+  router.post('/billing/cancel', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const userId = req.authUser!.id;
+    const nowIso = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO subscriptions (user_id, plan, status, current_period_end, manual_grant_reason, updated_at)
+       VALUES (?, 'free', 'canceled', NULL, NULL, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         plan = 'free',
+         status = 'canceled',
+         current_period_end = NULL,
+         manual_grant_reason = NULL,
+         updated_at = excluded.updated_at`
+    ).run(userId, nowIso);
+
+    return res.json({ ok: true, billing: getUserBillingStatus(userId) });
+  });
+
+  /* --------------------- Admin Centralized AI Configuration ---------------- */
+
+  router.get('/admin/ai-config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser!.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+    }
+    return res.json({ config: getCentralAiAdminConfig() });
+  });
+
+  router.put('/admin/ai-config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser!.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+    }
+    const parsed = adminCentralAiConfigSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid AI model configuration.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const updated = saveCentralAiAdminConfig(parsed.data);
+    recordAudit({
+      actorUserId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      action: 'admin_update_central_ai_config',
+      details: `Updated 4 centralized models (default: ${updated.defaultModelId}).`,
+    });
+    return res.json({ ok: true, config: updated });
+  });
+
+  router.post(
+    '/admin/ai-config/test',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (req.authUser!.role !== 'admin') {
+        return res
+          .status(403)
+          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+      }
+      const report = await testCentralGatewayModels();
+      return res.json(report);
+    }
+  );
+
+  return router;
+}

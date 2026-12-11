@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import type { PromptTemplate } from '../../shared/types';
+import { deleteServerPrompt, saveServerPrompt } from '../services/api';
 import { deleteLocalPrompt, saveLocalPrompt } from '../services/localDb';
 
 interface PromptLibraryModalProps {
@@ -33,6 +34,9 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
       createdAt: new Date().toISOString(),
     };
     const saved = await saveLocalPrompt(userId, item);
+    if (userId !== 'guest') {
+      await saveServerPrompt(saved).catch(() => undefined);
+    }
     onPromptsChange([saved, ...prompts]);
     setTitle('');
     setContent('');
@@ -40,19 +44,22 @@ export const PromptLibraryModal: React.FC<PromptLibraryModalProps> = ({
 
   const handleDelete = async (id: string) => {
     await deleteLocalPrompt(id);
+    if (userId !== 'guest') {
+      await deleteServerPrompt(id).catch(() => undefined);
+    }
     onPromptsChange(prompts.filter((p) => p.id !== id));
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm">
-      <div className="w-full max-w-2xl rounded-[22px] border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-marco-fade">
+      <div className="w-full max-w-2xl rounded-[22px] border border-slate-200 dark:border-white/10 bg-white dark:bg-[#090B11] shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-marco-fade">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between">
           <div>
             <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-[#F5F6FA]">
               Prompt Library
             </h2>
             <p className="text-xs text-slate-500 dark:text-[#909BB3]">
-              Save, tag, and reuse your best MARCO AI prompts in one click (saved on this device).
+              Save, tag, and reuse your best MARCO AI prompts in one click (synced to your account).
             </p>
           </div>
           <button

@@ -1,7 +1,9 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isChatCapableModel } from '../shared/modelClassifier';
 import type {
+  AuthProvidersStatus,
   BillingStatusResponse,
+  CentralAiPublicConfig,
   Conversation,
   GuestConfig,
   IntegrationKeyId,
@@ -13,9 +15,26 @@ import type {
   ProviderSummary,
   UserPublic,
 } from '../shared/types';
+import { AuthView } from './components/AuthView';
 import { ChatView } from './components/ChatView';
+import { Hero } from './components/Hero';
 import { Sidebar } from './components/Sidebar';
-import { fetchEnvModels } from './services/api';
+import {
+  deleteServerConversation,
+  fetchAuthStatus,
+  fetchEnvModels,
+  fetchServerBillingStatus,
+  fetchServerSettings,
+  listServerConversations,
+  listServerProjects,
+  listServerPrompts,
+  logoutAccount,
+  saveServerConversation,
+  saveServerProject,
+  saveServerPrompt,
+  saveServerSettings,
+  setSessionExpiredHandler,
+} from './services/api';
 import {
   buildMergedKeyStatuses,
   mergeProvidersWithLocalKeys,
@@ -23,9 +42,6 @@ import {
 import {
   type DecryptedIntegrationEntry,
   deleteLocalConversation,
-  getActiveLocalAccount,
-  getLocalBillingStatus,
-  incrementLocalDailyUsage,
   listLocalConversations,
   listLocalProjects,
   listLocalPrompts,
@@ -34,8 +50,9 @@ import {
   migrateLegacyLocalStorage,
   requestPersistentStorage,
   saveLocalConversation,
+  saveLocalProject,
+  saveLocalPrompt,
   saveLocalSettings,
-  signOutLocalAccount,
 } from './services/localDb';
 
 const GamesView = lazy(() =>
@@ -52,9 +69,6 @@ const BillingSuccessView = lazy(() =>
 );
 const AdminPanelView = lazy(() =>
   import('./components/AdminPanelView').then((m) => ({ default: m.AdminPanelView }))
-);
-const LoginView = lazy(() =>
-  import('./components/LoginView').then((m) => ({ default: m.LoginView }))
 );
 const SharedView = lazy(() =>
   import('./components/SharedView').then((m) => ({ default: m.SharedView }))
@@ -74,14 +88,24 @@ const DEFAULT_GUEST_CONFIG: GuestConfig = {
   maxUploadBytes: 20 * 1024 * 1024,
 };
 
+const DEFAULT_PROVIDERS_STATUS: AuthProvidersStatus = {
+  smsConfigured: false,
+  emailOtpConfigured: false,
+  googleConfigured: false,
+  googleClientId: null,
+  missingSmsEnv: ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER'],
+  missingEmailEnv: ['RESEND_API_KEY', 'EMAIL_FROM'],
+  missingGoogleEnv: ['GOOGLE_CLIENT_ID', 'VITE_GOOGLE_CLIENT_ID'],
+};
+
 const FALLBACK_SETTINGS: MarcoSettings = {
-  defaultProvider: 'gemini',
-  defaultModel: 'gemini-2.5-flash',
+  defaultProvider: 'openrouter',
+  defaultModel: 'openai/gpt-4o-mini',
   temperature: 0.7,
   maxTokens: 2048,
   topP: 1,
   systemPrompt:
-    'You are MARCO AI, a precise, helpful AI assistant. Format replies cleanly in Markdown.',
+    'You are MARCO AI, a precise, helpful AI assistant created and developed by Sujal Soni. Format replies cleanly in Markdown.',
   showHiddenModels: false,
   theme:
     typeof window !== 'undefined' &&
@@ -99,7 +123,8 @@ const FALLBACK_SETTINGS: MarcoSettings = {
 
 function pickDefaultChatModel(
   settings: MarcoSettings,
-  providers: ProviderSummary[]
+  providers: ProviderSummary[],
+  centralAi?: CentralAiPublicConfig | null
 ): { providerId: LlmProviderId; modelId: string } {
   const connectedModels = providers.flatMap((p) =>
     p.connected ? p.models.filter(isChatCapableModel) : []
@@ -110,28 +135,31 @@ function pickDefaultChatModel(
   if (preferredAvailable) {
     return { providerId: preferredAvailable.providerId, modelId: preferredAvailable.id };
   }
-  const openAiMini = connectedModels.find(
-    (m) => m.providerId === 'openai' && m.id === 'gpt-4o-mini'
-  );
-  if (openAiMini) {
-    return { providerId: openAiMini.providerId, modelId: openAiMini.id };
+  if (centralAi?.configured) {
+    const enabledSlots = centralAi.models.filter((m) => m.enabled);
+    const defaultSlot =
+      enabledSlots.find((m) => m.id === centralAi.defaultModelId) || enabledSlots[0];
+    if (defaultSlot) {
+      return { providerId: 'openrouter', modelId: defaultSlot.id };
+    }
   }
   const picked = connectedModels[0];
   if (picked) {
     return { providerId: picked.providerId, modelId: picked.id };
   }
   return {
-    providerId: settings.defaultProvider,
-    modelId: settings.defaultProvider === 'openai' ? 'gpt-4o-mini' : settings.defaultModel,
+    providerId: 'openrouter',
+    modelId: centralAi?.defaultModelId || 'openai/gpt-4o-mini',
   };
 }
 
 function createBlankConversation(
   settings: MarcoSettings,
   providers: ProviderSummary[],
-  projectId: string | null
+  projectId: string | null,
+  centralAi?: CentralAiPublicConfig | null
 ): Conversation {
-  const picked = pickDefaultChatModel(settings, providers);
+  const picked = pickDefaultChatModel(settings, providers, centralAi);
   const now = new Date().toISOString();
   return {
     id: `chat-${crypto.randomUUID()}`,
@@ -154,7 +182,15 @@ function readSharePayloadFromUrl(): string | null {
   return params.get('share');
 }
 
-type AppView = 'chat' | 'games' | 'settings' | 'admin' | 'pricing' | 'billing_success';
+type AppView =
+  | 'hero'
+  | 'auth'
+  | 'chat'
+  | 'games'
+  | 'settings'
+  | 'admin'
+  | 'pricing'
+  | 'billing_success';
 
 const LazyFallback = () => (
   <div className="flex-1 flex items-center justify-center bg-[#F6F7FB] dark:bg-[#050507] text-xs text-slate-500 dark:text-[#909BB3]">
@@ -165,17 +201,36 @@ const LazyFallback = () => (
 export default function App() {
   const [ready, setReady] = useState(false);
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
+  const [needsBootstrap, setNeedsBootstrap] = useState(false);
+  const [providersStatus, setProvidersStatus] = useState<AuthProvidersStatus>(
+    DEFAULT_PROVIDERS_STATUS
+  );
+  const [authInitialMode, setAuthInitialMode] = useState<'login' | 'signup'>(() =>
+    typeof window !== 'undefined' && window.location.pathname === '/signup' ? 'signup' : 'login'
+  );
   const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
   const [guestConfig, setGuestConfig] = useState<GuestConfig>(DEFAULT_GUEST_CONFIG);
-  const [showSignInModal, setShowSignInModal] = useState(false);
-  const [view, setView] = useState<AppView>(() => {
+  const [focusComposerSignal, setFocusComposerSignal] = useState(0);
+
+  const initialRequestedView = useMemo<AppView>(() => {
     const pathname = window.location.pathname;
+    if (pathname === '/login' || pathname === '/signup') return 'auth';
     if (pathname === '/billing/success') return 'billing_success';
     if (pathname === '/pricing') return 'pricing';
     if (pathname === '/games') return 'games';
-    return 'chat';
-  });
+    if (pathname === '/settings') return 'settings';
+    if (pathname === '/admin') return 'admin';
+    if (pathname === '/chat') return 'chat';
+    return 'hero';
+  }, []);
 
+  const [view, setView] = useState<AppView>('hero');
+
+  const pricingReturnViewRef = useRef<'hero' | 'chat'>('chat');
+  const postAuthViewRef = useRef<AppView>('chat');
+  const pendingProviderRef = useRef<LlmProviderId | null>(null);
+
+  const [centralAi, setCentralAi] = useState<CentralAiPublicConfig | null>(null);
   const [envProviders, setEnvProviders] = useState<ProviderSummary[]>([]);
   const [envKeys, setEnvKeys] = useState<IntegrationKeyStatus[]>([]);
   const [localKeys, setLocalKeys] = useState<
@@ -217,51 +272,174 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  const refreshEnvModels = useCallback(async () => {
-    try {
-      const res = await fetchEnvModels();
-      setEnvProviders(res.providers);
-      setEnvKeys(res.envKeys);
-      setGuestConfig(res.config);
-      return res.providers;
-    } catch {
-      return [] as ProviderSummary[];
+  const navigateView = useCallback((nextView: AppView) => {
+    setView(nextView);
+    if (nextView === 'pricing') {
+      if (window.location.pathname !== '/pricing') {
+        window.history.replaceState({}, '', '/pricing');
+      }
+    } else if (nextView === 'games') {
+      if (window.location.pathname !== '/games') {
+        window.history.replaceState({}, '', '/games');
+      }
+    } else if (nextView === 'auth') {
+      if (window.location.pathname !== '/login' && window.location.pathname !== '/signup') {
+        window.history.replaceState({}, '', '/login');
+      }
+    } else if (nextView !== 'billing_success' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
     }
   }, []);
 
-  const refreshLocalWorkspace = useCallback(
-    async (targetUserId: string, latestEnvProviders?: ProviderSummary[]) => {
-      const [storedConvs, storedProjects, storedPrompts, storedSettings, decryptedKeys, localBill] =
-        await Promise.all([
-          listLocalConversations(targetUserId),
-          listLocalProjects(targetUserId),
-          listLocalPrompts(targetUserId),
-          loadLocalSettings(targetUserId, FALLBACK_SETTINGS),
-          loadDecryptedIntegrationKeys(targetUserId),
-          targetUserId !== 'guest' ? getLocalBillingStatus(targetUserId) : Promise.resolve(null),
-        ]);
+  const openAuthGate = useCallback(
+    (mode: 'login' | 'signup' = 'login', targetAfterAuth: AppView = 'chat') => {
+      setAuthInitialMode(mode);
+      postAuthViewRef.current = targetAfterAuth;
+      navigateView('auth');
+    },
+    [navigateView]
+  );
 
-      const mergedProv = mergeProvidersWithLocalKeys(
-        latestEnvProviders ?? envProviders,
-        decryptedKeys
+  const refreshEnvModels = useCallback(async (): Promise<{
+    providers: ProviderSummary[];
+    centralAi: CentralAiPublicConfig | null;
+  }> => {
+    try {
+      const res = await fetchEnvModels();
+      setCentralAi(res.centralAi ?? null);
+      setEnvProviders(res.providers);
+      setEnvKeys(res.envKeys);
+      setGuestConfig(res.config);
+      return { providers: res.providers, centralAi: res.centralAi ?? null };
+    } catch {
+      return { providers: [] as ProviderSummary[], centralAi: null };
+    }
+  }, []);
+
+  const hydrateAuthenticatedWorkspace = useCallback(
+    async (user: UserPublic, latestEnvProviders?: ProviderSummary[]) => {
+      const [
+        fetchedEnvRes,
+        serverConvsRes,
+        serverProjectsRes,
+        serverPromptsRes,
+        serverSettingsRes,
+        serverBillingRes,
+        localUserConvs,
+        localGuestConvs,
+        localUserProjects,
+        localGuestProjects,
+        localUserPrompts,
+        localGuestPrompts,
+        localUserSettings,
+        decryptedKeys,
+      ] = await Promise.all([
+        latestEnvProviders
+          ? Promise.resolve({ providers: latestEnvProviders, centralAi })
+          : refreshEnvModels(),
+        listServerConversations().catch(() => ({ conversations: [] as Conversation[] })),
+        listServerProjects().catch(() => ({ projects: [] as Project[] })),
+        listServerPrompts().catch(() => ({ prompts: [] as PromptTemplate[] })),
+        fetchServerSettings().catch(() => ({ settings: null as MarcoSettings | null })),
+        fetchServerBillingStatus().catch(() => null),
+        listLocalConversations(user.id).catch(() => [] as Conversation[]),
+        listLocalConversations('guest').catch(() => [] as Conversation[]),
+        listLocalProjects(user.id).catch(() => [] as Project[]),
+        listLocalProjects('guest').catch(() => [] as Project[]),
+        listLocalPrompts(user.id).catch(() => [] as PromptTemplate[]),
+        listLocalPrompts('guest').catch(() => [] as PromptTemplate[]),
+        loadLocalSettings(user.id, FALLBACK_SETTINGS).catch(() => FALLBACK_SETTINGS),
+        loadDecryptedIntegrationKeys(user.id).catch(() => ({})),
+      ]);
+
+      // Non-destructive migration of prior local IndexedDB guest/user items into authenticated account
+      const serverConvMap = new Map<string, Conversation>();
+      for (const c of serverConvsRes.conversations) {
+        serverConvMap.set(c.id, c);
+      }
+      const localConvsToMigrate = [...localUserConvs, ...localGuestConvs].filter(
+        (c) => c.messages.length > 0 && !serverConvMap.has(c.id)
       );
+      if (localConvsToMigrate.length > 0) {
+        await Promise.all(
+          localConvsToMigrate.map(async (c) => {
+            await saveServerConversation(c).catch(() => undefined);
+            serverConvMap.set(c.id, c);
+          })
+        );
+      }
 
-      setSettings(storedSettings);
+      const mergedConvs = Array.from(serverConvMap.values()).sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+
+      const serverProjMap = new Map<string, Project>();
+      for (const p of serverProjectsRes.projects) {
+        serverProjMap.set(p.id, p);
+      }
+      for (const p of [...localUserProjects, ...localGuestProjects]) {
+        if (!serverProjMap.has(p.id)) {
+          await saveServerProject(p).catch(() => undefined);
+          serverProjMap.set(p.id, p);
+        }
+      }
+      const mergedProjects = Array.from(serverProjMap.values());
+
+      const serverPromptMap = new Map<string, PromptTemplate>();
+      for (const pr of serverPromptsRes.prompts) {
+        serverPromptMap.set(pr.id, pr);
+      }
+      for (const pr of [...localUserPrompts, ...localGuestPrompts]) {
+        if (!serverPromptMap.has(pr.id)) {
+          await saveServerPrompt(pr).catch(() => undefined);
+          serverPromptMap.set(pr.id, pr);
+        }
+      }
+      const mergedPrompts = Array.from(serverPromptMap.values());
+
+      // Keep local IndexedDB cache in sync without deleting existing data
+      await Promise.all([
+        ...mergedConvs.slice(0, 40).map((c) => saveLocalConversation(user.id, c).catch(() => undefined)),
+        ...mergedProjects.map((p) => saveLocalProject(user.id, p).catch(() => undefined)),
+        ...mergedPrompts.map((pr) => saveLocalPrompt(user.id, pr).catch(() => undefined)),
+      ]);
+
+      const effectiveSettings = serverSettingsRes.settings || localUserSettings;
+      if (!serverSettingsRes.settings) {
+        await saveServerSettings(effectiveSettings).catch(() => undefined);
+      } else {
+        await saveLocalSettings(user.id, effectiveSettings).catch(() => undefined);
+      }
+
+      const mergedProv = mergeProvidersWithLocalKeys(fetchedEnvRes.providers, decryptedKeys);
+      const effectiveCentralAi = fetchedEnvRes.centralAi;
+
+      setSettings(effectiveSettings);
       setLocalKeys(decryptedKeys);
-      setProjects(storedProjects);
-      setPrompts(storedPrompts);
-      setBilling(localBill);
+      setProjects(mergedProjects);
+      setPrompts(mergedPrompts);
+      if (serverBillingRes?.billing) {
+        setBilling(serverBillingRes.billing);
+      }
 
-      if (storedConvs.length === 0) {
-        const fresh = createBlankConversation(storedSettings, mergedProv, null);
+      if (mergedConvs.length === 0) {
+        const fresh = createBlankConversation(
+          effectiveSettings,
+          mergedProv,
+          null,
+          effectiveCentralAi
+        );
         setConversations([fresh]);
         setActiveConversationId(fresh.id);
       } else {
-        setConversations(storedConvs);
-        setActiveConversationId(storedConvs[0].id);
+        setConversations(mergedConvs);
+        setActiveConversationId(mergedConvs[0].id);
       }
+
+      return mergedProv;
     },
-    [envProviders]
+    [centralAi, refreshEnvModels]
   );
 
   const refreshBilling = useCallback(async (): Promise<BillingStatusResponse | null> => {
@@ -269,22 +447,65 @@ export default function App() {
       setBilling(null);
       return null;
     }
-    const next = await getLocalBillingStatus(currentUser.id).catch(() => null);
+    const res = await fetchServerBillingStatus().catch(() => null);
+    const next = res?.billing ?? null;
     setBilling(next);
     return next;
   }, [currentUser]);
 
+  // Register global 401 session expiry handler
+  useEffect(() => {
+    setSessionExpiredHandler(() => {
+      setCurrentUser(null);
+      setBilling(null);
+      setEnvProviders([]);
+      setEnvKeys([]);
+      setConversations([]);
+      setActiveConversationId(null);
+      postAuthViewRef.current = 'chat';
+      navigateView('auth');
+    });
+    return () => setSessionExpiredHandler(null);
+  }, [navigateView]);
+
+  // Initial Boot
   useEffect(() => {
     let active = true;
     (async () => {
       await Promise.all([requestPersistentStorage(), migrateLegacyLocalStorage()]);
-      const [activeAcc, fetchedEnv] = await Promise.all([
-        getActiveLocalAccount().catch(() => null),
-        refreshEnvModels(),
-      ]);
+      const status = await fetchAuthStatus().catch(() => null);
       if (!active) return;
-      setCurrentUser(activeAcc);
-      await refreshLocalWorkspace(activeAcc?.id || 'guest', fetchedEnv);
+
+      if (status) {
+        setNeedsBootstrap(status.needsBootstrap);
+        setProvidersStatus(status.providersStatus ?? DEFAULT_PROVIDERS_STATUS);
+      }
+
+      if (status?.authenticated && status.user) {
+        setCurrentUser(status.user);
+        setBilling(status.billing ?? null);
+        await hydrateAuthenticatedWorkspace(status.user);
+        if (!active) return;
+        const nextView = initialRequestedView === 'auth' ? 'chat' : initialRequestedView;
+        navigateView(nextView);
+      } else {
+        setCurrentUser(null);
+        setBilling(null);
+        const guestSettings = await loadLocalSettings('guest', FALLBACK_SETTINGS).catch(
+          () => FALLBACK_SETTINGS
+        );
+        if (!active) return;
+        setSettings(guestSettings);
+
+        if (initialRequestedView !== 'hero') {
+          postAuthViewRef.current =
+            initialRequestedView === 'auth' ? 'chat' : initialRequestedView;
+          navigateView('auth');
+        } else {
+          navigateView('hero');
+        }
+      }
+
       if (active) setReady(true);
     })();
     return () => {
@@ -298,9 +519,9 @@ export default function App() {
     return (
       conversations.find((c) => c.id === activeConversationId) ||
       conversations[0] ||
-      createBlankConversation(settings, providers, activeProjectId)
+      createBlankConversation(settings, providers, activeProjectId, centralAi)
     );
-  }, [conversations, activeConversationId, settings, providers, activeProjectId]);
+  }, [conversations, activeConversationId, settings, providers, activeProjectId, centralAi]);
 
   const activeProject = useMemo(() => {
     const pid = activeConversation.projectId || activeProjectId;
@@ -327,40 +548,96 @@ export default function App() {
       });
       if (updated.messages.length > 0) {
         saveLocalConversation(userId, updated).catch(() => undefined);
+        if (currentUser) {
+          saveServerConversation(updated).catch(() => undefined);
+        }
       }
       if (increasedAssistantTurn && currentUser) {
-        incrementLocalDailyUsage(currentUser.id)
-          .then(() => getLocalBillingStatus(currentUser.id))
-          .then((next) => setBilling(next))
+        fetchServerBillingStatus()
+          .then((res) => setBilling(res.billing))
           .catch(() => undefined);
       }
     },
     [userId, currentUser]
   );
 
-  const navigateView = useCallback((nextView: AppView) => {
-    setView(nextView);
-    if (nextView === 'pricing') {
-      if (window.location.pathname !== '/pricing') {
-        window.history.replaceState({}, '', '/pricing');
+  const applyPreferredProviderIfAvailable = useCallback(
+    (preferredProviderId: LlmProviderId, mergedProvList: ProviderSummary[]) => {
+      const targetProv = mergedProvList.find((p) => p.id === preferredProviderId);
+      const firstChatModel = targetProv?.models.find(isChatCapableModel);
+      let chosenProviderId: LlmProviderId | null = null;
+      let chosenModelId: string | null = null;
+
+      if (targetProv?.connected && firstChatModel) {
+        chosenProviderId = preferredProviderId;
+        chosenModelId = firstChatModel.id;
+      } else if (centralAi?.configured) {
+        const tagSearch =
+          preferredProviderId === 'gemini'
+            ? 'google'
+            : preferredProviderId === 'anthropic'
+            ? 'anthropic'
+            : preferredProviderId === 'openai'
+            ? 'openai'
+            : 'meta';
+        const matchedSlot =
+          centralAi.models.find(
+            (m) => m.enabled && m.providerTag.toLowerCase().includes(tagSearch)
+          ) || centralAi.models.find((m) => m.enabled);
+        if (matchedSlot) {
+          chosenProviderId = 'openrouter';
+          chosenModelId = matchedSlot.id;
+        }
       }
-    } else if (nextView === 'games') {
-      if (window.location.pathname !== '/games') {
-        window.history.replaceState({}, '', '/games');
+
+      if (!chosenProviderId || !chosenModelId) return;
+      setConversations((prev) =>
+        prev.map((c, idx) =>
+          (c.id === activeConversationId || (!activeConversationId && idx === 0)) &&
+          c.messages.length === 0
+            ? { ...c, providerId: chosenProviderId!, modelId: chosenModelId! }
+            : c
+        )
+      );
+    },
+    [activeConversationId, centralAi]
+  );
+
+  const handleStartChatFromHero = useCallback(
+    (preferredProviderId?: LlmProviderId) => {
+      if (preferredProviderId) {
+        pendingProviderRef.current = preferredProviderId;
       }
-    } else if (nextView !== 'billing_success' && window.location.pathname !== '/') {
-      window.history.replaceState({}, '', '/');
-    }
-  }, []);
+      if (!currentUser) {
+        openAuthGate('login', 'chat');
+        return;
+      }
+      if (preferredProviderId) {
+        applyPreferredProviderIfAvailable(preferredProviderId, providers);
+        pendingProviderRef.current = null;
+      }
+      navigateView('chat');
+      setFocusComposerSignal((n) => n + 1);
+    },
+    [applyPreferredProviderIfAvailable, currentUser, navigateView, openAuthGate, providers]
+  );
 
   const handleNewChat = () => {
-    const fresh = createBlankConversation(settings, providers, activeProjectId);
+    if (!currentUser) {
+      openAuthGate('login', 'chat');
+      return;
+    }
+    const fresh = createBlankConversation(settings, providers, activeProjectId, centralAi);
     setConversations((prev) => [fresh, ...prev]);
     setActiveConversationId(fresh.id);
     navigateView('chat');
   };
 
   const handleReturnHome = () => {
+    if (!currentUser) {
+      openAuthGate('login', 'chat');
+      return;
+    }
     const existingEmpty = conversations.find((c) => c.messages.length === 0);
     if (existingEmpty) {
       setActiveConversationId(existingEmpty.id);
@@ -384,10 +661,13 @@ export default function App() {
 
   const handleDeleteConversation = (id: string) => {
     deleteLocalConversation(id).catch(() => undefined);
+    if (currentUser) {
+      deleteServerConversation(id).catch(() => undefined);
+    }
     setConversations((prev) => {
       const remaining = prev.filter((c) => c.id !== id);
       if (remaining.length === 0) {
-        const fresh = createBlankConversation(settings, providers, activeProjectId);
+        const fresh = createBlankConversation(settings, providers, activeProjectId, centralAi);
         setActiveConversationId(fresh.id);
         return [fresh];
       }
@@ -409,6 +689,9 @@ export default function App() {
   const persistSettingsPreference = (next: MarcoSettings) => {
     setSettings(next);
     saveLocalSettings(userId, next).catch(() => undefined);
+    if (currentUser) {
+      saveServerSettings(next).catch(() => undefined);
+    }
   };
 
   const handleToggleTheme = () => {
@@ -426,16 +709,28 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await signOutLocalAccount().catch(() => undefined);
+    await logoutAccount().catch(() => undefined);
     setCurrentUser(null);
     setBilling(null);
-    navigateView('chat');
-    await refreshLocalWorkspace('guest');
+    setCentralAi(null);
+    setEnvProviders([]);
+    setEnvKeys([]);
+    setLocalKeys({});
+    setConversations([]);
+    setActiveConversationId(null);
+    setProjects([]);
+    setPrompts([]);
+    const status = await fetchAuthStatus().catch(() => null);
+    if (status) {
+      setNeedsBootstrap(status.needsBootstrap);
+      setProvidersStatus(status.providersStatus ?? DEFAULT_PROVIDERS_STATUS);
+    }
+    navigateView('hero');
   };
 
   if (!ready) {
     return (
-      <div className="h-screen w-full flex items-center justify-center bg-[#F6F7FB] dark:bg-[#050507] text-sm text-slate-500 dark:text-[#909BB3]">
+      <div className="h-screen w-full flex items-center justify-center bg-[#050507] text-sm text-[#909BB3]">
         Loading MARCO AI...
       </div>
     );
@@ -455,8 +750,70 @@ export default function App() {
     );
   }
 
+  // Mandatory Auth Gate: unauthenticated visitors can only view Hero or AuthView
+  const showAuthScreen = view === 'auth' || (!currentUser && view !== 'hero');
+
+  if (showAuthScreen) {
+    return (
+      <div key="auth-view" className="marco-view-fade h-screen w-full overflow-y-auto bg-[#050507]">
+        <AuthView
+          initialMode={authInitialMode}
+          needsBootstrap={needsBootstrap}
+          providersStatus={providersStatus}
+          onBackToHome={() => {
+            pendingProviderRef.current = null;
+            navigateView('hero');
+          }}
+          onAuthenticated={async (user) => {
+            setCurrentUser(user);
+            setNeedsBootstrap(false);
+            const targetView = postAuthViewRef.current || 'chat';
+            const preferred = pendingProviderRef.current;
+            pendingProviderRef.current = null;
+            postAuthViewRef.current = 'chat';
+
+            const mergedProv = await hydrateAuthenticatedWorkspace(user).catch(() => providers);
+            if (preferred) {
+              applyPreferredProviderIfAvailable(preferred, mergedProv);
+            }
+            navigateView(targetView === 'auth' || targetView === 'hero' ? 'chat' : targetView);
+            if (targetView === 'chat') {
+              setFocusComposerSignal((n) => n + 1);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (view === 'hero') {
+    return (
+      <div key="hero-view" className="marco-view-fade h-screen w-full overflow-y-auto bg-[#050507]">
+        <Hero
+          currentUser={currentUser}
+          onStartChat={handleStartChatFromHero}
+          onOpenPricing={() => {
+            pricingReturnViewRef.current = 'hero';
+            if (!currentUser) {
+              openAuthGate('login', 'pricing');
+              return;
+            }
+            navigateView('pricing');
+          }}
+          onOpenSignIn={(mode = 'login') => {
+            openAuthGate(mode, 'chat');
+          }}
+          onLogout={handleLogout}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="h-screen w-full flex overflow-hidden bg-[#F6F7FB] dark:bg-[#050507] text-slate-900 dark:text-[#F5F6FA]">
+    <div
+      key="workspace-view"
+      className="marco-view-fade h-screen w-full flex overflow-hidden bg-[#F6F7FB] dark:bg-[#050507] text-slate-900 dark:text-[#F5F6FA]"
+    >
       <Sidebar
         currentUser={currentUser}
         billing={billing}
@@ -481,10 +838,14 @@ export default function App() {
         onOpenProjects={() => setShowProjectsModal(true)}
         onOpenPrompts={() => setShowPromptsModal(true)}
         onOpenGames={() => navigateView('games')}
-        onOpenPricing={() => navigateView('pricing')}
+        onOpenHero={() => navigateView('hero')}
+        onOpenPricing={() => {
+          pricingReturnViewRef.current = 'chat';
+          navigateView('pricing');
+        }}
         onOpenSettings={() => navigateView('settings')}
         onOpenAdmin={() => navigateView('admin')}
-        onOpenSignIn={() => setShowSignInModal(true)}
+        onOpenSignIn={() => openAuthGate('login', 'chat')}
         onToggleTheme={handleToggleTheme}
         onToggleLanguage={handleToggleLanguage}
         onLogout={handleLogout}
@@ -502,7 +863,7 @@ export default function App() {
           <AdminPanelView
             currentUser={{
               id: currentUser.id,
-              name: currentUser.email.split('@')[0],
+              name: currentUser.name || currentUser.email.split('@')[0],
               email: currentUser.email,
               role: currentUser.role,
               joinedDate: currentUser.createdAt || '2026-01-01',
@@ -510,6 +871,9 @@ export default function App() {
             onClose={() => navigateView('chat')}
             onLogout={handleLogout}
             showToast={() => undefined}
+            onCentralAiUpdated={async () => {
+              await refreshEnvModels();
+            }}
           />
         </Suspense>
       ) : view === 'pricing' ? (
@@ -518,8 +882,8 @@ export default function App() {
             currentUser={currentUser}
             billing={billing}
             language={settings.language}
-            onClose={() => navigateView('chat')}
-            onOpenSignIn={() => setShowSignInModal(true)}
+            onClose={() => navigateView(pricingReturnViewRef.current)}
+            onOpenSignIn={() => openAuthGate('login', 'pricing')}
             onOpenSettings={() => navigateView('settings')}
             onRefreshBilling={() => {
               refreshBilling().catch(() => undefined);
@@ -533,7 +897,7 @@ export default function App() {
             billing={billing}
             language={settings.language}
             onRefreshBilling={refreshBilling}
-            onOpenSignIn={() => setShowSignInModal(true)}
+            onOpenSignIn={() => openAuthGate('login', 'billing_success')}
             onGoChat={() => navigateView('chat')}
             onGoSettings={() => navigateView('settings')}
           />
@@ -544,19 +908,25 @@ export default function App() {
             userId={userId}
             currentUser={currentUser}
             billing={billing}
+            centralAi={centralAi}
             language={settings.language}
             settings={settings}
             providers={providers}
             keys={keys}
             onClose={() => navigateView('chat')}
-            onOpenSignIn={() => setShowSignInModal(true)}
-            onOpenPricing={() => navigateView('pricing')}
+            onOpenSignIn={() => openAuthGate('login', 'settings')}
+            onOpenPricing={() => {
+              pricingReturnViewRef.current = 'chat';
+              navigateView('pricing');
+            }}
             onSettingsUpdated={persistSettingsPreference}
+            onUserUpdated={(updatedUser) => setCurrentUser(updatedUser)}
+            onLogout={handleLogout}
             onSyncModels={async () => {
-              const latestEnv = await refreshEnvModels();
+              const latest = await refreshEnvModels();
               const latestKeys = await loadDecryptedIntegrationKeys(userId);
               setLocalKeys(latestKeys);
-              const merged = mergeProvidersWithLocalKeys(latestEnv, latestKeys);
+              const merged = mergeProvidersWithLocalKeys(latest.providers, latestKeys);
               const currentProvConnected = merged.some(
                 (p) =>
                   p.id === activeConversation.providerId &&
@@ -564,7 +934,7 @@ export default function App() {
                   p.models.some(isChatCapableModel)
               );
               if (!currentProvConnected && activeConversation.messages.length === 0) {
-                const picked = pickDefaultChatModel(settings, merged);
+                const picked = pickDefaultChatModel(settings, merged, latest.centralAi);
                 handleUpdateConversation({
                   ...activeConversation,
                   providerId: picked.providerId,
@@ -573,13 +943,17 @@ export default function App() {
               }
             }}
             onWorkspaceDataChanged={async () => {
-              await refreshLocalWorkspace(userId);
+              if (currentUser) {
+                await hydrateAuthenticatedWorkspace(currentUser);
+              }
             }}
             onDataCleared={async () => {
-              setCurrentUser(null);
-              setBilling(null);
-              await refreshLocalWorkspace('guest');
-              navigateView('chat');
+              if (currentUser) {
+                await hydrateAuthenticatedWorkspace(currentUser);
+                navigateView('chat');
+              } else {
+                openAuthGate('login', 'chat');
+              }
             }}
           />
         </Suspense>
@@ -588,6 +962,7 @@ export default function App() {
           currentUser={currentUser}
           billing={billing}
           guestConfig={guestConfig}
+          centralAi={centralAi}
           localKeys={localKeys}
           conversation={activeConversation}
           providers={providers}
@@ -595,22 +970,27 @@ export default function App() {
           settings={settings}
           activeProject={activeProject}
           draftInsertText={draftInsertText}
+          focusComposerSignal={focusComposerSignal}
           onConsumeDraftInsert={() => setDraftInsertText(null)}
           onUpdateConversation={handleUpdateConversation}
           onModelChange={handleModelChange}
           onSyncModels={async () => {
-            const latestEnv = await refreshEnvModels();
+            const latest = await refreshEnvModels();
             const latestKeys = await loadDecryptedIntegrationKeys(userId);
             setLocalKeys(latestKeys);
-            mergeProvidersWithLocalKeys(latestEnv, latestKeys);
+            mergeProvidersWithLocalKeys(latest.providers, latestKeys);
           }}
           onRefreshBilling={() => {
             refreshBilling().catch(() => undefined);
           }}
           onReturnHome={handleReturnHome}
-          onOpenPricing={() => navigateView('pricing')}
+          onOpenHero={() => navigateView('hero')}
+          onOpenPricing={() => {
+            pricingReturnViewRef.current = 'chat';
+            navigateView('pricing');
+          }}
           onOpenSettings={() => navigateView('settings')}
-          onOpenSignIn={() => setShowSignInModal(true)}
+          onOpenSignIn={() => openAuthGate('login', 'chat')}
           onOpenMobileMenu={() => setOpenMobileSidebar(true)}
         />
       )}
@@ -640,19 +1020,6 @@ export default function App() {
             onInsertPrompt={(content) => {
               setDraftInsertText(content);
               navigateView('chat');
-            }}
-          />
-        </Suspense>
-      )}
-
-      {showSignInModal && (
-        <Suspense fallback={null}>
-          <LoginView
-            onClose={() => setShowSignInModal(false)}
-            onAuthenticated={(user) => {
-              setShowSignInModal(false);
-              setCurrentUser(user);
-              refreshLocalWorkspace(user.id).catch(() => undefined);
             }}
           />
         </Suspense>

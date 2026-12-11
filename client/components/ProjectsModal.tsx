@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { FolderPlus, Paperclip, Trash2, X } from 'lucide-react';
 import type { Project, UploadedFilePayload } from '../../shared/types';
+import { deleteServerProject, saveServerProject } from '../services/api';
 import { deleteLocalProject, saveLocalProject } from '../services/localDb';
 import { extractFilesInBrowser } from '../utils/clientFileParser';
 
@@ -42,6 +43,7 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    setErrorMsg(null);
     const now = new Date().toISOString();
     const project: Project = {
       id: `proj-${crypto.randomUUID()}`,
@@ -52,6 +54,11 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
       updatedAt: now,
     };
     const saved = await saveLocalProject(userId, project);
+    if (userId !== 'guest') {
+      await saveServerProject(saved).catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not sync project to server.');
+      });
+    }
     onProjectsChange([saved, ...projects]);
     setName('');
     setInstruction('');
@@ -60,19 +67,22 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
 
   const handleDelete = async (id: string) => {
     await deleteLocalProject(id);
+    if (userId !== 'guest') {
+      await deleteServerProject(id).catch(() => undefined);
+    }
     onProjectsChange(projects.filter((p) => p.id !== id));
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm">
-      <div className="w-full max-w-2xl rounded-[22px] border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-marco-fade">
+      <div className="w-full max-w-2xl rounded-[22px] border border-slate-200 dark:border-white/10 bg-white dark:bg-[#090B11] shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-marco-fade">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-white/[0.08] flex items-center justify-between">
           <div>
             <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-[#F5F6FA]">
               MARCO AI Projects
             </h2>
             <p className="text-xs text-slate-500 dark:text-[#909BB3]">
-              Group chats with shared instructions and reference files saved on this device.
+              Group chats with shared instructions and reference files synced to your account.
             </p>
           </div>
           <button

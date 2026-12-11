@@ -12,12 +12,19 @@ import { discoverGeminiModels, generateGeminiImage, streamGeminiChat, streamGemi
 import { discoverGroqModels, streamGroqChat, streamGroqEvents } from './groqAdapter';
 import { discoverOpenAiModels, generateOpenAiImage, streamOpenAiChat, streamOpenAiEvents } from './openaiAdapter';
 import {
+  getCentralAiPublicConfig,
+  getCentralProviderSummary,
+  resolveCentralGateway,
+  streamCentralAiChat,
+} from '../centralAiService';
+import {
   type AdapterStreamEvent,
   type ModelDiscoveryResult,
   type ProviderAdapter,
   type ProviderChatInputMessage,
   ProviderFriendlyError,
   type ProviderStreamOptions,
+  runStreamWithCallbacks,
   toFriendlyNetworkError,
 } from './types';
 
@@ -31,8 +38,9 @@ export function getEnvApiKeyForIntegration(id: IntegrationKeyId): string | null 
 export function getStatelessWorkspaceConfig(): GuestConfig {
   const rawLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || process.env.GUEST_RATE_LIMIT || '30');
   const rateLimitPerHour = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 30;
+  const central = resolveCentralGateway();
   return {
-    mode: 'byok',
+    mode: central.configured ? 'admin' : 'byok',
     rateLimitPerHour,
     allowImageGen: true,
     allowWebSearch: true,
@@ -41,6 +49,26 @@ export function getStatelessWorkspaceConfig(): GuestConfig {
 }
 
 export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
+  openrouter: {
+    id: 'openrouter',
+    name: 'MARCO Studio Models',
+    shortName: 'MARCO AI',
+    discoverModels: async () => {
+      const summary = getCentralProviderSummary();
+      return { models: summary.models, hiddenModels: summary.hiddenModels };
+    },
+    stream: (messages, model, options) =>
+      streamCentralAiChat({ modelId: model, messages, streamOptions: options }),
+    streamChat: (opts) =>
+      runStreamWithCallbacks(
+        streamCentralAiChat({
+          modelId: opts.modelId,
+          messages: opts.messages,
+          streamOptions: opts,
+        }),
+        opts
+      ),
+  },
   groq: {
     id: 'groq',
     name: 'Groq',
@@ -249,10 +277,14 @@ export async function discoverIntegrationTransient(
 }
 
 export function resolveStatelessLlmKey(providerId: LlmProviderId, byokKey?: string): string {
-  const candidate = byokKey?.trim() || getEnvApiKeyForIntegration(providerId);
+  const candidate =
+    byokKey?.trim() ||
+    (providerId === 'openrouter'
+      ? resolveCentralGateway().apiKey
+      : getEnvApiKeyForIntegration(providerId));
   if (!candidate) {
     throw new ProviderFriendlyError(
-      'Add your API key in Settings or configure the server environment variable to chat.',
+      'Server AI gateway is not configured yet. Ask the administrator to set OPENROUTER_API_KEY.',
       { code: 'PROVIDER_NOT_CONNECTED', providerId, statusCode: 400 }
     );
   }
@@ -266,6 +298,30 @@ export async function* streamStatelessProviderChat(opts: {
   byokKey?: string;
   streamOptions: Omit<ProviderStreamOptions, 'apiKey'>;
 }): AsyncGenerator<AdapterStreamEvent> {
+  const centralGateway = resolveCentralGateway();
+  const centralCfg = getCentralAiPublicConfig();
+  const isCentralModel = centralCfg.models.some((m) => m.id === opts.modelId);
+  const hasDirectProviderKey = Boolean(
+    opts.byokKey?.trim() ||
+      (opts.providerId !== 'openrouter' && getEnvApiKeyForIntegration(opts.providerId))
+  );
+
+  // Route through the centralized single-API gateway whenever 'openrouter' is chosen,
+  // or when the centralized gateway is configured and the request targets a central slot (or has no direct per-provider key).
+  if (
+    opts.providerId === 'openrouter' ||
+    (centralGateway.configured && (isCentralModel || !hasDirectProviderKey))
+  ) {
+    for await (const ev of streamCentralAiChat({
+      modelId: opts.modelId,
+      messages: opts.messages,
+      streamOptions: opts.streamOptions,
+    })) {
+      yield ev;
+    }
+    return;
+  }
+
   const apiKey = resolveStatelessLlmKey(opts.providerId, opts.byokKey);
   const adapter = PROVIDER_ADAPTERS[opts.providerId];
   try {

@@ -1,6 +1,6 @@
 import type { BillingCycle, PlanDefinition, PlanFeatures, PlanId, SubscriptionStatus } from './plans';
 
-export type LlmProviderId = 'groq' | 'openai' | 'anthropic' | 'gemini';
+export type LlmProviderId = 'openrouter' | 'groq' | 'openai' | 'anthropic' | 'gemini';
 export type IntegrationKeyId =
   | LlmProviderId
   | 'tavily'
@@ -76,9 +76,16 @@ export interface BillingStatusResponse {
   features: PlanFeatures;
 }
 
+export type AuthProviderKind = 'password' | 'email_otp' | 'phone_otp' | 'google';
+
 export interface UserPublic {
   id: string;
   email: string;
+  name?: string | null;
+  phoneNumber?: string | null;
+  phoneVerified?: boolean;
+  emailVerified?: boolean;
+  authProvider?: AuthProviderKind;
   role: UserRole;
   hasPassword: boolean;
   disabled: boolean;
@@ -246,12 +253,24 @@ export interface GuestConfig {
   maxUploadBytes: number;
 }
 
+export interface AuthProvidersStatus {
+  smsConfigured: boolean;
+  emailOtpConfigured: boolean;
+  googleConfigured: boolean;
+  googleClientId: string | null;
+  missingSmsEnv: string[];
+  missingEmailEnv: string[];
+  missingGoogleEnv: string[];
+}
+
 export interface AuthStatus {
   authenticated: boolean;
   needsBootstrap: boolean;
   sharedKeysEnabled: boolean;
   guestConfig: GuestConfig;
   user: UserPublic | null;
+  billing?: BillingStatusResponse | null;
+  providersStatus?: AuthProvidersStatus;
   expiresAt: string | null;
 }
 
@@ -260,3 +279,26 @@ export interface ArtifactPayload {
   language: string;
   code: string;
 }
+
+export interface CentralModelSlot {
+  slot: 1 | 2 | 3 | 4;
+  id: string;
+  label: string;
+  providerTag: string;
+  enabled: boolean;
+  capability: ModelCapability;
+  description?: string;
+}
+
+export interface CentralAiPublicConfig {
+  gateway: 'openrouter' | 'groq' | 'custom';
+  configured: boolean;
+  defaultModelId: string;
+  models: CentralModelSlot[];
+}
+
+export interface CentralAiAdminConfig extends CentralAiPublicConfig {
+  keyHint: string | null;
+  gatewayUrl: string;
+}
+

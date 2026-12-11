@@ -70,7 +70,10 @@ export const INTEGRATIONS: IntegrationDescriptor[] = [
 export const LLM_PROVIDER_ORDER: LlmProviderId[] = ['groq', 'openai', 'anthropic', 'gemini'];
 
 export function isLlmProviderId(value: unknown): value is LlmProviderId {
-  return typeof value === 'string' && LLM_PROVIDER_ORDER.includes(value as LlmProviderId);
+  return (
+    value === 'openrouter' ||
+    (typeof value === 'string' && LLM_PROVIDER_ORDER.includes(value as LlmProviderId))
+  );
 }
 
 export function isIntegrationKeyId(value: unknown): value is IntegrationKeyId {
@@ -116,6 +119,9 @@ function estimatePricing(
     return { inputCostPer1M: 2.5, outputCostPer1M: 10 };
   }
   if (providerId === 'groq') return { inputCostPer1M: 0.25, outputCostPer1M: 0.59 };
+  if (providerId === 'openrouter' && lower.includes(':free')) {
+    return { inputCostPer1M: 0, outputCostPer1M: 0 };
+  }
   return { inputCostPer1M: 1.0, outputCostPer1M: 3.0 };
 }
 

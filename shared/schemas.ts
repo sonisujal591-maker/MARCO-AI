@@ -19,9 +19,10 @@ export const ALLOWED_FILE_EXTENSIONS = new Set([
   'gif',
 ]);
 
-export const llmProviderSchema = z.enum(['groq', 'openai', 'anthropic', 'gemini']);
+export const llmProviderSchema = z.enum(['openrouter', 'groq', 'openai', 'anthropic', 'gemini']);
 
 export const integrationKeySchema = z.enum([
+  'openrouter',
   'groq',
   'openai',
   'anthropic',
@@ -102,3 +103,177 @@ export const settingsSchema = z.object({
     voice: z.boolean(),
   }),
 });
+
+export const countryCodeSchema = z
+  .string()
+  .trim()
+  .regex(/^\+\d{1,4}$/, 'Select a valid country code (e.g. +91, +1).');
+
+export const phoneLocalSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{6,15}$/, 'Enter a valid mobile number (digits only).');
+
+export const emailSchema = z.string().trim().toLowerCase().email('Enter a valid email address.');
+
+export const passwordValueSchema = z
+  .string()
+  .min(8, 'Password must be at least 8 characters.')
+  .max(128, 'Password is too long.');
+
+export const bootstrapAdminSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name is required.').max(100),
+    email: emailSchema,
+    password: passwordValueSchema,
+    confirmPassword: z.string(),
+    countryCode: countryCodeSchema.optional(),
+    phoneNumber: phoneLocalSchema.optional(),
+  })
+  .refine((v) => v.password === v.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+export const emailSignupSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name is required.').max(100),
+    email: emailSchema,
+    password: passwordValueSchema,
+    confirmPassword: z.string(),
+    otpVerificationToken: z.string().min(16).max(512).optional(),
+  })
+  .refine((v) => v.password === v.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+export const emailLoginSchema = z.object({
+  email: emailSchema,
+  password: z.string().min(1, 'Password is required.').max(128),
+});
+
+export const phoneLoginSchema = z.object({
+  countryCode: countryCodeSchema,
+  phoneNumber: phoneLocalSchema,
+  password: z.string().min(1, 'Password is required.').max(128),
+});
+
+export const otpSendSchema = z.object({
+  channel: z.enum(['sms', 'email']),
+  purpose: z.enum(['signup', 'login', 'reset_password', 'verify_phone']),
+  email: emailSchema.optional(),
+  countryCode: countryCodeSchema.optional(),
+  phoneNumber: phoneLocalSchema.optional(),
+});
+
+export const otpVerifySchema = z.object({
+  channel: z.enum(['sms', 'email']),
+  purpose: z.enum(['signup', 'login', 'reset_password', 'verify_phone']),
+  email: emailSchema.optional(),
+  countryCode: countryCodeSchema.optional(),
+  phoneNumber: phoneLocalSchema.optional(),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Enter the 6-digit verification code.'),
+});
+
+export const phoneSignupCompleteSchema = z
+  .object({
+    verificationToken: z.string().min(16).max(512),
+    name: z.string().trim().min(1, 'Name is required.').max(100),
+    email: emailSchema.optional(),
+    password: passwordValueSchema.optional(),
+    confirmPassword: z.string().optional(),
+  })
+  .refine(
+    (v) => {
+      if (!v.password && !v.confirmPassword) return true;
+      return v.password === v.confirmPassword;
+    },
+    { message: 'Passwords do not match.', path: ['confirmPassword'] }
+  );
+
+export const googleLoginSchema = z.object({
+  credential: z.string().trim().min(20, 'Invalid Google credential.'),
+});
+
+export const passwordResetSchema = z
+  .object({
+    resetToken: z.string().min(16).max(512),
+    newPassword: passwordValueSchema,
+    confirmPassword: z.string(),
+  })
+  .refine((v) => v.newPassword === v.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+export const passwordChangeSchema = z
+  .object({
+    currentPassword: z.string().max(128).optional(),
+    newPassword: passwordValueSchema,
+    confirmPassword: z.string(),
+  })
+  .refine((v) => v.newPassword === v.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
+
+export const profileUpdateSchema = z.object({
+  name: z.string().trim().min(1, 'Name is required.').max(100),
+});
+
+export const conversationSaveSchema = z.object({
+  id: z.string().trim().min(1).max(160),
+  title: z.string().max(240),
+  pinned: z.boolean().optional(),
+  projectId: z.string().max(160).nullable().optional(),
+  systemPrompt: z.string().max(12000).nullable().optional(),
+  providerId: llmProviderSchema,
+  modelId: z.string().trim().min(1).max(180),
+  shareId: z.string().max(160).nullable().optional(),
+  messages: z.array(z.record(z.string(), z.unknown())).max(500),
+  createdAt: z.string().max(80),
+  updatedAt: z.string().max(80),
+});
+
+export const projectSaveSchema = z.object({
+  id: z.string().trim().min(1).max(160),
+  name: z.string().trim().min(1).max(160),
+  customInstruction: z.string().max(12000),
+  files: z.array(attachmentSchema).max(20),
+  createdAt: z.string().max(80),
+  updatedAt: z.string().max(80),
+});
+
+export const promptSaveSchema = z.object({
+  id: z.string().trim().min(1).max(160),
+  title: z.string().trim().min(1).max(160),
+  tag: z.string().trim().min(1).max(60),
+  content: z.string().trim().min(1).max(20000),
+  createdAt: z.string().max(80),
+});
+
+export const centralModelSlotSchema = z.object({
+  slot: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  id: z.string().trim().min(1).max(180),
+  label: z.string().trim().min(1).max(80),
+  providerTag: z.string().trim().min(1).max(40),
+  enabled: z.boolean(),
+  capability: z.enum(['chat', 'vision', 'reasoning', 'image-gen', 'hidden']),
+  description: z.string().trim().max(200).optional(),
+});
+
+export const adminCentralAiConfigSchema = z
+  .object({
+    defaultModelId: z.string().trim().min(1).max(180),
+    models: z.array(centralModelSlotSchema).length(4),
+  })
+  .refine((v) => v.models.some((m) => m.enabled), {
+    message: 'At least one AI model must remain enabled.',
+    path: ['models'],
+  });
+
+

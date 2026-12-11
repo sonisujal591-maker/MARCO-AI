@@ -1,17 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Eye, Image as ImageIcon, RefreshCw, Search, Sparkles } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Eye, Image as ImageIcon, RefreshCw, Search, Sparkles } from 'lucide-react';
 import { isChatCapableModel } from '../../shared/modelClassifier';
-import type { ClassifiedModel, LlmProviderId, ModelCapability, ProviderSummary } from '../../shared/types';
+import type {
+  CentralAiPublicConfig,
+  ClassifiedModel,
+  LlmProviderId,
+  ModelCapability,
+  ProviderSummary,
+} from '../../shared/types';
 import { ProviderLogo } from './ProviderLogo';
 
 interface ModelDropdownProps {
   providers: ProviderSummary[];
+  centralAi?: CentralAiPublicConfig | null;
   selectedProviderId: LlmProviderId;
   selectedModelId: string;
   showHiddenModels: boolean;
   onSelect: (providerId: LlmProviderId, modelId: string) => void;
   onSync: () => Promise<void>;
-  onOpenSettings: () => void;
+  onOpenSettings?: () => void;
   compact?: boolean;
   labelPrefix?: string;
 }
@@ -41,12 +48,12 @@ const CAPABILITY_BADGES: Record<ModelCapability, { label: string; className: str
 
 export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   providers,
+  centralAi,
   selectedProviderId,
   selectedModelId,
   showHiddenModels,
   onSelect,
   onSync,
-  onOpenSettings,
   compact = false,
   labelPrefix,
 }) => {
@@ -66,6 +73,11 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
+  const currentSlot = useMemo(
+    () => centralAi?.models.find((m) => m.id === selectedModelId) || null,
+    [centralAi, selectedModelId]
+  );
+
   const currentProvider = providers.find((p) => p.id === selectedProviderId);
   const currentModel = useMemo(() => {
     const list = [
@@ -75,7 +87,12 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
     return list.find((m) => m.id === selectedModelId) || null;
   }, [currentProvider, selectedModelId]);
 
-  const anyConnected = providers.some((p) => p.connected && p.models.length > 0);
+  const centralReady = Boolean(centralAi?.configured && centralAi.models.some((m) => m.enabled));
+  const anyConnected =
+    centralReady || providers.some((p) => p.connected && p.models.length > 0);
+  const isCurrentActive =
+    (selectedProviderId === 'openrouter' && centralReady) || Boolean(currentProvider?.connected);
+
   const q = query.trim().toLowerCase();
 
   const handleSync = async (e: React.MouseEvent) => {
@@ -100,6 +117,28 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
     );
   };
 
+  const enabledCentralSlots = useMemo(() => {
+    const slots = centralAi?.models.filter((m) => m.enabled) || [];
+    if (!q) return slots;
+    return slots.filter(
+      (s) =>
+        s.label.toLowerCase().includes(q) ||
+        s.id.toLowerCase().includes(q) ||
+        s.providerTag.toLowerCase().includes(q)
+    );
+  }, [centralAi, q]);
+
+  const extraConnectedProviders = useMemo(
+    () =>
+      providers.filter(
+        (p) => p.id !== 'openrouter' && p.connected && p.models.length > 0
+      ),
+    [providers]
+  );
+
+  const displayLabel =
+    currentSlot?.label || currentModel?.label || selectedModelId || 'Select model';
+
   return (
     <div ref={rootRef} className="relative">
       <button
@@ -113,7 +152,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
       >
         <span
           className={`w-2 h-2 rounded-full shrink-0 ${
-            currentProvider?.connected
+            isCurrentActive
               ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
               : 'bg-slate-400'
           }`}
@@ -124,16 +163,18 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
         />
         <span className="font-medium text-slate-900 dark:text-[#F5F6FA] truncate max-w-[125px] sm:max-w-[200px]">
           {labelPrefix ? `${labelPrefix}: ` : ''}
-          {currentModel?.label || selectedModelId || 'Select model'}
+          {displayLabel}
         </span>
-        {currentModel && !compact && (
-          <span className="hidden md:inline-flex">{renderCapabilityBadge(currentModel.capability)}</span>
+        {!compact && (currentSlot || currentModel) && (
+          <span className="hidden md:inline-flex">
+            {renderCapabilityBadge(currentSlot?.capability || currentModel!.capability)}
+          </span>
         )}
         <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
       </button>
 
       {open && (
-        <div className="absolute left-0 mt-2.5 z-50 w-[310px] sm:w-[370px] rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#0D0F16]/95 backdrop-blur-xl shadow-2xl overflow-hidden animate-marco-fade">
+        <div className="absolute left-0 mt-2.5 z-50 w-[310px] sm:w-[375px] rounded-2xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-[#0D0F16]/95 backdrop-blur-xl shadow-2xl overflow-hidden animate-marco-fade">
           <div className="p-2.5 border-b border-slate-200/80 dark:border-white/[0.07] flex items-center gap-2">
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -149,34 +190,87 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
               type="button"
               onClick={handleSync}
               disabled={syncing}
-              title="Re-sync models from connected providers"
+              title="Refresh available server models"
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:border-[#E8805A]/60 hover:text-[#E8805A] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin' : ''}`} />
-              <span>Re-sync</span>
+              <span>Refresh</span>
             </button>
           </div>
 
-          <div className="max-h-[360px] overflow-y-auto p-1.5 space-y-2">
+          <div className="max-h-[370px] overflow-y-auto p-1.5 space-y-2">
             {!anyConnected && (
-              <div className="p-4 text-center space-y-2.5">
-                <p className="text-xs text-slate-600 dark:text-[#909BB3]">
-                  No API keys verified yet. Connect Groq, OpenAI, Anthropic, or Gemini to auto-populate models.
+              <div className="p-4 text-center space-y-1.5">
+                <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                  MARCO AI Gateway is awaiting server setup
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpen(false);
-                    onOpenSettings();
-                  }}
-                  className="inline-flex items-center justify-center rounded-xl marco-cta-gradient px-3.5 py-1.5 text-xs font-medium text-white cursor-pointer"
-                >
-                  Connect API Keys
-                </button>
+                <p className="text-[11px] text-slate-500 dark:text-[#909BB3]">
+                  No user API keys required. Once the administrator sets the server gateway key, all models appear automatically.
+                </p>
               </div>
             )}
 
-            {providers.map((provider) => {
+            {/* Centralized 4 MARCO Studio Models */}
+            {(enabledCentralSlots.length > 0 || centralAi) && (
+              <div className="rounded-xl border border-[#E8805A]/20 dark:border-[#E8805A]/20 bg-slate-50/70 dark:bg-white/[0.025] p-1">
+                <div className="flex items-center justify-between px-2.5 py-1.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        centralReady ? 'bg-emerald-400' : 'bg-amber-400'
+                      }`}
+                    />
+                    <ProviderLogo
+                      providerId="openrouter"
+                      className="w-3.5 h-3.5 text-[#E8805A]"
+                    />
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      MARCO Studio Models
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    {centralReady ? `${enabledCentralSlots.length} ready` : 'Offline'}
+                  </span>
+                </div>
+
+                <div className="space-y-0.5">
+                  {enabledCentralSlots.map((slot) => {
+                    const isSelected =
+                      selectedProviderId === 'openrouter' && selectedModelId === slot.id;
+                    return (
+                      <button
+                        key={slot.id}
+                        type="button"
+                        disabled={!centralReady}
+                        onClick={() => {
+                          onSelect('openrouter', slot.id);
+                          setOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                          isSelected
+                            ? 'bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] font-medium'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="inline-flex items-center justify-center rounded-md bg-slate-200/80 dark:bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                            {slot.providerTag}
+                          </span>
+                          <span className="truncate">{slot.label}</span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {renderCapabilityBadge(slot.capability)}
+                          {isSelected && <Check className="w-3.5 h-3.5 text-[#E8805A]" />}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Any extra server-connected providers (shown only when configured) */}
+            {extraConnectedProviders.map((provider) => {
               const chatModels = provider.models.filter(isChatCapableModel);
               const filteredModels = chatModels.filter(
                 (m) => !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
@@ -195,11 +289,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                 >
                   <div className="flex items-center justify-between px-2.5 py-1.5">
                     <div className="flex items-center gap-2">
-                      <span
-                        className={`w-2 h-2 rounded-full ${
-                          provider.connected ? 'bg-emerald-400' : 'bg-slate-400/70'
-                        }`}
-                      />
+                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
                       <ProviderLogo
                         providerId={provider.id}
                         className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300"
@@ -208,29 +298,56 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                         {provider.name}
                       </span>
                     </div>
-                    <span className="text-[11px] text-slate-400">
-                      {provider.connected ? `${chatModels.length} ready` : 'Not connected'}
-                    </span>
+                    <span className="text-[11px] text-slate-400">{chatModels.length} ready</span>
                   </div>
 
-                  {!provider.connected ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpen(false);
-                        onOpenSettings();
-                      }}
-                      className="w-full text-left px-2.5 py-1.5 text-[11px] text-[#E8805A] hover:underline cursor-pointer"
-                    >
-                      Add {provider.name} key in Settings →
-                    </button>
-                  ) : (
-                    <>
-                      <div className="space-y-0.5">
-                        {filteredModels.map((model: ClassifiedModel) => {
-                          const isSelected =
-                            model.providerId === selectedProviderId && model.id === selectedModelId;
-                          return (
+                  <div className="space-y-0.5">
+                    {filteredModels.map((model: ClassifiedModel) => {
+                      const isSelected =
+                        model.providerId === selectedProviderId && model.id === selectedModelId;
+                      return (
+                        <button
+                          key={model.id}
+                          type="button"
+                          onClick={() => {
+                            onSelect(provider.id, model.id);
+                            setOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] font-medium'
+                              : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/[0.05]'
+                          }`}
+                        >
+                          <span className="truncate">{model.label}</span>
+                          {renderCapabilityBadge(model.capability)}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {showHiddenModels && filteredHidden.length > 0 && (
+                    <div className="mt-1 pt-1 border-t border-slate-200/70 dark:border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedHidden((prev) => ({
+                            ...prev,
+                            [provider.id]: !prev[provider.id],
+                          }))
+                        }
+                        className="w-full flex items-center gap-1 px-2.5 py-1 text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        {isHiddenExpanded ? (
+                          <ChevronDown className="w-3 h-3" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3" />
+                        )}
+                        <span>Other models (hidden) ({filteredHidden.length})</span>
+                      </button>
+                      {isHiddenExpanded && (
+                        <div className="space-y-0.5 pl-2">
+                          {filteredHidden.map((model) => (
                             <button
                               key={model.id}
                               type="button"
@@ -238,61 +355,17 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                                 onSelect(provider.id, model.id);
                                 setOpen(false);
                               }}
-                              className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
-                                isSelected
-                                  ? 'bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] font-medium'
-                                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/[0.05]'
-                              }`}
+                              className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-white/[0.05] cursor-pointer"
                             >
                               <span className="truncate">{model.label}</span>
-                              {renderCapabilityBadge(model.capability)}
+                              <span className="truncate max-w-[110px] text-[10px] opacity-80">
+                                {model.hiddenReason || 'Non-chat'}
+                              </span>
                             </button>
-                          );
-                        })}
-                      </div>
-
-                      {showHiddenModels && filteredHidden.length > 0 && (
-                        <div className="mt-1 pt-1 border-t border-slate-200/70 dark:border-white/[0.06]">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedHidden((prev) => ({
-                                ...prev,
-                                [provider.id]: !prev[provider.id],
-                              }))
-                            }
-                            className="w-full flex items-center gap-1 px-2.5 py-1 text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                          >
-                            {isHiddenExpanded ? (
-                              <ChevronDown className="w-3 h-3" />
-                            ) : (
-                              <ChevronRight className="w-3 h-3" />
-                            )}
-                            <span>Other models (hidden) ({filteredHidden.length})</span>
-                          </button>
-                          {isHiddenExpanded && (
-                            <div className="space-y-0.5 pl-2">
-                              {filteredHidden.map((model) => (
-                                <button
-                                  key={model.id}
-                                  type="button"
-                                  onClick={() => {
-                                    onSelect(provider.id, model.id);
-                                    setOpen(false);
-                                  }}
-                                  className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-1 text-[11px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-white/[0.05] cursor-pointer"
-                                >
-                                  <span className="truncate">{model.label}</span>
-                                  <span className="truncate max-w-[110px] text-[10px] opacity-80">
-                                    {model.hiddenReason || 'Non-chat'}
-                                  </span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
+                          ))}
                         </div>
                       )}
-                    </>
+                    </div>
                   )}
                 </div>
               );

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import { createServer as createViteServer } from 'vite';
+import { withMarcoCreatorIdentity } from './shared/identity';
 import {
   chatRequestSchema,
   discoverKeySchema,
@@ -21,6 +22,14 @@ import {
   streamStatelessProviderChat,
 } from './server/adapters';
 import { ProviderFriendlyError } from './server/adapters/types';
+import { type AuthenticatedRequest, getUserBillingStatus, incrementUserDailyUsage, requireAuth } from './server/auth';
+import { createAuthRouter } from './server/authRoutes';
+import {
+  getCentralAiPublicConfig,
+  getCentralProviderSummary,
+  resolveCentralGateway,
+} from './server/centralAiService';
+import { getMarcoDb } from './server/db';
 import { logError, logInfo } from './server/logger';
 import { createRateLimiter, getClientIp } from './server/rateLimit';
 import {
@@ -28,6 +37,7 @@ import {
   fetchWeatherCardStateless,
   runWebSearchStateless,
 } from './server/webSearch';
+import { createWorkspaceRouter } from './server/workspaceRoutes';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,8 +100,9 @@ export async function createMarcoApp(options?: {
     const origin = req.headers.origin;
     if (origin && isOriginAllowed(req, allowedOrigins)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With, Authorization');
       res.setHeader('Vary', 'Origin');
     } else if (origin && req.path.startsWith('/api/')) {
       return res.status(403).json({ error: 'Origin not allowed.', code: 'CORS_FORBIDDEN' });
@@ -125,26 +136,38 @@ export async function createMarcoApp(options?: {
 
   /* --------------------------- Health & Config ----------------------------- */
 
+  // Initialize SQLite database safely (additive migrations only)
+  getMarcoDb();
+
   app.get('/healthz', (_req: Request, res: Response) => {
     res.json({ ok: true });
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, centralAiConfigured: resolveCentralGateway().configured });
   });
 
-  /* --------------------- Stateless Provider Discovery ---------------------- */
+  /* --------------------- Authentication & Workspace API -------------------- */
 
-  app.get('/api/models', async (_req: Request, res: Response) => {
+  app.use('/api/auth', createAuthRouter());
+  app.use('/api', createWorkspaceRouter());
+
+  /* --------------------- Protected Provider Discovery ---------------------- */
+
+  app.get('/api/models', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
     try {
-      const { providers, envKeys } = await getEnvProvidersOverview();
+      const centralAi = getCentralAiPublicConfig();
+      const centralProvider = getCentralProviderSummary();
+      const { providers: envProviders, envKeys } = await getEnvProvidersOverview();
+      const providers = [centralProvider, ...envProviders];
       logInfo('proxy_models_overview', {
         statusCode: 200,
-        provider: 'all',
+        provider: centralAi.configured ? centralAi.gateway : 'all',
         latencyMs: Date.now() - start,
       });
       return res.json({
+        centralAi,
         providers,
         envKeys,
         config: getStatelessWorkspaceConfig(),
@@ -163,7 +186,7 @@ export async function createMarcoApp(options?: {
     }
   });
 
-  app.post('/api/models/discover', ipRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/models/discover', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
     const parsed = discoverKeySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -205,10 +228,19 @@ export async function createMarcoApp(options?: {
     }
   });
 
-  /* ------------------------ Stateless SSE Chat Proxy ----------------------- */
+  /* ------------------------ Protected SSE Chat Proxy ----------------------- */
 
-  app.post('/api/chat', ipRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/chat', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
+    const authUser = req.authUser!;
+    const billingStatus = getUserBillingStatus(authUser.id);
+    if (billingStatus.usageToday >= billingStatus.dailyLimit) {
+      return res.status(429).json({
+        error: `Daily message limit (${billingStatus.dailyLimit}) reached for your ${billingStatus.plan.toUpperCase()} plan. Upgrade to Pro for higher limits.`,
+        code: 'DAILY_LIMIT_REACHED',
+      });
+    }
+
     const parsed = chatRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       logInfo('proxy_chat', {
@@ -254,7 +286,7 @@ export async function createMarcoApp(options?: {
       if (!res.writableEnded) controller.abort();
     });
 
-    let effectiveSystemPrompt = systemPrompt?.trim() || '';
+    let effectiveSystemPrompt = withMarcoCreatorIdentity(systemPrompt);
     let searchSources: SearchSource[] = [];
     let finalStatusCode = 200;
     let errorType: string | undefined;
@@ -310,6 +342,7 @@ export async function createMarcoApp(options?: {
         }
       }
 
+      incrementUserDailyUsage(authUser.id);
       sendEvent('done', {
         usage: { promptTokens, completionTokens },
         model: modelId,
@@ -363,9 +396,9 @@ export async function createMarcoApp(options?: {
     }
   });
 
-  /* ------------------------ Stateless Image & Utilities -------------------- */
+  /* ------------------------ Protected Image & Utilities -------------------- */
 
-  app.post('/api/image', ipRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/image', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
     const parsed = imageGenSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -411,7 +444,7 @@ export async function createMarcoApp(options?: {
     }
   });
 
-  app.post('/api/extras/weather', ipRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/extras/weather', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
     const parsed = weatherExtrasSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -442,7 +475,7 @@ export async function createMarcoApp(options?: {
     }
   });
 
-  app.post('/api/extras/places', ipRateLimiter, async (req: Request, res: Response) => {
+  app.post('/api/extras/places', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
     const parsed = placesExtrasSchema.safeParse(req.body);
     if (!parsed.success) {

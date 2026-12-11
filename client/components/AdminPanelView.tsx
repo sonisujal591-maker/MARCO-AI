@@ -16,8 +16,15 @@ import {
   Sliders,
   LogOut,
   RefreshCw,
+  Server,
   Sparkles,
 } from 'lucide-react';
+import type { CentralAiAdminConfig, CentralModelSlot, ModelCapability } from '../../shared/types';
+import {
+  fetchAdminCentralAiConfig,
+  testAdminCentralAiConfig,
+  updateAdminCentralAiConfig,
+} from '../services/api';
 import { MarcoLogo } from './MarcoLogo';
 
 interface UserItem {
@@ -53,6 +60,7 @@ interface AdminPanelViewProps {
   onClose: () => void;
   onLogout: () => void;
   showToast: (msg: string) => void;
+  onCentralAiUpdated?: () => Promise<void>;
 }
 
 const DEFAULT_CHIPS: SuggestionChip[] = [
@@ -96,8 +104,30 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   onClose,
   onLogout,
   showToast,
+  onCentralAiUpdated,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'logo' | 'chips' | 'settings' | 'users'>('logo');
+  const [activeSubTab, setActiveSubTab] = useState<
+    'ai_gateway' | 'logo' | 'chips' | 'settings' | 'users'
+  >('ai_gateway');
+
+  // Centralized AI Gateway state
+  const [aiConfig, setAiConfig] = useState<CentralAiAdminConfig | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiSaving, setAiSaving] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiTestResults, setAiTestResults] = useState<
+    Array<{
+      slot: 1 | 2 | 3 | 4;
+      modelId: string;
+      label: string;
+      enabled: boolean;
+      ok: boolean;
+      status: number;
+      message: string;
+    }> | null
+  >(null);
 
   // Logo state
   const [logoPreview, setLogoPreview] = useState<string | null>(() => {
@@ -180,6 +210,79 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   useEffect(() => {
     localStorage.setItem('marco_users', JSON.stringify(usersList));
   }, [usersList]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'ai_gateway') return;
+    let active = true;
+    setAiLoading(true);
+    setAiError(null);
+    fetchAdminCentralAiConfig()
+      .then((cfg) => {
+        if (active) setAiConfig(cfg);
+      })
+      .catch((err) => {
+        if (active) {
+          setAiError(err instanceof Error ? err.message : 'Unable to load AI Gateway config.');
+        }
+      })
+      .finally(() => {
+        if (active) setAiLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeSubTab]);
+
+  const handleUpdateSlot = (slotNum: 1 | 2 | 3 | 4, patch: Partial<CentralModelSlot>) => {
+    setAiConfig((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        models: prev.models.map((m) => (m.slot === slotNum ? { ...m, ...patch } : m)),
+      };
+    });
+  };
+
+  const handleSaveAiConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!aiConfig) return;
+    setAiSaving(true);
+    setAiError(null);
+    setAiNotice(null);
+    try {
+      const updated = await updateAdminCentralAiConfig({
+        defaultModelId: aiConfig.defaultModelId,
+        models: aiConfig.models,
+      });
+      setAiConfig(updated);
+      await onCentralAiUpdated?.();
+      setAiNotice('Centralized 4-model gateway configuration saved.');
+      showToast('AI Gateway settings updated!');
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Failed to save AI Gateway settings.');
+    } finally {
+      setAiSaving(false);
+    }
+  };
+
+  const handleTestAiConfig = async () => {
+    setAiTesting(true);
+    setAiError(null);
+    setAiNotice(null);
+    try {
+      const res = await testAdminCentralAiConfig();
+      setAiTestResults(res.results);
+      if (res.ok) {
+        setAiNotice('Gateway connectivity check completed.');
+      } else if (!res.configured) {
+        setAiError('Server API key is missing. Set OPENROUTER_API_KEY in server environment variables.');
+      }
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Unable to test AI Gateway models.');
+    } finally {
+      setAiTesting(false);
+    }
+  };
 
   // Handle Logo Upload
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -348,6 +451,19 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         <aside className="w-full md:w-64 bg-white/70 dark:bg-[#08090E] border-b md:border-b-0 md:border-r border-black/[0.08] dark:border-white/[0.08] p-3 md:p-4 flex md:flex-col gap-1.5 overflow-x-auto shrink-0">
           <button
             type="button"
+            onClick={() => setActiveSubTab('ai_gateway')}
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeSubTab === 'ai_gateway'
+                ? 'bg-[#E8805A]/15 text-[#E8805A] font-semibold'
+                : 'text-[#4B5565] dark:text-[#909BB3] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+            }`}
+          >
+            <Server className="w-4 h-4" />
+            <span>AI Gateway &amp; 4 Models</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveSubTab('logo')}
             className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeSubTab === 'logo'
@@ -401,6 +517,217 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
         {/* Admin Content Pane */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+          {/* SECTION 0: CENTRALIZED AI GATEWAY & 4 MODELS */}
+          {activeSubTab === 'ai_gateway' && (
+            <div className="max-w-4xl space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <h2 className="font-serif-display text-xl font-medium">
+                    Centralized AI Gateway &amp; 4 Studio Models
+                  </h2>
+                  <p className="text-xs text-[#647087] dark:text-[#909BB3]">
+                    All users share one centralized backend gateway key configured in server environment variables (<code className="font-mono-code">OPENROUTER_API_KEY</code> or <code className="font-mono-code">CENTRAL_AI_API_KEY</code>).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleTestAiConfig}
+                  disabled={aiTesting || aiLoading}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-black/[0.1] dark:border-white/[0.14] bg-white/70 dark:bg-white/[0.04] px-4 py-2 text-xs font-medium hover:border-[#E8805A]/60 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${aiTesting ? 'animate-spin' : ''}`} />
+                  <span>{aiTesting ? 'Testing 4 Models...' : 'Test All 4 Models'}</span>
+                </button>
+              </div>
+
+              {aiLoading && (
+                <div className="rounded-2xl border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-6 text-xs text-[#647087] dark:text-[#909BB3]">
+                  Loading gateway status...
+                </div>
+              )}
+
+              {aiConfig && (
+                <form onSubmit={handleSaveAiConfig} className="space-y-5">
+                  <div className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-5 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs shadow-sm">
+                    <div>
+                      <div className="text-[11px] text-[#647087] dark:text-[#909BB3]">Server Key Status</div>
+                      <div className="mt-1 flex items-center gap-2 font-semibold">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            aiConfig.configured ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                        />
+                        <span>
+                          {aiConfig.configured
+                            ? `Configured (${aiConfig.keyHint || 'env'})`
+                            : 'Not Configured'}
+                        </span>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#647087] dark:text-[#909BB3]">Gateway Provider</div>
+                      <div className="mt-1 font-semibold uppercase">{aiConfig.gateway}</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#647087] dark:text-[#909BB3]">Default Active Model</div>
+                      <select
+                        value={aiConfig.defaultModelId}
+                        onChange={(e) =>
+                          setAiConfig({ ...aiConfig, defaultModelId: e.target.value })
+                        }
+                        className="mt-1 w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:outline-none focus:border-[#E8805A]"
+                      >
+                        {aiConfig.models
+                          .filter((m) => m.enabled)
+                          .map((m) => (
+                            <option key={m.slot} value={m.id}>
+                              Slot {m.slot}: {m.label}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {aiConfig.models.map((slot) => (
+                      <div
+                        key={slot.slot}
+                        className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-5 space-y-3 shadow-sm"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-semibold text-[#E8805A]">
+                            Model Slot {slot.slot}
+                          </span>
+                          <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={slot.enabled}
+                              onChange={(e) =>
+                                handleUpdateSlot(slot.slot, { enabled: e.target.checked })
+                              }
+                              className="accent-[#E8805A]"
+                            />
+                            <span>{slot.enabled ? 'Enabled' : 'Disabled'}</span>
+                          </label>
+                        </div>
+
+                        <div className="space-y-2.5 text-xs">
+                          <div>
+                            <label className="block text-[11px] text-[#647087] dark:text-[#909BB3] mb-1">
+                              Gateway Model ID
+                            </label>
+                            <input
+                              type="text"
+                              value={slot.id}
+                              onChange={(e) => handleUpdateSlot(slot.slot, { id: e.target.value })}
+                              required
+                              className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-1.5 font-mono-code text-xs focus:outline-none focus:border-[#E8805A]"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[11px] text-[#647087] dark:text-[#909BB3] mb-1">
+                                Display Label
+                              </label>
+                              <input
+                                type="text"
+                                value={slot.label}
+                                onChange={(e) =>
+                                  handleUpdateSlot(slot.slot, { label: e.target.value })
+                                }
+                                required
+                                className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-1.5 text-xs focus:outline-none focus:border-[#E8805A]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] text-[#647087] dark:text-[#909BB3] mb-1">
+                                Provider Tag
+                              </label>
+                              <input
+                                type="text"
+                                value={slot.providerTag}
+                                onChange={(e) =>
+                                  handleUpdateSlot(slot.slot, { providerTag: e.target.value })
+                                }
+                                required
+                                className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-1.5 text-xs focus:outline-none focus:border-[#E8805A]"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] text-[#647087] dark:text-[#909BB3] mb-1">
+                              Capability
+                            </label>
+                            <select
+                              value={slot.capability}
+                              onChange={(e) =>
+                                handleUpdateSlot(slot.slot, {
+                                  capability: e.target.value as ModelCapability,
+                                })
+                              }
+                              className="w-full rounded-xl border border-black/[0.1] dark:border-white/[0.12] bg-[#F6F7FB] dark:bg-white/[0.04] px-3 py-1.5 text-xs focus:outline-none focus:border-[#E8805A]"
+                            >
+                              <option value="chat">Chat</option>
+                              <option value="vision">Vision</option>
+                              <option value="reasoning">Reasoning</option>
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {aiTestResults && (
+                    <div className="rounded-[20px] border border-black/[0.08] dark:border-white/[0.08] bg-white dark:bg-[#0D0F16]/95 p-4 space-y-2 text-xs">
+                      <div className="font-semibold">Live Model Connectivity Results</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {aiTestResults.map((r) => (
+                          <div
+                            key={r.slot}
+                            className="rounded-xl border border-black/[0.06] dark:border-white/[0.06] p-2.5 flex items-start justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium truncate">
+                                Slot {r.slot}: {r.label}
+                              </div>
+                              <div className="text-[11px] text-[#647087] dark:text-[#909BB3]">
+                                {r.message}
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                r.ok
+                                  ? 'bg-emerald-500/15 text-emerald-500'
+                                  : 'bg-red-500/15 text-red-500'
+                              }`}
+                            >
+                              {r.ok ? 'PASS' : `ERR ${r.status}`}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {aiError && <p className="text-xs text-red-500">{aiError}</p>}
+                  {aiNotice && <p className="text-xs text-emerald-500">{aiNotice}</p>}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={aiSaving}
+                      className="marco-cta-gradient rounded-full text-white px-5 py-2.5 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      {aiSaving ? 'Saving...' : 'Save 4-Model Configuration'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
+
           {/* SECTION A: LOGO MANAGEMENT */}
           {activeSubTab === 'logo' && (
             <div className="max-w-2xl space-y-6">

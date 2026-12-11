@@ -1,11 +1,24 @@
+import type { BillingCycle, PlanId } from '../../shared/plans';
 import type {
+  AuthStatus,
+  BillingStatusResponse,
+  CentralAiAdminConfig,
+  CentralAiPublicConfig,
+  CentralModelSlot,
+  Conversation,
   GuestConfig,
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
+  MarcoSettings,
+  PaymentMethodType,
+  PaymentTransactionRecord,
+  Project,
+  PromptTemplate,
   ProviderSummary,
   SearchSource,
   UploadedFilePayload,
+  UserPublic,
 } from '../../shared/types';
 
 export class ApiClientError extends Error {
@@ -27,6 +40,12 @@ export class ApiClientError extends Error {
   }
 }
 
+let sessionExpiredHandler: (() => void) | null = null;
+
+export function setSessionExpiredHandler(cb: (() => void) | null): void {
+  sessionExpiredHandler = cb;
+}
+
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set('X-Requested-With', 'marco-ai');
@@ -36,6 +55,7 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
 
   const res = await fetch(url, {
     ...init,
+    credentials: 'include',
     headers,
   });
 
@@ -48,6 +68,9 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+      sessionExpiredHandler?.();
+    }
     throw new ApiClientError(
       typeof json.error === 'string' ? json.error : `Request failed (${res.status})`,
       {
@@ -62,16 +85,299 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   return json as T;
 }
 
+/* ---------------------------- Auth Endpoints ------------------------------- */
+
+export function fetchAuthStatus(): Promise<AuthStatus> {
+  return requestJson<AuthStatus>('/api/auth/me');
+}
+
+export function bootstrapAdminAccount(payload: {
+  name: string;
+  email: string;
+  password: string;
+  confirmPassword: string;
+  countryCode?: string;
+  phoneNumber?: string;
+}): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/bootstrap', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function signUpWithEmail(payload: {
+  name: string;
+  email: string;
+  password: string;
+  confirmPassword: string;
+  otpVerificationToken?: string;
+}): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/signup/email', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function signInWithEmail(payload: {
+  email: string;
+  password: string;
+}): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/login/email', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function signInWithPhone(payload: {
+  countryCode: string;
+  phoneNumber: string;
+  password: string;
+}): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/login/phone', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function sendOtpChallenge(payload: {
+  channel: 'sms' | 'email';
+  purpose: 'signup' | 'login' | 'reset_password' | 'verify_phone';
+  email?: string;
+  countryCode?: string;
+  phoneNumber?: string;
+}): Promise<{
+  ok: boolean;
+  channel: 'sms' | 'email';
+  purpose: string;
+  targetMasked: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+}> {
+  return requestJson('/api/auth/otp/send', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyOtpChallenge(payload: {
+  channel: 'sms' | 'email';
+  purpose: 'signup' | 'login' | 'reset_password' | 'verify_phone';
+  email?: string;
+  countryCode?: string;
+  phoneNumber?: string;
+  code: string;
+}): Promise<{
+  ok: boolean;
+  authenticated: boolean;
+  user?: UserPublic;
+  billing?: BillingStatusResponse;
+  verificationToken?: string;
+}> {
+  return requestJson('/api/auth/otp/verify', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function completePhoneSignUp(payload: {
+  verificationToken: string;
+  name: string;
+  email?: string;
+  password?: string;
+  confirmPassword?: string;
+}): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/signup/phone', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function signInWithGoogleCredential(
+  credential: string
+): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/google', {
+    method: 'POST',
+    body: JSON.stringify({ credential }),
+  });
+}
+
+export function resetPasswordWithOtp(payload: {
+  resetToken: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ ok: boolean; user: UserPublic; billing: BillingStatusResponse; expiresAt: string }> {
+  return requestJson('/api/auth/password/reset', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function changeAccountPassword(payload: {
+  currentPassword?: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ ok: boolean; user: UserPublic }> {
+  return requestJson('/api/auth/password/change', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateAccountProfile(payload: {
+  name: string;
+}): Promise<{ ok: boolean; user: UserPublic }> {
+  return requestJson('/api/auth/profile', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function logoutAccount(): Promise<{ ok: boolean }> {
+  return requestJson('/api/auth/logout', { method: 'POST' });
+}
+
+/* ------------------------- Workspace & Billing API ------------------------- */
+
+export function listServerConversations(): Promise<{ conversations: Conversation[] }> {
+  return requestJson('/api/conversations');
+}
+
+export function saveServerConversation(conv: Conversation): Promise<{ ok: boolean }> {
+  return requestJson(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(conv),
+  });
+}
+
+export function deleteServerConversation(id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/conversations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listServerProjects(): Promise<{ projects: Project[] }> {
+  return requestJson('/api/projects');
+}
+
+export function saveServerProject(project: Project): Promise<{ ok: boolean }> {
+  return requestJson(`/api/projects/${encodeURIComponent(project.id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(project),
+  });
+}
+
+export function deleteServerProject(id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/projects/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function listServerPrompts(): Promise<{ prompts: PromptTemplate[] }> {
+  return requestJson('/api/prompts');
+}
+
+export function saveServerPrompt(prompt: PromptTemplate): Promise<{ ok: boolean }> {
+  return requestJson(`/api/prompts/${encodeURIComponent(prompt.id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(prompt),
+  });
+}
+
+export function deleteServerPrompt(id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/prompts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function fetchServerSettings(): Promise<{ settings: MarcoSettings | null }> {
+  return requestJson('/api/user/settings');
+}
+
+export function saveServerSettings(
+  settings: MarcoSettings
+): Promise<{ ok: boolean; settings: MarcoSettings }> {
+  return requestJson('/api/user/settings', {
+    method: 'PUT',
+    body: JSON.stringify(settings),
+  });
+}
+
+export function fetchServerBillingStatus(): Promise<{ billing: BillingStatusResponse }> {
+  return requestJson('/api/billing/me');
+}
+
+export function listServerTransactions(): Promise<{ transactions: PaymentTransactionRecord[] }> {
+  return requestJson('/api/billing/transactions');
+}
+
+export function upgradeServerBillingPlan(payload: {
+  billingCycle: BillingCycle;
+  paymentMethod: PaymentMethodType;
+  paymentDetailsMasked?: string;
+}): Promise<{ ok: boolean; billing: BillingStatusResponse; transaction: PaymentTransactionRecord }> {
+  return requestJson('/api/billing/upgrade', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function cancelServerBillingPlan(): Promise<{ ok: boolean; billing: BillingStatusResponse }> {
+  return requestJson('/api/billing/cancel', {
+    method: 'POST',
+  });
+}
+
+export type { PlanId };
+
 export function checkProxyHealth(): Promise<{ ok: boolean }> {
   return requestJson<{ ok: boolean }>('/api/health');
 }
 
 export function fetchEnvModels(): Promise<{
+  centralAi?: CentralAiPublicConfig;
   providers: ProviderSummary[];
   envKeys: IntegrationKeyStatus[];
   config: GuestConfig;
 }> {
   return requestJson('/api/models');
+}
+
+export async function fetchAdminCentralAiConfig(): Promise<CentralAiAdminConfig> {
+  const res = await requestJson<{ config: CentralAiAdminConfig }>('/api/admin/ai-config');
+  return res.config;
+}
+
+export async function updateAdminCentralAiConfig(payload: {
+  defaultModelId: string;
+  models: CentralModelSlot[];
+}): Promise<CentralAiAdminConfig> {
+  const res = await requestJson<{ ok: boolean; config: CentralAiAdminConfig }>(
+    '/api/admin/ai-config',
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  );
+  return res.config;
+}
+
+export function testAdminCentralAiConfig(): Promise<{
+  ok: boolean;
+  gateway: 'openrouter' | 'groq' | 'custom';
+  configured: boolean;
+  results: Array<{
+    slot: 1 | 2 | 3 | 4;
+    modelId: string;
+    label: string;
+    enabled: boolean;
+    ok: boolean;
+    status: number;
+    message: string;
+  }>;
+}> {
+  return requestJson('/api/admin/ai-config/test', {
+    method: 'POST',
+  });
 }
 
 export function discoverIntegrationKey(
@@ -145,6 +451,7 @@ export async function streamChatCompletion(
     try {
       res = await fetch('/api/chat', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'marco-ai',
@@ -183,6 +490,9 @@ export async function streamChatCompletion(
     }
 
     if (!res.ok || !res.body) {
+      if (res.status === 401) {
+        sessionExpiredHandler?.();
+      }
       const errJson = (await res.json().catch(() => ({}))) as {
         message?: string;
         error?: string;

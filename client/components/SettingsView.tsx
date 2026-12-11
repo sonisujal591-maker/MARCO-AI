@@ -8,16 +8,19 @@ import {
   HardDrive,
   KeyRound,
   Lock,
+  LogOut,
   RefreshCw,
   Shield,
   Sliders,
   Sparkles,
   Trash2,
   Upload,
+  User,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
 import type {
   BillingStatusResponse,
+  CentralAiPublicConfig,
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
@@ -26,9 +29,13 @@ import type {
   UiLanguage,
   UserPublic,
 } from '../../shared/types';
-import { discoverIntegrationKey } from '../services/api';
 import {
-  changeLocalAccountPassword,
+  changeAccountPassword,
+  discoverIntegrationKey,
+  saveServerSettings,
+  updateAccountProfile,
+} from '../services/api';
+import {
   clearAllLocalData,
   exportFullBackup,
   getStorageUsageEstimate,
@@ -43,6 +50,7 @@ interface SettingsViewProps {
   userId: string;
   currentUser: UserPublic | null;
   billing: BillingStatusResponse | null;
+  centralAi?: CentralAiPublicConfig | null;
   language: UiLanguage;
   settings: MarcoSettings;
   providers: ProviderSummary[];
@@ -51,6 +59,8 @@ interface SettingsViewProps {
   onOpenSignIn: () => void;
   onOpenPricing: () => void;
   onSettingsUpdated: (next: MarcoSettings) => void;
+  onUserUpdated?: (next: UserPublic) => void;
+  onLogout?: () => void;
   onSyncModels: () => Promise<void>;
   onWorkspaceDataChanged: () => Promise<void>;
   onDataCleared: () => Promise<void>;
@@ -65,6 +75,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   userId,
   currentUser,
   billing,
+  centralAi,
   language,
   settings,
   providers,
@@ -73,6 +84,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onOpenSignIn,
   onOpenPricing,
   onSettingsUpdated,
+  onUserUpdated,
+  onLogout,
   onSyncModels,
   onWorkspaceDataChanged,
   onDataCleared,
@@ -86,6 +99,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [savingSettings, setSavingSettings] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
+
+  const [profileName, setProfileName] = useState(currentUser?.name || '');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -109,6 +127,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
+
+  useEffect(() => {
+    setProfileName(currentUser?.name || '');
+  }, [currentUser?.name]);
 
   useEffect(() => {
     getStorageUsageEstimate().then(setStorageStats).catch(() => undefined);
@@ -168,8 +190,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setSaveNotice(null);
     try {
       const saved = await saveLocalSettings(userId, draft);
+      if (currentUser) {
+        await saveServerSettings(saved);
+      }
       onSettingsUpdated(saved);
-      setSaveNotice('Preferences encrypted & saved on this device.');
+      setSaveNotice(
+        currentUser
+          ? 'Preferences saved to your account & device.'
+          : 'Preferences encrypted & saved on this device.'
+      );
       window.setTimeout(() => setSaveNotice(null), 2400);
     } catch (err) {
       setSaveNotice(err instanceof Error ? err.message : 'Could not save preferences.');
@@ -178,13 +207,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    setProfileError(null);
+    setProfileNotice(null);
+    const trimmed = profileName.trim();
+    if (trimmed.length < 2) {
+      setProfileError('Name must be at least 2 characters.');
+      return;
+    }
+    setSavingProfile(true);
+    try {
+      const res = await updateAccountProfile({ name: trimmed });
+      onUserUpdated?.(res.user);
+      setProfileNotice('Profile name updated.');
+      window.setTimeout(() => setProfileNotice(null), 2400);
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : 'Could not update profile.');
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
     setPwError(null);
     setPwNotice(null);
-    if (newPassword.length < 6) {
-      setPwError('New password must be at least 6 characters.');
+    if (newPassword.length < 8) {
+      setPwError('New password must be at least 8 characters.');
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -194,13 +246,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     setChangingPw(true);
     try {
-      await changeLocalAccountPassword(currentUser.id, currentPassword, newPassword);
+      const res = await changeAccountPassword({
+        ...(currentUser.hasPassword ? { currentPassword } : {}),
+        newPassword,
+        confirmPassword: confirmNewPassword,
+      });
+      onUserUpdated?.(res.user);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      setPwNotice('Local profile password updated.');
+      setPwNotice(
+        currentUser.hasPassword ? 'Account password updated.' : 'Account password set successfully.'
+      );
     } catch (err) {
-      setPwError(err instanceof Error ? err.message : 'Could not change password.');
+      setPwError(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
       setChangingPw(false);
     }
@@ -261,7 +320,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const allAvailableModels = providers.flatMap((p) => p.models);
+  const allAvailableModels = [
+    ...(centralAi?.models
+      .filter((m) => m.enabled)
+      .map((slot) => ({
+        id: slot.id,
+        label: `${slot.providerTag} · ${slot.label}`,
+        providerId: 'openrouter' as LlmProviderId,
+        capability: slot.capability,
+      })) || []),
+    ...providers
+      .filter((p) => p.id !== 'openrouter' && p.connected)
+      .flatMap((p) =>
+        p.models.map((m) => ({
+          id: m.id,
+          label: m.label,
+          providerId: m.providerId,
+          capability: m.capability,
+        }))
+      ),
+  ];
 
   const renderKeyGroup = (title: string, subtitle: string, items: IntegrationKeyStatus[]) => (
     <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
@@ -381,24 +459,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <p className="text-xs text-slate-500 dark:text-[#909BB3]">
                 {currentUser ? (
                   <>
-                    Local profile: <strong>{currentUser.email}</strong> ({currentUser.role}). Chats & AES-GCM keys live only in this browser.
+                    Signed in as <strong>{currentUser.name || currentUser.email}</strong> ({currentUser.role}). Workspace syncs securely with automatic 24/7 AI gateway connectivity.
                   </>
                 ) : (
-                  'Default local workspace. All chats, files, and AES-GCM encrypted keys live in your browser IndexedDB.'
+                  'Workspace settings & preferences.'
                 )}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {!currentUser && (
+            {!currentUser ? (
               <button
                 type="button"
                 onClick={onOpenSignIn}
                 className="marco-gradient-border rounded-full px-4 py-1.5 text-xs font-semibold text-slate-900 dark:text-[#F5F6FA] cursor-pointer"
               >
-                Profiles / Sign in
+                Sign in
               </button>
+            ) : (
+              onLogout && (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/10 bg-white/80 dark:bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-red-400/60 hover:text-red-500 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{strings.logout}</span>
+                </button>
+              )
             )}
             <button
               type="button"
@@ -407,7 +496,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/10 bg-white/80 dark:bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-[#E8805A] cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
-              <span>Re-sync proxy models</span>
+              <span>Refresh studio models</span>
             </button>
           </div>
         </div>
@@ -415,9 +504,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <div className="rounded-2xl border border-[#E8805A]/25 bg-[#E8805A]/8 px-4 py-3 flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
           <Shield className="w-4 h-4 text-[#E8805A] shrink-0" />
           <span>
-            Your API keys are encrypted with Web Crypto AES-GCM inside your browser&apos;s IndexedDB and sent only per request through the stateless proxy—never stored or logged on any MARCO AI server.
+            All AI requests route through MARCO AI&apos;s centralized server gateway. API credentials stay strictly on the backend and are never exposed or required from users.
           </span>
         </div>
+
+        {/* Account Profile Card */}
+        {currentUser && (
+          <form
+            onSubmit={handleSaveProfile}
+            className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#090B11]/90 backdrop-blur-md p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <User className="w-4 h-4 text-[#E8805A]" />
+                <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                  Account Profile
+                </h3>
+              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] px-2.5 py-1 text-[11px] font-semibold uppercase">
+                {currentUser.role} · {currentUser.authProvider || 'password'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-[#909BB3] mb-1">
+                  Display Name
+                </label>
+                <input
+                  type="text"
+                  value={profileName}
+                  onChange={(e) => setProfileName(e.target.value)}
+                  required
+                  minLength={2}
+                  className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block text-[11px] font-medium text-slate-600 dark:text-[#909BB3]">
+                  Verified Identifiers
+                </span>
+                <div className="rounded-xl border border-slate-200 dark:border-white/[0.07] bg-slate-50 dark:bg-[#050507] px-3 py-2 space-y-1 text-slate-700 dark:text-[#CBD4E6]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate">{currentUser.email}</span>
+                    {currentUser.emailVerified && (
+                      <span className="text-[10px] text-emerald-500 font-semibold shrink-0">Verified</span>
+                    )}
+                  </div>
+                  {currentUser.phoneNumber && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate">{currentUser.phoneNumber}</span>
+                      {currentUser.phoneVerified && (
+                        <span className="text-[10px] text-emerald-500 font-semibold shrink-0">Verified</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {profileError && <p className="text-xs text-red-600 dark:text-red-400">{profileError}</p>}
+            {profileNotice && <p className="text-xs text-emerald-600 dark:text-emerald-400">{profileNotice}</p>}
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="rounded-full marco-cta-gradient px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {savingProfile ? 'Saving...' : 'Save Profile'}
+              </button>
+            </div>
+          </form>
+        )}
 
         {/* Data & Privacy Section */}
         <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
@@ -514,23 +673,79 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
 
-        {renderKeyGroup(
-          'AI Model Providers',
-          'Paste a key and click Verify. Verified keys are encrypted with AES-GCM inside browser IndexedDB.',
-          keys.filter((k) => k.category === 'llm')
-        )}
+        {/* Centralized MARCO AI Gateway Status */}
+        <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                Centralized AI Gateway (24/7 Server Connection)
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-[#909BB3] mt-0.5">
+                All studio models are permanently connected through the MARCO AI server gateway—no API key setup required.
+              </p>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
+                centralAi?.configured
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  centralAi?.configured ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+              />
+              {centralAi?.configured ? '24/7 Gateway Active' : 'Awaiting Server Setup'}
+            </span>
+          </div>
 
-        {renderKeyGroup(
-          'Web Search Grounding (Optional)',
-          'Connect Tavily or Brave Search in your browser to ground answers with live cited web results.',
-          keys.filter((k) => k.category === 'search')
-        )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {(centralAi?.models || []).map((slot) => (
+              <div
+                key={slot.slot}
+                className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/80 dark:bg-[#07080C] p-3.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ProviderLogo providerId="openrouter" className="w-4 h-4 text-[#E8805A] shrink-0" />
+                    <span className="text-xs font-semibold text-slate-900 dark:text-[#F5F6FA] truncate">
+                      {slot.label}
+                    </span>
+                  </div>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase shrink-0 ${
+                      slot.enabled
+                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                        : 'bg-slate-200 dark:bg-white/[0.08] text-slate-500'
+                    }`}
+                  >
+                    {slot.enabled ? 'Ready' : 'Disabled'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-[#909BB3]">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    {slot.providerTag}
+                  </span>
+                  <span>•</span>
+                  <span className="uppercase">{slot.capability}</span>
+                </div>
+                {slot.description && (
+                  <p className="text-[11px] text-slate-500 dark:text-[#909BB3] line-clamp-2">
+                    {slot.description}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
 
-        {renderKeyGroup(
-          'Optional Utility Cards',
-          'Enable live weather and places lookup cards directly from MARCO AI.',
-          keys.filter((k) => k.category === 'optional')
-        )}
+        {currentUser?.role === 'admin' &&
+          renderKeyGroup(
+            'Optional Search & Utility Keys (Admin Only)',
+            'Optional browser keys for Tavily/Brave web grounding or Weather/Places utility cards.',
+            keys.filter((k) => k.category === 'search' || k.category === 'optional')
+          )}
 
         {/* Model & Workspace Preferences */}
         <form
@@ -729,39 +944,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </form>
 
-        {/* Change Local Profile Password */}
+        {/* Set or Change Account Password */}
         {currentUser && (
           <form
             onSubmit={handleChangePassword}
-            className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4"
+            className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#090B11]/90 backdrop-blur-md p-5 space-y-4"
           >
             <div className="flex items-center gap-2">
               <Lock className="w-4 h-4 text-[#E8805A]" />
               <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
-                Change Local Profile Password
+                {currentUser.hasPassword ? 'Change Account Password' : 'Set Account Password'}
               </h3>
             </div>
             <p className="text-xs text-slate-500 dark:text-[#909BB3]">
-              Update the password for <strong>{currentUser.email}</strong> on this device.
+              {currentUser.hasPassword
+                ? `Update the password for ${currentUser.email}.`
+                : `Set a password for ${currentUser.email} so you can also sign in with password alongside OTP or Google.`}
             </p>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <input
-                type="password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="Current password"
-                autoComplete="current-password"
-                required
-                className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
-              />
+            <div className={`grid grid-cols-1 ${currentUser.hasPassword ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
+              {currentUser.hasPassword && (
+                <input
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Current password"
+                  autoComplete="current-password"
+                  required
+                  className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
+                />
+              )}
               <input
                 type="password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="New password (min 6 chars)"
+                placeholder="New password (min 8 chars)"
                 autoComplete="new-password"
                 required
+                minLength={8}
                 className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               />
               <input
@@ -771,6 +991,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 placeholder="Confirm new password"
                 autoComplete="new-password"
                 required
+                minLength={8}
                 className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
               />
             </div>
@@ -784,7 +1005,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 disabled={changingPw}
                 className="rounded-full border border-slate-300 dark:border-white/15 hover:border-[#E8805A] px-4 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer disabled:opacity-50"
               >
-                {changingPw ? 'Updating...' : 'Update Password'}
+                {changingPw
+                  ? 'Updating...'
+                  : currentUser.hasPassword
+                  ? 'Update Password'
+                  : 'Set Password'}
               </button>
             </div>
           </form>

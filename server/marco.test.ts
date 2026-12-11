@@ -444,7 +444,33 @@ test('provider error mapping translates 401/403, 429, 404, and network failures 
   }
 });
 
-test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE passthrough, and rate limit', async () => {
+function extractCookieValue(res: globalThis.Response, name: string): string | null {
+  const getSetCookie = (res.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+  const cookies = typeof getSetCookie === 'function' ? getSetCookie.call(res.headers) : [];
+  for (const raw of cookies) {
+    const first = raw.split(';')[0] || '';
+    const eq = first.indexOf('=');
+    if (eq !== -1 && first.slice(0, eq).trim() === name) {
+      return `${name}=${first.slice(eq + 1).trim()}`;
+    }
+  }
+  const single = res.headers.get('set-cookie');
+  if (single) {
+    const match = single.match(new RegExp(`${name}=([^;]+)`));
+    if (match) return `${name}=${match[1]}`;
+  }
+  return null;
+}
+
+test('authenticated proxy enforces 401 when logged out, supports bootstrap/login/logout, CORS, SSE passthrough, and rate limit', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-1-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+
   const mockProvider = http.createServer((req, res) => {
     if (req.url === '/openai/models') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -478,12 +504,56 @@ test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE 
   try {
     assert.equal(getStatelessWorkspaceConfig().rateLimitPerHour, 3);
 
-    // 1. Health check returns { ok: true }
+    // 1. Health check returns { ok: true, centralAiConfigured: boolean }
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
-    assert.deepEqual(await healthRes.json(), { ok: true });
+    const healthJson = (await healthRes.json()) as { ok: boolean; centralAiConfigured: boolean };
+    assert.equal(healthJson.ok, true);
+    assert.equal(typeof healthJson.centralAiConfigured, 'boolean');
 
-    // 2. Env overview & transient key discovery
+    // 2. Unauthenticated requests to protected AI & workspace endpoints are blocked with 401
+    for (const [method, endpoint] of [
+      ['GET', '/api/models'],
+      ['POST', '/api/chat'],
+      ['POST', '/api/image'],
+      ['GET', '/api/conversations'],
+      ['GET', '/api/user/settings'],
+    ] as const) {
+      const blocked = await fetch(`${baseUrl}${endpoint}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+        ...(method === 'POST' ? { body: JSON.stringify({}) } : {}),
+      });
+      assert.equal(blocked.status, 401, `${method} ${endpoint} must require authentication`);
+    }
+
+    // 3. /api/auth/me reports needsBootstrap: true before first user
+    const meBefore = (await (await fetch(`${baseUrl}/api/auth/me`)).json()) as {
+      authenticated: boolean;
+      needsBootstrap: boolean;
+      providersStatus: { smsConfigured: boolean; emailOtpConfigured: boolean };
+    };
+    assert.equal(meBefore.authenticated, false);
+    assert.equal(meBefore.needsBootstrap, true);
+    assert.equal(meBefore.providersStatus.smsConfigured, false);
+    assert.equal(meBefore.providersStatus.emailOtpConfigured, false);
+
+    // 4. Bootstrap initial admin account and verify cookie session
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Sujal Soni',
+        email: 'admin@marco.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const cookie = extractCookieValue(bootRes, 'marco_session');
+    assert.ok(cookie, 'Bootstrap must issue HttpOnly marco_session cookie');
+
+    // 5. Env overview & transient key discovery
     const overview = await getEnvProvidersOverview();
     const openAiEnv = overview.providers.find((p) => p.id === 'openai');
     assert.equal(openAiEnv?.connected, true);
@@ -493,25 +563,30 @@ test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE 
     assert.equal(disc.status.connected, true);
     assert.equal(disc.status.last4, '5432');
 
-    // 3. CORS blocks disallowed origin on /api/*
+    // 6. CORS blocks disallowed origin on /api/* and allows configured origin
     const blockedCors = await fetch(`${baseUrl}/api/models`, {
-      headers: { Origin: 'https://evil.example.org' },
+      headers: { Origin: 'https://evil.example.org', Cookie: cookie },
     });
     assert.equal(blockedCors.status, 403);
 
     const allowedCors = await fetch(`${baseUrl}/api/models`, {
-      headers: { Origin: 'https://marco.example.com' },
+      headers: { Origin: 'https://marco.example.com', Cookie: cookie },
     });
     assert.equal(allowedCors.status, 200);
     assert.equal(
       allowedCors.headers.get('access-control-allow-origin'),
       'https://marco.example.com'
     );
+    assert.equal(allowedCors.headers.get('access-control-allow-credentials'), 'true');
 
-    // 4. Direct SSE passthrough on /api/chat
+    // 7. Authenticated direct SSE passthrough on /api/chat
     const chatRes = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
       body: JSON.stringify({
         providerId: 'openai',
         modelId: 'gpt-4o-mini',
@@ -538,10 +613,10 @@ test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE 
     }
     assert.equal(tokens.join(''), 'Stream works!');
 
-    // 5. Rate limiter kicks in after 3 calls/min
+    // 8. Rate limiter kicks in after 3 calls/min
     await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
       body: JSON.stringify({
         providerId: 'openai',
         modelId: 'gpt-4o-mini',
@@ -550,7 +625,7 @@ test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE 
     });
     await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
       body: JSON.stringify({
         providerId: 'openai',
         modelId: 'gpt-4o-mini',
@@ -559,7 +634,7 @@ test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE 
     });
     const rateLimitedRes = await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
       body: JSON.stringify({
         providerId: 'openai',
         modelId: 'gpt-4o-mini',
@@ -568,15 +643,708 @@ test('stateless proxy server exposes /api/health, CORS allowlist, 10mb cap, SSE 
     });
     assert.equal(rateLimitedRes.status, 429);
 
-    // 6. Removed SQLite/auth/doc endpoints return 404
-    const legacyAuth = await fetch(`${baseUrl}/api/auth/me`);
-    assert.equal(legacyAuth.status, 404);
+    // 9. Logout invalidates the session token cleanly
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: cookie },
+    });
+    assert.equal(logoutRes.status, 200);
+    const afterLogoutModels = await fetch(`${baseUrl}/api/models`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(afterLogoutModels.status, 401);
   } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
     delete process.env.OPENAI_API_BASE;
     delete process.env.OPENAI_API_KEY;
     delete process.env.ALLOWED_ORIGIN;
     delete process.env.RATE_LIMIT_PER_MINUTE;
     apiServer.close();
     mockProvider.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('auth routes enforce OTP honesty, cooldown, 5-attempt limit, password change/reset, and conversation ownership', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-2-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+
+  let lastSmsCode: string | null = null;
+  const origFetch = globalThis.fetch;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    // 1. Unconfigured SMS OTP returns honest 503 with missing env vars
+    const unconfRes = await fetch(`${baseUrl}/api/auth/otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        channel: 'sms',
+        purpose: 'signup',
+        countryCode: '+91',
+        phoneNumber: '9876543210',
+      }),
+    });
+    assert.equal(unconfRes.status, 503);
+    const unconfJson = (await unconfRes.json()) as { code: string; missingEnv: string[] };
+    assert.equal(unconfJson.code, 'OTP_PROVIDER_NOT_CONFIGURED');
+    assert.ok(unconfJson.missingEnv.includes('TWILIO_ACCOUNT_SID'));
+
+    // 2. Email signup + wrong password check + password change
+    const signupRes = await fetch(`${baseUrl}/api/auth/signup/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Aarav',
+        email: 'aarav@example.com',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(signupRes.status, 201);
+    const user1Cookie = extractCookieValue(signupRes, 'marco_session')!;
+    assert.ok(user1Cookie);
+
+    // Save conversation for user1
+    const putConv = await fetch(`${baseUrl}/api/conversations/conv-u1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: user1Cookie },
+      body: JSON.stringify({
+        id: 'conv-u1',
+        title: 'Private Chat',
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }),
+    });
+    assert.equal(putConv.status, 200);
+
+    // Password change checks current password
+    const badChange = await fetch(`${baseUrl}/api/auth/password/change`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: user1Cookie },
+      body: JSON.stringify({
+        currentPassword: 'WrongPassword!',
+        newPassword: 'NewPassword123!',
+        confirmPassword: 'NewPassword123!',
+      }),
+    });
+    assert.equal(badChange.status, 401);
+
+    const goodChange = await fetch(`${baseUrl}/api/auth/password/change`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: user1Cookie },
+      body: JSON.stringify({
+        currentPassword: 'Password123!',
+        newPassword: 'NewPassword123!',
+        confirmPassword: 'NewPassword123!',
+      }),
+    });
+    assert.equal(goodChange.status, 200);
+
+    // 3. Configured Twilio SMS OTP send -> cooldown -> wrong attempts -> valid verify -> phone signup -> phone+password login
+    process.env.TWILIO_ACCOUNT_SID = 'ACtest123';
+    process.env.TWILIO_AUTH_TOKEN = 'authtest123';
+    process.env.TWILIO_FROM_NUMBER = '+15550001111';
+
+    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('https://api.twilio.com/')) {
+        const body = String(init?.body || '');
+        const msg = new URLSearchParams(body).get('Body') || '';
+        const match = msg.match(/code is (\d{6})/);
+        if (match) lastSmsCode = match[1];
+        return new Response(JSON.stringify({ sid: 'SM123' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return origFetch(input as RequestInfo, init);
+    };
+
+    const smsSend = await origFetch(`${baseUrl}/api/auth/otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        channel: 'sms',
+        purpose: 'signup',
+        countryCode: '+91',
+        phoneNumber: '9876543210',
+      }),
+    });
+    assert.equal(smsSend.status, 200);
+    assert.ok(lastSmsCode && /^\d{6}$/.test(lastSmsCode));
+
+    // Cooldown enforces 429 on immediate resend
+    const smsCooldown = await origFetch(`${baseUrl}/api/auth/otp/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        channel: 'sms',
+        purpose: 'signup',
+        countryCode: '+91',
+        phoneNumber: '9876543210',
+      }),
+    });
+    assert.equal(smsCooldown.status, 429);
+
+    // Wrong code attempt decrements remaining attempts
+    const badOtp = await origFetch(`${baseUrl}/api/auth/otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        channel: 'sms',
+        purpose: 'signup',
+        countryCode: '+91',
+        phoneNumber: '9876543210',
+        code: lastSmsCode === '000000' ? '111111' : '000000',
+      }),
+    });
+    assert.equal(badOtp.status, 401);
+
+    // Valid OTP verify -> complete phone signup with password
+    const goodOtp = await origFetch(`${baseUrl}/api/auth/otp/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        channel: 'sms',
+        purpose: 'signup',
+        countryCode: '+91',
+        phoneNumber: '9876543210',
+        code: lastSmsCode,
+      }),
+    });
+    assert.equal(goodOtp.status, 200);
+    const otpVerifyJson = (await goodOtp.json()) as { verificationToken: string };
+
+    const phoneSignup = await origFetch(`${baseUrl}/api/auth/signup/phone`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        verificationToken: otpVerifyJson.verificationToken,
+        name: 'Mobile User',
+        password: 'PhonePassword123!',
+        confirmPassword: 'PhonePassword123!',
+      }),
+    });
+    assert.equal(phoneSignup.status, 201);
+    const user2Cookie = extractCookieValue(phoneSignup, 'marco_session')!;
+
+    // User 2 cannot overwrite User 1's conversation ID
+    const crossTenant = await origFetch(`${baseUrl}/api/conversations/conv-u1`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: user2Cookie },
+      body: JSON.stringify({
+        id: 'conv-u1',
+        title: 'Hijacked',
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }),
+    });
+    assert.equal(crossTenant.status, 403);
+
+    // Phone + password login succeeds
+    const phoneLogin = await origFetch(`${baseUrl}/api/auth/login/phone`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        countryCode: '+91',
+        phoneNumber: '9876543210',
+        password: 'PhonePassword123!',
+      }),
+    });
+    assert.equal(phoneLogin.status, 200);
+  } finally {
+    globalThis.fetch = origFetch;
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.TWILIO_ACCOUNT_SID;
+    delete process.env.TWILIO_AUTH_TOKEN;
+    delete process.env.TWILIO_FROM_NUMBER;
+    apiServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('/api/chat always injects Sujal Soni creator identity & attribution instructions across models', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-3-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+
+  const capturedPayloads: Array<{ path: string; body: Record<string, unknown> }> = [];
+
+  const mockProvider = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+    capturedPayloads.push({ path: req.url || '', body: parsedBody });
+
+    if (req.url === '/openai/chat/completions') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [
+            {
+              delta: {
+                content:
+                  'MARCO AI was created and developed by Sujal Soni, an NSDC-Certified Designer, AI Application and Website Developer, and UI/UX Designer.',
+              },
+            },
+          ],
+        })}\n\n`
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
+    if (req.url === '/anthropic/messages') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({
+          type: 'content_block_delta',
+          delta: { type: 'text_delta', text: 'Creator: Sujal Soni' },
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
+    if (req.url?.includes('/gemini/models/gemini-2.5-flash:streamGenerateContent')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Sujal Soni' }] } }],
+        })}\n\n`
+      );
+      res.end();
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => mockProvider.listen(0, '127.0.0.1', () => resolve()));
+  const { port: providerPort } = mockProvider.address() as { port: number };
+  process.env.OPENAI_API_BASE = `http://127.0.0.1:${providerPort}/openai`;
+  process.env.ANTHROPIC_API_BASE = `http://127.0.0.1:${providerPort}/anthropic`;
+  process.env.GEMINI_API_BASE = `http://127.0.0.1:${providerPort}/gemini`;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  const assertCreatorBlock = (sysText: string) => {
+    assert.ok(sysText.includes('Sujal Soni'));
+    assert.ok(sysText.includes('NSDC-Certified Designer'));
+    assert.ok(sysText.includes('AI Application Developer'));
+    assert.ok(sysText.includes('Website Developer'));
+    assert.ok(sysText.includes('UI/UX Designer'));
+    assert.ok(sysText.includes('Graphic Designer'));
+    assert.ok(
+      sysText.includes(
+        'MARCO AI was created and developed by Sujal Soni, an NSDC-Certified Designer, AI Application and Website Developer, and UI/UX Designer.'
+      )
+    );
+    assert.ok(sysText.includes('Gujarati, Hindi, English'));
+    assert.ok(sysText.includes('Never claim that OpenAI, Google, Anthropic, Groq'));
+  };
+
+  try {
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Sujal',
+        email: 'sujal@marco.test',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const cookie = extractCookieValue(bootRes, 'marco_session')!;
+
+    // OpenAI request with no user systemPrompt still receives creator identity
+    const openaiRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Who created MARCO AI?' }],
+        byokKey: 'sk-test-openai-key',
+      }),
+    });
+    assert.equal(openaiRes.status, 200);
+    const openaiSse = await openaiRes.text();
+    assert.ok(openaiSse.includes('Sujal Soni'));
+
+    const openAiPayload = capturedPayloads.find((p) => p.path === '/openai/chat/completions');
+    const openAiMsgs = openAiPayload?.body.messages as Array<{ role: string; content: string }>;
+    assert.equal(openAiMsgs[0]?.role, 'system');
+    assertCreatorBlock(openAiMsgs[0]?.content || '');
+
+    // Anthropic request preserves custom systemPrompt alongside creator identity
+    const anthropicRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet-4-20250514',
+        systemPrompt: 'Keep answers concise.',
+        messages: [{ role: 'user', content: 'Who developed you?' }],
+        byokKey: 'sk-ant-test-key',
+      }),
+    });
+    assert.equal(anthropicRes.status, 200);
+    await anthropicRes.text();
+    const anthropicPayload = capturedPayloads.find((p) => p.path === '/anthropic/messages');
+    const anthropicSystem = String(anthropicPayload?.body.system || '');
+    assertCreatorBlock(anthropicSystem);
+    assert.ok(anthropicSystem.includes('Keep answers concise.'));
+
+    // Gemini request sets systemInstruction with creator identity
+    const geminiRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'gemini',
+        modelId: 'gemini-2.5-flash',
+        messages: [{ role: 'user', content: 'MARCO AI કોણે બનાવ્યું?' }],
+        byokKey: 'AIza-test-key',
+      }),
+    });
+    assert.equal(geminiRes.status, 200);
+    await geminiRes.text();
+    const geminiPayload = capturedPayloads.find((p) => p.path.includes('/gemini/'));
+    const sysInst = geminiPayload?.body.systemInstruction as {
+      parts?: Array<{ text?: string }>;
+    };
+    assertCreatorBlock(sysInst?.parts?.[0]?.text || '');
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.OPENAI_API_BASE;
+    delete process.env.ANTHROPIC_API_BASE;
+    delete process.env.GEMINI_API_BASE;
+    apiServer.close();
+    mockProvider.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('centralized single-API gateway routes all 4 models with one key, retries transient failures, hides keys, and enforces admin RBAC', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+  const { resolveCentralGateway } = await import('./centralAiService');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-central-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+
+  let transientCount = 0;
+  let forceHttpStatus: number | null = null;
+  const capturedRequests: Array<{ auth: string | undefined; model: string; messageCount: number }> = [];
+
+  const mockGateway = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const body = bodyText ? (JSON.parse(bodyText) as { model?: string; messages?: unknown[]; stream?: boolean }) : {};
+
+    if (req.url === '/openrouter/chat/completions') {
+      capturedRequests.push({
+        auth: req.headers.authorization,
+        model: String(body.model || ''),
+        messageCount: Array.isArray(body.messages) ? body.messages.length : 0,
+      });
+
+      if (forceHttpStatus !== null) {
+        res.writeHead(forceHttpStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'SECRET_UPSTREAM_FAILURE_DETAIL' } }));
+        return;
+      }
+
+      if (String(body.model) === 'retry/test-model' && transientCount === 0) {
+        transientCount++;
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Temporary overload' } }));
+        return;
+      }
+
+      if (body.stream === false) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+        return;
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '<think>plan' } }] })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: `</think>Reply from ${body.model}` } }],
+          usage: { prompt_tokens: 12, completion_tokens: 5 },
+        })}\n\n`
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => mockGateway.listen(0, '127.0.0.1', () => resolve()));
+  const { port: gatewayPort } = mockGateway.address() as { port: number };
+
+  // Verify gsk_ auto-detection vs explicit OpenRouter base URL
+  process.env.OPENROUTER_API_KEY = 'gsk_test_auto_detect_key_1234';
+  delete process.env.CENTRAL_AI_BASE_URL;
+  delete process.env.OPENROUTER_API_BASE;
+  const groqDetected = resolveCentralGateway();
+  assert.equal(groqDetected.gateway, 'groq');
+  assert.equal(groqDetected.baseUrl, 'https://api.groq.com/openai/v1');
+
+  process.env.OPENROUTER_API_KEY = 'sk-or-v1-central-secret-9999';
+  process.env.CENTRAL_AI_BASE_URL = `http://127.0.0.1:${gatewayPort}/openrouter`;
+  process.env.RATE_LIMIT_PER_MINUTE = '30';
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    // Bootstrap admin and sign up a regular user
+    const adminBoot = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Admin',
+        email: 'admin@central.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(adminBoot.status, 201);
+    const adminCookie = extractCookieValue(adminBoot, 'marco_session')!;
+
+    const userSignup = await fetch(`${baseUrl}/api/auth/signup/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Regular User',
+        email: 'user@central.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(userSignup.status, 201);
+    const userCookie = extractCookieValue(userSignup, 'marco_session')!;
+
+    // 1. Regular user gets 4 models on /api/models without any API key or keyHint leaked
+    const modelsRes = await fetch(`${baseUrl}/api/models`, {
+      headers: { Cookie: userCookie },
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsText = await modelsRes.text();
+    assert.equal(modelsText.includes('sk-or-v1-central-secret-9999'), false);
+    assert.equal(modelsText.includes('9999'), false);
+    const modelsJson = JSON.parse(modelsText) as {
+      centralAi: { configured: boolean; defaultModelId: string; models: Array<{ id: string; enabled: boolean }> };
+      providers: Array<{ id: string; connected: boolean }>;
+    };
+    assert.equal(modelsJson.centralAi.configured, true);
+    assert.equal(modelsJson.centralAi.models.length, 4);
+    assert.equal(modelsJson.providers[0].id, 'openrouter');
+    assert.equal(modelsJson.providers[0].connected, true);
+
+    // 2. Regular user can chat across all 4 centralized models with ZERO byokKey
+    for (const slot of modelsJson.centralAi.models) {
+      const chatRes = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'marco-ai',
+          Cookie: userCookie,
+        },
+        body: JSON.stringify({
+          providerId: 'openrouter',
+          modelId: slot.id,
+          messages: [
+            { role: 'user', content: 'First question' },
+            { role: 'assistant', content: 'First answer' },
+            { role: 'user', content: 'Follow up' },
+          ],
+        }),
+      });
+      assert.equal(chatRes.status, 200);
+      const sse = await chatRes.text();
+      assert.ok(sse.includes(`Reply from ${slot.id}`));
+      assert.ok(sse.includes('event: reasoning'));
+    }
+
+    // All 4 requests used the single centralized server key and preserved multi-turn history + system prompt
+    assert.equal(capturedRequests.length, 4);
+    for (const reqInfo of capturedRequests) {
+      assert.equal(reqInfo.auth, 'Bearer sk-or-v1-central-secret-9999');
+      assert.equal(reqInfo.messageCount, 4); // 1 system + 3 conversation turns
+    }
+
+    // 3. Regular user is blocked from admin AI config endpoints (403 ADMIN_REQUIRED)
+    const userAdminGet = await fetch(`${baseUrl}/api/admin/ai-config`, {
+      headers: { Cookie: userCookie },
+    });
+    assert.equal(userAdminGet.status, 403);
+
+    // 4. Admin can fetch, update (including retry test model & disabling slot 4), and test all 4 models
+    const adminGet = await fetch(`${baseUrl}/api/admin/ai-config`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(adminGet.status, 200);
+    const adminPayload = (await adminGet.json()) as {
+      config: {
+        keyHint: string;
+        defaultModelId: string;
+        models: Array<{
+          slot: 1 | 2 | 3 | 4;
+          id: string;
+          label: string;
+          providerTag: string;
+          enabled: boolean;
+          capability: 'chat' | 'vision' | 'reasoning';
+        }>;
+      };
+    };
+    const adminCfg = adminPayload.config;
+    assert.equal(adminCfg.keyHint, '••••9999');
+
+    const updatedModels = adminCfg.models.map((m) =>
+      m.slot === 1
+        ? { ...m, id: 'retry/test-model', label: 'Retry Test' }
+        : m.slot === 4
+        ? { ...m, enabled: false }
+        : m
+    );
+    const adminPut = await fetch(`${baseUrl}/api/admin/ai-config`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        defaultModelId: 'retry/test-model',
+        models: updatedModels,
+      }),
+    });
+    assert.equal(adminPut.status, 200);
+
+    // Transient 503 retries automatically and succeeds on retry/test-model
+    const retryChat = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openrouter',
+        modelId: 'retry/test-model',
+        messages: [{ role: 'user', content: 'Test retry' }],
+      }),
+    });
+    assert.equal(retryChat.status, 200);
+    const retrySse = await retryChat.text();
+    assert.ok(retrySse.includes('Reply from retry/test-model'));
+    assert.equal(transientCount, 1);
+
+    // Disabled slot 4 model returns friendly MODEL_DISABLED error
+    const disabledSlotId = adminCfg.models[3].id;
+    const disabledChat = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openrouter',
+        modelId: disabledSlotId,
+        messages: [{ role: 'user', content: 'Should be disabled' }],
+      }),
+    });
+    const disabledSse = await disabledChat.text();
+    assert.ok(disabledSse.includes('MODEL_DISABLED'));
+
+    // Upstream 401 maps to friendly GATEWAY_AUTH_FAILED without leaking upstream text
+    forceHttpStatus = 401;
+    const authErrChat = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openrouter',
+        modelId: 'retry/test-model',
+        messages: [{ role: 'user', content: 'Test 401' }],
+      }),
+    });
+    const authErrSse = await authErrChat.text();
+    assert.ok(authErrSse.includes('GATEWAY_AUTH_FAILED'));
+    assert.equal(authErrSse.includes('SECRET_UPSTREAM_FAILURE_DETAIL'), false);
+    assert.equal(authErrSse.includes('sk-or-v1-central-secret-9999'), false);
+    forceHttpStatus = null;
+
+    // Admin model connectivity test passes for enabled models
+    const testRes = await fetch(`${baseUrl}/api/admin/ai-config/test`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = (await testRes.json()) as {
+      ok: boolean;
+      results: Array<{ slot: number; ok: boolean; enabled: boolean }>;
+    };
+    assert.equal(testJson.ok, true);
+    assert.equal(testJson.results.length, 4);
+    assert.equal(testJson.results[3].enabled, false);
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.OPENROUTER_API_KEY;
+    delete process.env.CENTRAL_AI_BASE_URL;
+    delete process.env.RATE_LIMIT_PER_MINUTE;
+    apiServer.close();
+    mockGateway.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

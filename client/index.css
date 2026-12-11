@@ -54,7 +54,7 @@
 @keyframes marco-fade-up {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(10px);
   }
   to {
     opacity: 1;
@@ -62,12 +62,58 @@
   }
 }
 
+@keyframes marco-view-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes marco-aurora-drift {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.92;
+    transform: translate3d(0, -10px, 0) scale(1.03);
+  }
+}
+
 .animate-marco-fade {
   animation: marco-fade-up 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+.marco-view-fade {
+  animation: marco-view-fade-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.marco-stagger-fade {
+  animation: marco-fade-up 0.34s cubic-bezier(0.16, 1, 0.3, 1) var(--stagger-delay, 0ms) both;
+}
+
+.marco-card-lift {
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.marco-card-lift:hover {
+  transform: translateY(-2px);
+}
+
+.marco-aurora-beam {
+  animation: marco-aurora-drift 16s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-marco-fade,
+  .marco-view-fade,
+  .marco-stagger-fade,
   .animate-spin,
   .animate-pulse,
   .marco-card-lift,
@@ -93,10 +139,19 @@
 /* Primary copper gradient CTA */
 .marco-cta-gradient {
   background: linear-gradient(135deg, #f29674 0%, #e8805a 52%, #d1603d 100%);
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    background 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .marco-cta-gradient:hover:not(:disabled) {
   background: linear-gradient(135deg, #f5a385 0%, #ed8b67 52%, #db6a46 100%);
+}
+
+.marco-cta-glow:hover:not(:disabled) {
+  box-shadow: 0 0 36px -4px rgba(232, 128, 90, 0.65),
+    0 14px 30px -12px rgba(232, 128, 90, 0.55);
+  transform: translateY(-1px);
 }
 
 /* Aurora / Light-beam backdrop for hero & empty state */
@@ -112,6 +167,73 @@
     radial-gradient(ellipse 68% 45% at 50% 4%, rgba(232, 128, 90, 0.18), transparent 70%),
     radial-gradient(ellipse 50% 42% at 22% 20%, rgba(91, 141, 239, 0.14), transparent 72%),
     radial-gradient(ellipse 50% 42% at 78% 22%, rgba(139, 92, 246, 0.16), transparent 72%);
+}
+
+/* Vertical streaked aurora beams for dark Hero landing (COSMOQ orange-amber left + electric blue-cyan right) */
+.marco-hero-beams {
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(245, 148, 72, 0.16) 0px,
+      rgba(245, 148, 72, 0.02) 22px,
+      transparent 48px,
+      rgba(56, 189, 248, 0.12) 96px,
+      rgba(59, 130, 246, 0.14) 132px,
+      transparent 176px
+    ),
+    radial-gradient(ellipse 44% 58% at 24% 8%, rgba(245, 130, 62, 0.36), transparent 72%),
+    radial-gradient(ellipse 38% 52% at 46% 6%, rgba(251, 191, 120, 0.2), transparent 68%),
+    radial-gradient(ellipse 46% 58% at 74% 8%, rgba(37, 99, 235, 0.32), transparent 74%),
+    radial-gradient(ellipse 40% 50% at 86% 16%, rgba(34, 211, 238, 0.22), transparent 72%);
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.78) 58%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 1) 0%, rgba(0, 0, 0, 0.78) 58%, transparent 100%);
+}
+
+/* Subtle dark cosmic particle texture */
+.marco-starfield {
+  background-image:
+    radial-gradient(1px 1px at 18% 24%, rgba(255, 255, 255, 0.28) 50%, transparent 100%),
+    radial-gradient(1px 1px at 42% 14%, rgba(255, 255, 255, 0.2) 50%, transparent 100%),
+    radial-gradient(1.5px 1.5px at 66% 28%, rgba(125, 211, 252, 0.32) 50%, transparent 100%),
+    radial-gradient(1px 1px at 82% 18%, rgba(251, 191, 120, 0.28) 50%, transparent 100%),
+    radial-gradient(1px 1px at 28% 72%, rgba(255, 255, 255, 0.18) 50%, transparent 100%),
+    radial-gradient(1px 1px at 74% 64%, rgba(255, 255, 255, 0.18) 50%, transparent 100%);
+  background-size: 420px 420px;
+}
+
+/* COSMOQ glass card with thin hairline border */
+.marco-cosmoq-card {
+  background: linear-gradient(180deg, rgba(16, 19, 28, 0.88) 0%, rgba(9, 10, 16, 0.94) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow: 0 22px 55px -28px rgba(0, 0, 0, 0.95);
+}
+
+.marco-cosmoq-band {
+  background: linear-gradient(
+    90deg,
+    rgba(245, 130, 62, 0.42) 0%,
+    rgba(251, 191, 120, 0.28) 28%,
+    rgba(56, 189, 248, 0.38) 65%,
+    rgba(37, 99, 235, 0.45) 100%
+  );
+}
+
+.marco-horizon-glow {
+  background: radial-gradient(
+      ellipse 70% 62% at 30% 100%,
+      rgba(245, 130, 62, 0.42),
+      transparent 72%
+    ),
+    radial-gradient(
+      ellipse 70% 62% at 72% 100%,
+      rgba(37, 99, 235, 0.42),
+      transparent 72%
+    ),
+    radial-gradient(
+      ellipse 52% 45% at 50% 96%,
+      rgba(34, 211, 238, 0.24),
+      transparent 70%
+    );
 }
 
 /* Composer soft inner & outer focus glow */

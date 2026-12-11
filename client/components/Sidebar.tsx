@@ -4,6 +4,7 @@ import {
   Check,
   FolderKanban,
   Gamepad2,
+  Home,
   Languages,
   LogOut,
   MessageSquare,
@@ -52,6 +53,7 @@ interface SidebarProps {
   onOpenProjects: () => void;
   onOpenPrompts: () => void;
   onOpenGames: () => void;
+  onOpenHero?: () => void;
   onOpenPricing: () => void;
   onOpenSettings: () => void;
   onOpenAdmin: () => void;
@@ -95,6 +97,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenProjects,
   onOpenPrompts,
   onOpenGames,
+  onOpenHero,
   onOpenPricing,
   onOpenSettings,
   onOpenAdmin,
@@ -236,10 +239,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   };
 
-  const userInitial = currentUser?.email ? currentUser.email[0].toUpperCase() : null;
+  const userDisplay = currentUser?.name || currentUser?.email || currentUser?.phoneNumber || '';
+  const userInitial = userDisplay ? userDisplay[0].toUpperCase() : null;
 
   const sidebarContent = (
-    <div className="flex flex-col h-full w-72 bg-[#F0F2F7] dark:bg-[#08090E] border-r border-slate-200/80 dark:border-white/[0.07] select-none">
+    <div className="flex flex-col h-full w-72 bg-[#F0F2F7] dark:bg-[#07080D] border-r border-slate-200/80 dark:border-white/[0.07] select-none">
       {/* Top Brand */}
       <div className="px-4 py-3.5 flex items-center justify-between border-b border-slate-200/70 dark:border-white/[0.06]">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -251,14 +255,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
           </span>
         </div>
-        <button
-          type="button"
-          onClick={onCloseMobile}
-          className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-          aria-label="Close sidebar"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {onOpenHero && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenHero();
+                onCloseMobile();
+              }}
+              title="Back to Home"
+              aria-label="Back to Home"
+              className="p-1.5 rounded-lg text-slate-500 dark:text-[#9AA5BC] hover:bg-slate-200/60 dark:hover:bg-white/[0.06] hover:text-[#E8805A] transition-colors cursor-pointer"
+            >
+              <Home className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            aria-label="Close sidebar"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Prominent New Chat (gradient border) + Search */}
@@ -491,7 +511,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {userInitial}
               </span>
               <span className="truncate text-[11px] font-medium text-slate-800 dark:text-[#F5F6FA]" title={currentUser.email}>
-                {currentUser.email}
+                {userDisplay}
               </span>
             </div>
             <span className="text-[10px] font-medium text-[#E8805A] uppercase shrink-0">
@@ -512,18 +532,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <User className="w-3.5 h-3.5" />
               </span>
               <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
-                Local workspace
+                Sign in required
               </span>
             </span>
             <span className="text-[11px] font-semibold text-[#E8805A] shrink-0">Sign in</span>
           </button>
         )}
 
-        {/* Dismissible small cookie / privacy notice at bottom-left */}
+        {/* Dismissible small privacy notice at bottom-left */}
         {!privacyNoticeDismissed && (
-          <div className="mt-1.5 rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[#0D0F16]/90 px-2.5 py-2 flex items-start justify-between gap-2 text-[11px] text-slate-500 dark:text-[#8E99B2]">
+          <div className="mt-1.5 rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-white/70 dark:bg-[#090B11]/90 px-2.5 py-2 flex items-start justify-between gap-2 text-[11px] text-slate-500 dark:text-[#8E99B2]">
             <span className="leading-snug">
-              Chats & keys stay encrypted on this device only.
+              Account synced securely; BYOK keys stay AES-GCM encrypted in this browser.
             </span>
             <button
               type="button"
