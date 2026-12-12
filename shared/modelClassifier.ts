@@ -1,4 +1,10 @@
-import type { ClassifiedModel, IntegrationKeyId, LlmProviderId } from './types';
+import type {
+  ClassifiedModel,
+  IntegrationKeyId,
+  LlmProviderId,
+  ProviderCategory,
+  UniversalProviderOption,
+} from './types';
 
 export interface IntegrationDescriptor {
   id: IntegrationKeyId;
@@ -8,71 +14,133 @@ export interface IntegrationDescriptor {
   description: string;
 }
 
-export const INTEGRATIONS: IntegrationDescriptor[] = [
+export const UNIVERSAL_PROVIDERS: UniversalProviderOption[] = [
   {
-    id: 'groq',
+    providerId: 'openrouter',
+    name: 'OpenRouter',
+    category: 'chat',
+    categories: ['chat'],
+    envVarName: 'OPENROUTER_API_KEY',
+    description: 'Unified gateway for GPT, Claude, Gemini, Llama, DeepSeek, and Qwen chat & reasoning models.',
+    keyPlaceholder: 'sk-or-v1-...',
+  },
+  {
+    providerId: 'openai',
+    name: 'OpenAI',
+    category: 'chat',
+    categories: ['chat', 'image'],
+    envVarName: 'OPENAI_API_KEY',
+    description: 'GPT-4.1, GPT-5, o-series reasoning, Vision, and GPT Image / DALL-E models.',
+    keyPlaceholder: 'sk-...',
+  },
+  {
+    providerId: 'gemini',
+    name: 'Google Gemini',
+    category: 'chat',
+    categories: ['chat', 'image'],
+    envVarName: 'GEMINI_API_KEY',
+    description: 'Gemini Flash, Pro, Thinking, Vision, and Imagen / Gemini image generation.',
+    keyPlaceholder: 'AIza...',
+  },
+  {
+    providerId: 'anthropic',
+    name: 'Anthropic',
+    category: 'chat',
+    categories: ['chat'],
+    envVarName: 'ANTHROPIC_API_KEY',
+    description: 'Claude Sonnet, Haiku, and Opus models with vision and extended thinking.',
+    keyPlaceholder: 'sk-ant-...',
+  },
+  {
+    providerId: 'groq',
     name: 'Groq',
-    category: 'llm',
+    category: 'chat',
+    categories: ['chat'],
     envVarName: 'GROQ_API_KEY',
     description: 'Ultra-low-latency Llama, Qwen, and DeepSeek LPU inference.',
+    keyPlaceholder: 'gsk_...',
   },
   {
-    id: 'openai',
-    name: 'OpenAI',
-    category: 'llm',
-    envVarName: 'OPENAI_API_KEY',
-    description: 'GPT-4.1, GPT-5, o-series reasoning, and GPT Image models.',
+    providerId: 'fal_ai',
+    name: 'fal.ai',
+    category: 'video',
+    categories: ['image', 'video'],
+    envVarName: 'FAL_API_KEY',
+    description: 'Flux image generation and Kling, MiniMax, Wan, LTX, and Veo video studio.',
+    keyPlaceholder: 'key_id:key_secret',
   },
   {
-    id: 'anthropic',
-    name: 'Anthropic',
-    category: 'llm',
-    envVarName: 'ANTHROPIC_API_KEY',
-    description: 'Claude Sonnet, Haiku, and Opus models with extended thinking.',
+    providerId: 'replicate',
+    name: 'Replicate',
+    category: 'video',
+    categories: ['image', 'video'],
+    envVarName: 'REPLICATE_API_TOKEN',
+    description: 'Official Replicate predictions API for Flux images and Wan / MiniMax / Luma video.',
+    keyPlaceholder: 'r8_...',
   },
   {
-    id: 'gemini',
-    name: 'Google Gemini',
-    category: 'llm',
-    envVarName: 'GEMINI_API_KEY',
-    description: 'Gemini Flash, Pro, Thinking, and Imagen / Gemini image models.',
+    providerId: 'stability',
+    name: 'Stability AI',
+    category: 'image',
+    categories: ['image'],
+    envVarName: 'STABILITY_API_KEY',
+    description: 'Stable Image Ultra, Core, and SD 3.5 image generation endpoints.',
+    keyPlaceholder: 'sk-...',
   },
   {
-    id: 'tavily',
+    providerId: 'tavily',
     name: 'Tavily Search',
     category: 'search',
+    categories: ['search'],
     envVarName: 'TAVILY_API_KEY',
-    description: 'Optional web search grounding with cited sources.',
+    description: 'Real-time AI web search grounding with cited sources.',
+    keyPlaceholder: 'tvly-...',
   },
   {
-    id: 'brave',
+    providerId: 'brave',
     name: 'Brave Search',
     category: 'search',
+    categories: ['search'],
     envVarName: 'BRAVE_API_KEY',
-    description: 'Optional privacy-first web search results.',
+    description: 'Privacy-first web search API with live citations.',
+    keyPlaceholder: 'BSA...',
   },
   {
-    id: 'openweather',
+    providerId: 'openweather',
     name: 'OpenWeather',
-    category: 'optional',
+    category: 'utilities',
+    categories: ['utilities'],
     envVarName: 'OPENWEATHER_API_KEY',
-    description: 'Optional live weather lookup card inside chat.',
+    description: 'Live global weather lookup inside chat.',
+    keyPlaceholder: 'OpenWeather API key',
   },
   {
-    id: 'google_places',
+    providerId: 'google_places',
     name: 'Google Places',
-    category: 'optional',
+    category: 'utilities',
+    categories: ['utilities'],
     envVarName: 'GOOGLE_PLACES_API_KEY',
-    description: 'Optional local places lookup card inside chat.',
-  },
-  {
-    id: 'fal_ai',
-    name: 'Fal.ai Video Studio',
-    category: 'optional',
-    envVarName: 'FAL_API_KEY',
-    description: 'Generative AI video models (Kling, Minimax, Wan, LTX, Veo).',
+    description: 'Real-world location & local business lookup inside chat.',
+    keyPlaceholder: 'AIza...',
   },
 ];
+
+export const INTEGRATIONS: IntegrationDescriptor[] = UNIVERSAL_PROVIDERS.map((p) => ({
+  id: p.providerId,
+  name: p.name,
+  category:
+    p.category === 'chat' ? 'llm' : p.category === 'search' ? 'search' : 'optional',
+  envVarName: p.envVarName,
+  description: p.description,
+}));
+
+export const PROVIDER_CATEGORY_LABELS: Record<ProviderCategory, string> = {
+  chat: 'CHAT',
+  image: 'IMAGE',
+  video: 'VIDEO',
+  search: 'SEARCH',
+  utilities: 'UTILITIES',
+};
 
 export const LLM_PROVIDER_ORDER: LlmProviderId[] = ['groq', 'openai', 'anthropic', 'gemini'];
 
@@ -103,7 +171,7 @@ const HIDDEN_MODEL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   },
 ];
 
-const IMAGE_GEN_PATTERN = /(dall-e|gpt-image|imagen|-image($|-)|flash-image|flash-lite-image)/i;
+const IMAGE_GEN_PATTERN = /(dall-e|gpt-image|imagen|-image($|-)|flash-image|flash-lite-image|flux|stable-image|sd3)/i;
 
 const REASONING_PATTERN =
   /(^o[134](-|$)|gpt-5|deepseek-r1|r1-distill|qwq|qwen3|thinking|reasoner|claude-3-7|claude-sonnet-4|claude-opus-4|gemini-2\.5-pro|gemini-2\.5-flash-thinking)/i;

@@ -135,7 +135,7 @@ export function createAuthRouter(): Router {
       details: 'Initial MARCO AI administrator created.',
     });
 
-    const { expiresAt } = createSessionForUser(user.id, res);
+    const { expiresAt } = createSessionForUser(user.id, res, req);
     logInfo('auth_bootstrap', { statusCode: 201, provider: 'auth', latencyMs: 0 });
     return res.status(201).json({
       ok: true,
@@ -202,7 +202,7 @@ export function createAuthRouter(): Router {
       details: `Signed up via ${authProvider}.`,
     });
 
-    const { expiresAt } = createSessionForUser(user.id, res);
+    const { expiresAt } = createSessionForUser(user.id, res, req);
     logInfo('auth_signup_email', { statusCode: 201, provider: 'auth', latencyMs: 0 });
     return res.status(201).json({
       ok: true,
@@ -338,7 +338,7 @@ export function createAuthRouter(): Router {
 
         const refreshed = getUserRowById(existingUser.id)!;
         const user = dbRowToUserPublic(refreshed);
-        const { expiresAt } = createSessionForUser(user.id, res);
+        const { expiresAt } = createSessionForUser(user.id, res, req);
         logInfo('auth_otp_login', { statusCode: 200, provider: channel, latencyMs: 0 });
         return res.json({
           ok: true,
@@ -453,7 +453,7 @@ export function createAuthRouter(): Router {
       details: 'Signed up via mobile OTP verification.',
     });
 
-    const { expiresAt } = createSessionForUser(user.id, res);
+    const { expiresAt } = createSessionForUser(user.id, res, req);
     return res.status(201).json({
       ok: true,
       user,
@@ -510,7 +510,7 @@ export function createAuthRouter(): Router {
 
     clearLoginLockout(scopeKey);
     const user = dbRowToUserPublic(row);
-    const { expiresAt } = createSessionForUser(user.id, res);
+    const { expiresAt } = createSessionForUser(user.id, res, req);
     logInfo('auth_login_email', { statusCode: 200, provider: 'auth', latencyMs: 0 });
     return res.json({
       ok: true,
@@ -568,7 +568,7 @@ export function createAuthRouter(): Router {
 
     clearLoginLockout(scopeKey);
     const user = dbRowToUserPublic(row);
-    const { expiresAt } = createSessionForUser(user.id, res);
+    const { expiresAt } = createSessionForUser(user.id, res, req);
     logInfo('auth_login_phone', { statusCode: 200, provider: 'auth', latencyMs: 0 });
     return res.json({
       ok: true,
@@ -629,7 +629,7 @@ export function createAuthRouter(): Router {
       }
 
       const user = dbRowToUserPublic(row);
-      const { expiresAt } = createSessionForUser(user.id, res);
+      const { expiresAt } = createSessionForUser(user.id, res, req);
       logInfo('auth_login_google', { statusCode: 200, provider: 'google', latencyMs: 0 });
       return res.json({
         ok: true,
@@ -688,7 +688,7 @@ export function createAuthRouter(): Router {
     });
 
     const user = dbRowToUserPublic(getUserRowById(row.id)!);
-    const { expiresAt } = createSessionForUser(user.id, res);
+    const { expiresAt } = createSessionForUser(user.id, res, req);
     return res.json({
       ok: true,
       user,

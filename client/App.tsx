@@ -9,6 +9,7 @@ import type {
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
+  MarcoCatalogModel,
   MarcoSettings,
   Project,
   PromptTemplate,
@@ -20,6 +21,7 @@ import { ChatView } from './components/ChatView';
 import { Hero } from './components/Hero';
 import { Sidebar } from './components/Sidebar';
 import {
+  type StudioCapabilities,
   deleteServerConversation,
   fetchAuthStatus,
   fetchEnvModels,
@@ -40,12 +42,10 @@ import {
   mergeProvidersWithLocalKeys,
 } from './services/guestStorage';
 import {
-  type DecryptedIntegrationEntry,
   deleteLocalConversation,
   listLocalConversations,
   listLocalProjects,
   listLocalPrompts,
-  loadDecryptedIntegrationKeys,
   loadLocalSettings,
   migrateLegacyLocalStorage,
   requestPersistentStorage,
@@ -103,7 +103,7 @@ const DEFAULT_PROVIDERS_STATUS: AuthProvidersStatus = {
 
 const FALLBACK_SETTINGS: MarcoSettings = {
   defaultProvider: 'openrouter',
-  defaultModel: 'openai/gpt-4o-mini',
+  defaultModel: '',
   temperature: 0.7,
   maxTokens: 2048,
   topP: 1,
@@ -127,14 +127,32 @@ const FALLBACK_SETTINGS: MarcoSettings = {
 function pickDefaultChatModel(
   settings: MarcoSettings,
   providers: ProviderSummary[],
-  centralAi?: CentralAiPublicConfig | null
+  centralAi?: CentralAiPublicConfig | null,
+  catalogModels?: MarcoCatalogModel[]
 ): { providerId: LlmProviderId; modelId: string } {
   const connectedModels = providers.flatMap((p) =>
     p.connected ? p.models.filter(isChatCapableModel) : []
   );
-  const preferredAvailable = connectedModels.find(
-    (m) => m.providerId === settings.defaultProvider && m.id === settings.defaultModel
-  );
+
+  if (catalogModels && catalogModels.length > 0) {
+    const activeCatalogChat = catalogModels.filter(
+      (m) => m.category === 'chat' && m.enabled
+    );
+    const catalogDefault =
+      activeCatalogChat.find((m) => m.isDefault) || activeCatalogChat[0];
+    if (catalogDefault) {
+      return {
+        providerId: catalogDefault.providerId as LlmProviderId,
+        modelId: catalogDefault.rawModelId,
+      };
+    }
+  }
+
+  const preferredAvailable = settings.defaultModel
+    ? connectedModels.find(
+        (m) => m.providerId === settings.defaultProvider && m.id === settings.defaultModel
+      )
+    : undefined;
   if (preferredAvailable) {
     return { providerId: preferredAvailable.providerId, modelId: preferredAvailable.id };
   }
@@ -152,7 +170,7 @@ function pickDefaultChatModel(
   }
   return {
     providerId: 'openrouter',
-    modelId: centralAi?.defaultModelId || 'openai/gpt-4o-mini',
+    modelId: centralAi?.configured ? centralAi.defaultModelId : '',
   };
 }
 
@@ -160,9 +178,10 @@ function createBlankConversation(
   settings: MarcoSettings,
   providers: ProviderSummary[],
   projectId: string | null,
-  centralAi?: CentralAiPublicConfig | null
+  centralAi?: CentralAiPublicConfig | null,
+  catalogModels?: MarcoCatalogModel[]
 ): Conversation {
-  const picked = pickDefaultChatModel(settings, providers, centralAi);
+  const picked = pickDefaultChatModel(settings, providers, centralAi, catalogModels);
   const now = new Date().toISOString();
   return {
     id: `chat-${crypto.randomUUID()}`,
@@ -238,9 +257,10 @@ export default function App() {
   const [centralAi, setCentralAi] = useState<CentralAiPublicConfig | null>(null);
   const [envProviders, setEnvProviders] = useState<ProviderSummary[]>([]);
   const [envKeys, setEnvKeys] = useState<IntegrationKeyStatus[]>([]);
-  const [localKeys, setLocalKeys] = useState<
-    Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>
-  >({});
+  const [catalogModels, setCatalogModels] = useState<MarcoCatalogModel[]>([]);
+  const [imageModels, setImageModels] = useState<MarcoCatalogModel[]>([]);
+  const [videoModels, setVideoModels] = useState<MarcoCatalogModel[]>([]);
+  const [capabilities, setCapabilities] = useState<StudioCapabilities | null>(null);
   const [settings, setSettings] = useState<MarcoSettings>(FALLBACK_SETTINGS);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
@@ -256,13 +276,13 @@ export default function App() {
   const userId = currentUser?.id || 'guest';
 
   const providers = useMemo(
-    () => mergeProvidersWithLocalKeys(envProviders, localKeys),
-    [envProviders, localKeys]
+    () => mergeProvidersWithLocalKeys(envProviders),
+    [envProviders]
   );
 
   const keys = useMemo(
-    () => buildMergedKeyStatuses(envKeys, localKeys),
-    [envKeys, localKeys]
+    () => buildMergedKeyStatuses(envKeys),
+    [envKeys]
   );
 
   useEffect(() => {
@@ -312,16 +332,42 @@ export default function App() {
   const refreshEnvModels = useCallback(async (): Promise<{
     providers: ProviderSummary[];
     centralAi: CentralAiPublicConfig | null;
+    catalogModels: MarcoCatalogModel[];
+    imageModels: MarcoCatalogModel[];
+    videoModels: MarcoCatalogModel[];
+    capabilities: StudioCapabilities | null;
   }> => {
     try {
       const res = await fetchEnvModels();
+      const nextCatalog = res.catalogModels ?? [];
+      const nextImages = res.imageModels ?? [];
+      const nextVideos = res.videoModels ?? [];
+      const nextCaps = res.capabilities ?? null;
       setCentralAi(res.centralAi ?? null);
       setEnvProviders(res.providers);
       setEnvKeys(res.envKeys);
       setGuestConfig(res.config);
-      return { providers: res.providers, centralAi: res.centralAi ?? null };
+      setCatalogModels(nextCatalog);
+      setImageModels(nextImages);
+      setVideoModels(nextVideos);
+      setCapabilities(nextCaps);
+      return {
+        providers: res.providers,
+        centralAi: res.centralAi ?? null,
+        catalogModels: nextCatalog,
+        imageModels: nextImages,
+        videoModels: nextVideos,
+        capabilities: nextCaps,
+      };
     } catch {
-      return { providers: [] as ProviderSummary[], centralAi: null };
+      return {
+        providers: [] as ProviderSummary[],
+        centralAi: null,
+        catalogModels: [],
+        imageModels: [],
+        videoModels: [],
+        capabilities: null,
+      };
     }
   }, []);
 
@@ -341,10 +387,16 @@ export default function App() {
         localUserPrompts,
         localGuestPrompts,
         localUserSettings,
-        decryptedKeys,
       ] = await Promise.all([
         latestEnvProviders
-          ? Promise.resolve({ providers: latestEnvProviders, centralAi })
+          ? Promise.resolve({
+              providers: latestEnvProviders,
+              centralAi,
+              catalogModels,
+              imageModels,
+              videoModels,
+              capabilities,
+            })
           : refreshEnvModels(),
         listServerConversations().catch(() => ({ conversations: [] as Conversation[] })),
         listServerProjects().catch(() => ({ projects: [] as Project[] })),
@@ -358,7 +410,6 @@ export default function App() {
         listLocalPrompts(user.id).catch(() => [] as PromptTemplate[]),
         listLocalPrompts('guest').catch(() => [] as PromptTemplate[]),
         loadLocalSettings(user.id, FALLBACK_SETTINGS).catch(() => FALLBACK_SETTINGS),
-        loadDecryptedIntegrationKeys(user.id).catch(() => ({})),
       ]);
 
       // Non-destructive migration of prior local IndexedDB guest/user items into authenticated account
@@ -421,11 +472,10 @@ export default function App() {
         await saveLocalSettings(user.id, effectiveSettings).catch(() => undefined);
       }
 
-      const mergedProv = mergeProvidersWithLocalKeys(fetchedEnvRes.providers, decryptedKeys);
+      const mergedProv = mergeProvidersWithLocalKeys(fetchedEnvRes.providers);
       const effectiveCentralAi = fetchedEnvRes.centralAi;
 
       setSettings(effectiveSettings);
-      setLocalKeys(decryptedKeys);
       setProjects(mergedProjects);
       setPrompts(mergedPrompts);
       if (serverBillingRes?.billing) {
@@ -437,7 +487,8 @@ export default function App() {
           effectiveSettings,
           mergedProv,
           null,
-          effectiveCentralAi
+          effectiveCentralAi,
+          fetchedEnvRes.catalogModels
         );
         setConversations([fresh]);
         setActiveConversationId(fresh.id);
@@ -448,7 +499,7 @@ export default function App() {
 
       return mergedProv;
     },
-    [centralAi, refreshEnvModels]
+    [capabilities, catalogModels, centralAi, imageModels, refreshEnvModels, videoModels]
   );
 
   const refreshBilling = useCallback(async (): Promise<BillingStatusResponse | null> => {
@@ -467,8 +518,13 @@ export default function App() {
     setSessionExpiredHandler(() => {
       setCurrentUser(null);
       setBilling(null);
+      setCentralAi(null);
       setEnvProviders([]);
       setEnvKeys([]);
+      setCatalogModels([]);
+      setImageModels([]);
+      setVideoModels([]);
+      setCapabilities(null);
       setConversations([]);
       setActiveConversationId(null);
       postAuthViewRef.current = 'chat';
@@ -528,9 +584,17 @@ export default function App() {
     return (
       conversations.find((c) => c.id === activeConversationId) ||
       conversations[0] ||
-      createBlankConversation(settings, providers, activeProjectId, centralAi)
+      createBlankConversation(settings, providers, activeProjectId, centralAi, catalogModels)
     );
-  }, [conversations, activeConversationId, settings, providers, activeProjectId, centralAi]);
+  }, [
+    conversations,
+    activeConversationId,
+    settings,
+    providers,
+    activeProjectId,
+    centralAi,
+    catalogModels,
+  ]);
 
   const activeProject = useMemo(() => {
     const pid = activeConversation.projectId || activeProjectId;
@@ -636,7 +700,13 @@ export default function App() {
       openAuthGate('login', 'chat');
       return;
     }
-    const fresh = createBlankConversation(settings, providers, activeProjectId, centralAi);
+    const fresh = createBlankConversation(
+      settings,
+      providers,
+      activeProjectId,
+      centralAi,
+      catalogModels
+    );
     setConversations((prev) => [fresh, ...prev]);
     setActiveConversationId(fresh.id);
     navigateView('chat');
@@ -676,7 +746,13 @@ export default function App() {
     setConversations((prev) => {
       const remaining = prev.filter((c) => c.id !== id);
       if (remaining.length === 0) {
-        const fresh = createBlankConversation(settings, providers, activeProjectId, centralAi);
+        const fresh = createBlankConversation(
+          settings,
+          providers,
+          activeProjectId,
+          centralAi,
+          catalogModels
+        );
         setActiveConversationId(fresh.id);
         return [fresh];
       }
@@ -724,7 +800,10 @@ export default function App() {
     setCentralAi(null);
     setEnvProviders([]);
     setEnvKeys([]);
-    setLocalKeys({});
+    setCatalogModels([]);
+    setImageModels([]);
+    setVideoModels([]);
+    setCapabilities(null);
     setConversations([]);
     setActiveConversationId(null);
     setProjects([]);
@@ -871,6 +950,7 @@ export default function App() {
       ) : view === 'video' ? (
         <Suspense fallback={<LazyFallback />}>
           <VideoGenView
+            videoModels={videoModels}
             onOpenMobileMenu={() => setOpenMobileSidebar(true)}
             onOpenSettings={() => navigateView('settings')}
           />
@@ -925,38 +1005,64 @@ export default function App() {
             userId={userId}
             currentUser={currentUser}
             billing={billing}
-            centralAi={centralAi}
             language={settings.language}
-            settings={settings}
-            providers={providers}
-            keys={keys}
+            capabilities={capabilities}
             onClose={() => navigateView('chat')}
             onOpenSignIn={() => openAuthGate('login', 'settings')}
             onOpenPricing={() => {
               pricingReturnViewRef.current = 'chat';
               navigateView('pricing');
             }}
-            onSettingsUpdated={persistSettingsPreference}
             onUserUpdated={(updatedUser) => setCurrentUser(updatedUser)}
             onLogout={handleLogout}
-            onSyncModels={async () => {
+            onSyncModels={async (preferred) => {
               const latest = await refreshEnvModels();
-              const latestKeys = await loadDecryptedIntegrationKeys(userId);
-              setLocalKeys(latestKeys);
-              const merged = mergeProvidersWithLocalKeys(latest.providers, latestKeys);
-              const currentProvConnected = merged.some(
-                (p) =>
-                  p.id === activeConversation.providerId &&
-                  p.connected &&
-                  p.models.some(isChatCapableModel)
+              const merged = mergeProvidersWithLocalKeys(latest.providers);
+              const isCentralOk = Boolean(
+                latest.centralAi?.configured && latest.centralAi.models.some((m) => m.enabled)
               );
-              if (!currentProvConnected && activeConversation.messages.length === 0) {
-                const picked = pickDefaultChatModel(settings, merged, latest.centralAi);
-                handleUpdateConversation({
-                  ...activeConversation,
-                  providerId: picked.providerId,
-                  modelId: picked.modelId,
-                });
+
+              if (activeConversation.messages.length === 0) {
+                if (preferred?.providerId) {
+                  const targetProv = merged.find((p) => p.id === preferred.providerId);
+                  if (targetProv?.connected) {
+                    const chatModels = targetProv.models.filter(isChatCapableModel);
+                    const matched =
+                      (preferred.modelId &&
+                        chatModels.find((m) => m.id === preferred.modelId)) ||
+                      chatModels[0];
+                    if (matched) {
+                      handleUpdateConversation({
+                        ...activeConversation,
+                        providerId: targetProv.id,
+                        modelId: matched.id,
+                      });
+                      return;
+                    }
+                  }
+                }
+
+                const currentProvConnected =
+                  (activeConversation.providerId === 'openrouter' && isCentralOk) ||
+                  merged.some(
+                    (p) =>
+                      p.id === activeConversation.providerId &&
+                      p.connected &&
+                      p.models.some(isChatCapableModel)
+                  );
+                if (!currentProvConnected || !activeConversation.modelId) {
+                  const picked = pickDefaultChatModel(
+                    settings,
+                    merged,
+                    latest.centralAi,
+                    latest.catalogModels
+                  );
+                  handleUpdateConversation({
+                    ...activeConversation,
+                    providerId: picked.providerId,
+                    modelId: picked.modelId,
+                  });
+                }
               }
             }}
             onWorkspaceDataChanged={async () => {
@@ -980,7 +1086,9 @@ export default function App() {
           billing={billing}
           guestConfig={guestConfig}
           centralAi={centralAi}
-          localKeys={localKeys}
+          capabilities={capabilities}
+          imageModels={imageModels}
+          catalogModels={catalogModels}
           conversation={activeConversation}
           providers={providers}
           keys={keys}
@@ -993,9 +1101,34 @@ export default function App() {
           onModelChange={handleModelChange}
           onSyncModels={async () => {
             const latest = await refreshEnvModels();
-            const latestKeys = await loadDecryptedIntegrationKeys(userId);
-            setLocalKeys(latestKeys);
-            mergeProvidersWithLocalKeys(latest.providers, latestKeys);
+            const merged = mergeProvidersWithLocalKeys(latest.providers);
+            const isCentralOk = Boolean(
+              latest.centralAi?.configured && latest.centralAi.models.some((m) => m.enabled)
+            );
+            const currentProvConnected =
+              (activeConversation.providerId === 'openrouter' && isCentralOk) ||
+              merged.some(
+                (p) =>
+                  p.id === activeConversation.providerId &&
+                  p.connected &&
+                  p.models.some(isChatCapableModel)
+              );
+            if (
+              (!currentProvConnected || !activeConversation.modelId) &&
+              activeConversation.messages.length === 0
+            ) {
+              const picked = pickDefaultChatModel(
+                settings,
+                merged,
+                latest.centralAi,
+                latest.catalogModels
+              );
+              handleUpdateConversation({
+                ...activeConversation,
+                providerId: picked.providerId,
+                modelId: picked.modelId,
+              });
+            }
           }}
           onRefreshBilling={() => {
             refreshBilling().catch(() => undefined);

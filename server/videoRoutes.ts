@@ -1,15 +1,30 @@
 import { Router, type Response } from 'express';
+import { videoGenSchema } from '../shared/schemas';
 import { type AuthenticatedRequest, requireAuth } from './auth';
-import { deleteVideoRecord, generateAiVideo, listUserVideoHistory } from './videoService';
 import { ProviderFriendlyError } from './adapters/types';
+import { getConnectedVideoCatalog } from './providerRegistry';
+import { deleteVideoRecord, generateAiVideo, listUserVideoHistory } from './videoService';
 
 export function createVideoRouter(): Router {
   const router = Router();
 
+  router.get('/models', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const models = getConnectedVideoCatalog(req.authUser!.id);
+    return res.json({ ok: true, models });
+  });
+
   router.post('/generate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = videoGenSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid video generation request.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
     try {
       const userId = req.authUser!.id;
-      const record = await generateAiVideo(userId, req.body);
+      const record = await generateAiVideo(userId, parsed.data);
       return res.json({ ok: true, video: record });
     } catch (err) {
       const statusCode = err instanceof ProviderFriendlyError ? err.statusCode : 500;

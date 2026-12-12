@@ -160,7 +160,8 @@ export async function* streamOpenAiEvents(
       }
     }
 
-    if (usedNonStreamingFallback || !res.body) {
+    const contentType = res.headers.get('content-type') || '';
+    if (usedNonStreamingFallback || !res.body || contentType.includes('application/json')) {
       const json = (await res.json()) as {
         choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -169,17 +170,24 @@ export async function* streamOpenAiEvents(
       const reasoning = json.choices?.[0]?.message?.reasoning_content || '';
       if (reasoning) yield { type: 'reasoning', text: reasoning };
       if (text) yield { type: 'token', text };
+      if (!text && !reasoning) {
+        throw new ProviderFriendlyError(
+          'The selected model returned an empty response. Check your model ID or try again.',
+          { code: 'EMPTY_RESPONSE', providerId: 'openai', statusCode: 502 }
+        );
+      }
       yield {
         type: 'done',
         promptTokens: json.usage?.prompt_tokens,
         completionTokens: json.usage?.completion_tokens,
-        usedNonStreamingFallback,
+        usedNonStreamingFallback: true,
       };
       return;
     }
 
     let promptTokens: number | undefined;
     let completionTokens: number | undefined;
+    let emittedOutput = false;
 
     for await (const { data } of iterateSseStream(res.body)) {
       if (data === '[DONE]') continue;
@@ -206,13 +214,22 @@ export async function* streamOpenAiEvents(
       const delta = parsed.choices?.[0]?.delta;
       const reasoningChunk = delta?.reasoning_content || delta?.reasoning;
       if (reasoningChunk) {
+        emittedOutput = true;
         yield { type: 'reasoning', text: reasoningChunk };
       }
       if (delta?.content) {
+        emittedOutput = true;
         yield { type: 'token', text: delta.content };
       }
       if (parsed.usage?.prompt_tokens) promptTokens = parsed.usage.prompt_tokens;
       if (parsed.usage?.completion_tokens) completionTokens = parsed.usage.completion_tokens;
+    }
+
+    if (!emittedOutput && !options.signal?.aborted) {
+      throw new ProviderFriendlyError(
+        'The selected model returned an empty response. Check your model ID or try again.',
+        { code: 'EMPTY_RESPONSE', providerId: 'openai', statusCode: 502 }
+      );
     }
 
     yield {

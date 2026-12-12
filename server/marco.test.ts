@@ -550,14 +550,34 @@ test('authenticated proxy enforces 401 when logged out, supports bootstrap/login
       }),
     });
     assert.equal(bootRes.status, 201);
+    const bootJson = (await bootRes.json()) as { user: { id: string } };
+    const adminUserId = bootJson.user.id;
     const cookie = extractCookieValue(bootRes, 'marco_session');
     assert.ok(cookie, 'Bootstrap must issue HttpOnly marco_session cookie');
 
-    // 5. Env overview & transient key discovery
-    const overview = await getEnvProvidersOverview();
+    // 5. Env var alone does NOT connect any provider; manual connection via admin API activates it for that user
+    const overviewBefore = await getEnvProvidersOverview(adminUserId);
+    const openAiBefore = overviewBefore.providers.find((p) => p.id === 'openai');
+    assert.equal(openAiBefore?.connected, false);
+
+    const connectRes = await fetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', apiKey: 'sk-user-saved-12345678' }),
+    });
+    assert.equal(connectRes.status, 200);
+
+    const overview = await getEnvProvidersOverview(adminUserId);
     const openAiEnv = overview.providers.find((p) => p.id === 'openai');
     assert.equal(openAiEnv?.connected, true);
     assert.equal(openAiEnv?.last4, undefined);
+
+    const unauthOverview = await getEnvProvidersOverview('');
+    assert.equal(unauthOverview.providers.find((p) => p.id === 'openai')?.connected, false);
 
     const disc = await discoverIntegrationTransient('openai', 'sk-user-key-98765432');
     assert.equal(disc.status.connected, true);
@@ -604,6 +624,7 @@ test('authenticated proxy enforces 401 when logged out, supports bootstrap/login
     // Also test streamStatelessProviderChat directly
     const tokens: string[] = [];
     for await (const ev of streamStatelessProviderChat({
+      userId: adminUserId,
       providerId: 'openai',
       modelId: 'gpt-4o-mini',
       messages: [{ role: 'user', content: 'hi' }],
@@ -1076,6 +1097,21 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
     const bodyText = Buffer.concat(chunks).toString('utf8');
     const body = bodyText ? (JSON.parse(bodyText) as { model?: string; messages?: unknown[]; stream?: boolean }) : {};
 
+    if (req.url === '/openrouter/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'openai/gpt-4o-mini', name: 'GPT-4o Mini' },
+            { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' },
+            { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
+            { id: 'deepseek/deepseek-r1', name: 'DeepSeek R1' },
+          ],
+        })
+      );
+      return;
+    }
+
     if (req.url === '/openrouter/chat/completions') {
       capturedRequests.push({
         auth: req.headers.authorization,
@@ -1121,15 +1157,8 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
   await new Promise<void>((resolve) => mockGateway.listen(0, '127.0.0.1', () => resolve()));
   const { port: gatewayPort } = mockGateway.address() as { port: number };
 
-  // Verify gsk_ auto-detection vs explicit OpenRouter base URL
-  process.env.OPENROUTER_API_KEY = 'gsk_test_auto_detect_key_1234';
-  delete process.env.CENTRAL_AI_BASE_URL;
-  delete process.env.OPENROUTER_API_BASE;
-  const groqDetected = resolveCentralGateway();
-  assert.equal(groqDetected.gateway, 'groq');
-  assert.equal(groqDetected.baseUrl, 'https://api.groq.com/openai/v1');
-
-  process.env.OPENROUTER_API_KEY = 'sk-or-v1-central-secret-9999';
+  // Even when OPENROUTER_API_KEY env var is present, resolveCentralGateway does NOT auto-configure
+  process.env.OPENROUTER_API_KEY = 'sk-or-v1-ignored-env-key';
   process.env.CENTRAL_AI_BASE_URL = `http://127.0.0.1:${gatewayPort}/openrouter`;
   process.env.RATE_LIMIT_PER_MINUTE = '30';
 
@@ -1140,6 +1169,8 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
   const baseUrl = `http://127.0.0.1:${apiPort}`;
 
   try {
+    assert.equal(resolveCentralGateway().configured, false);
+
     // Bootstrap admin and sign up a regular user
     const adminBoot = await fetch(`${baseUrl}/api/auth/bootstrap`, {
       method: 'POST',
@@ -1167,9 +1198,44 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
     assert.equal(userSignup.status, 201);
     const userCookie = extractCookieValue(userSignup, 'marco_session')!;
 
-    // 1. Regular user gets 4 models on /api/models without any API key or keyHint leaked
-    const modelsRes = await fetch(`${baseUrl}/api/models`, {
+    // 0. Before manual connect, /api/models has configured: false and 0 models
+    const beforeModelsRes = await fetch(`${baseUrl}/api/models`, {
       headers: { Cookie: userCookie },
+    });
+    const beforeModelsJson = (await beforeModelsRes.json()) as {
+      centralAi: { configured: boolean; models: unknown[] };
+    };
+    assert.equal(beforeModelsJson.centralAi.configured, false);
+    assert.equal(beforeModelsJson.centralAi.models.length, 0);
+
+    // Admin manually connects OpenRouter key
+    const connectOrRes = await fetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openrouter',
+        apiKey: 'sk-or-v1-central-secret-9999',
+      }),
+    });
+    assert.equal(connectOrRes.status, 200);
+
+    // 1. Admin gets the 4 discovered OpenRouter models on /api/models without leaking key;
+    //    Other users remain strictly isolated (configured: false) until they connect their own key.
+    const isolatedUserModelsRes = await fetch(`${baseUrl}/api/models`, {
+      headers: { Cookie: userCookie },
+    });
+    const isolatedUserJson = (await isolatedUserModelsRes.json()) as {
+      centralAi: { configured: boolean; models: unknown[] };
+    };
+    assert.equal(isolatedUserJson.centralAi.configured, false);
+    assert.equal(isolatedUserJson.centralAi.models.length, 0);
+
+    const modelsRes = await fetch(`${baseUrl}/api/models`, {
+      headers: { Cookie: adminCookie },
     });
     assert.equal(modelsRes.status, 200);
     const modelsText = await modelsRes.text();
@@ -1184,14 +1250,34 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
     assert.equal(modelsJson.providers[0].id, 'openrouter');
     assert.equal(modelsJson.providers[0].connected, true);
 
-    // 2. Regular user can chat across all 4 centralized models with ZERO byokKey
+    // Regular user cannot use admin's OpenRouter key to chat
+    const unconfiguredUserChat = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openrouter',
+        modelId: modelsJson.centralAi.models[0].id,
+        messages: [{ role: 'user', content: 'Should not use admin key' }],
+      }),
+    });
+    const unconfiguredSse = await unconfiguredUserChat.text();
+    assert.ok(
+      unconfiguredSse.includes('PROVIDER_NOT_CONNECTED') ||
+        unconfiguredSse.includes('GATEWAY_NOT_CONFIGURED')
+    );
+
+    // 2. Owner can chat across all 4 connected models with ZERO byokKey
     for (const slot of modelsJson.centralAi.models) {
       const chatRes = await fetch(`${baseUrl}/api/chat`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'marco-ai',
-          Cookie: userCookie,
+          Cookie: adminCookie,
         },
         body: JSON.stringify({
           providerId: 'openrouter',
@@ -1209,7 +1295,7 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
       assert.ok(sse.includes('event: reasoning'));
     }
 
-    // All 4 requests used the single centralized server key and preserved multi-turn history + system prompt
+    // All 4 requests used the owner's encrypted server key and preserved multi-turn history + system prompt
     assert.equal(capturedRequests.length, 4);
     for (const reqInfo of capturedRequests) {
       assert.equal(reqInfo.auth, 'Bearer sk-or-v1-central-secret-9999');
@@ -1271,7 +1357,7 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'marco-ai',
-        Cookie: userCookie,
+        Cookie: adminCookie,
       },
       body: JSON.stringify({
         providerId: 'openrouter',
@@ -1291,7 +1377,7 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'marco-ai',
-        Cookie: userCookie,
+        Cookie: adminCookie,
       },
       body: JSON.stringify({
         providerId: 'openrouter',
@@ -1309,7 +1395,7 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'marco-ai',
-        Cookie: userCookie,
+        Cookie: adminCookie,
       },
       body: JSON.stringify({
         providerId: 'openrouter',
@@ -1336,6 +1422,51 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
     assert.equal(testJson.ok, true);
     assert.equal(testJson.results.length, 4);
     assert.equal(testJson.results[3].enabled, false);
+
+    // Pausing OpenRouter returns explicit error on /api/chat and never falls back to another provider;
+    // Reconnecting restores it; Deleting cleans up credentials and central_ai_config
+    const pauseOrRes = await fetch(`${baseUrl}/api/admin/providers/openrouter/disconnect`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(pauseOrRes.status, 200);
+
+    const pausedChat = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openrouter',
+        modelId: 'retry/test-model',
+        messages: [{ role: 'user', content: 'Should fail cleanly' }],
+      }),
+    });
+    const pausedSse = await pausedChat.text();
+    assert.ok(
+      pausedSse.includes('PROVIDER_DISCONNECTED') || pausedSse.includes('GATEWAY_NOT_CONFIGURED')
+    );
+
+    const reverifyOrRes = await fetch(`${baseUrl}/api/admin/providers/openrouter/reverify`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(reverifyOrRes.status, 200);
+    const reverifyOrJson = (await reverifyOrRes.json()) as { ok: boolean };
+    assert.equal(reverifyOrJson.ok, true);
+
+    const deleteOrRes = await fetch(`${baseUrl}/api/admin/providers/openrouter`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(deleteOrRes.status, 200);
+    const afterDeleteModels = (await (
+      await fetch(`${baseUrl}/api/models`, { headers: { Cookie: adminCookie } })
+    ).json()) as { centralAi: { configured: boolean; models: unknown[] } };
+    assert.equal(afterDeleteModels.centralAi.configured, false);
+    assert.equal(afterDeleteModels.centralAi.models.length, 0);
   } finally {
     closeMarcoDb();
     delete process.env.MARCO_DB_PATH;
@@ -1347,4 +1478,586 @@ test('centralized single-API gateway routes all 4 models with one key, retries t
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('universal API connection verifies keys, stores encrypted credentials in DB, hides raw keys, updates MARCO catalog, and removes models on disconnect', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const envKeysToIsolate = [
+    'GEMINI_API_KEY',
+    'OPENAI_API_KEY',
+    'FAL_API_KEY',
+    'REPLICATE_API_TOKEN',
+    'STABILITY_API_KEY',
+    'TAVILY_API_KEY',
+    'BRAVE_API_KEY',
+  ] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  for (const k of envKeysToIsolate) {
+    savedEnv.set(k, process.env[k]);
+    delete process.env[k];
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-universal-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+  process.env.MARCO_ENC_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+  const origFetch = globalThis.fetch;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    // Bootstrap admin and sign up regular user
+    const adminBoot = await origFetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Admin',
+        email: 'admin@universal.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(adminBoot.status, 201);
+    const adminCookie = extractCookieValue(adminBoot, 'marco_session')!;
+
+    const userSignup = await origFetch(`${baseUrl}/api/auth/signup/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Member',
+        email: 'member@universal.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(userSignup.status, 201);
+    const userCookie = extractCookieValue(userSignup, 'marco_session')!;
+
+    // 1. Non-admin is forbidden from admin universal provider endpoints (403)
+    const userProvidersRes = await origFetch(`${baseUrl}/api/admin/providers`, {
+      headers: { Cookie: userCookie },
+    });
+    assert.equal(userProvidersRes.status, 403);
+
+    // Mock upstream verification & Replicate image/video calls cleanly
+    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+          ? input.toString()
+          : input.url;
+      const headers = new Headers(init?.headers || {});
+      const auth = headers.get('authorization') || '';
+
+      if (url === 'https://api.replicate.com/v1/account') {
+        if (auth === 'Bearer r8_valid_secret_8888') {
+          return new Response(JSON.stringify({ type: 'user', username: 'marco' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ detail: 'Invalid token' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (url === 'https://api.tavily.com/search') {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { title: 'MARCO Search Hit', url: 'https://example.org', content: 'Verified snippet' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return origFetch(input as RequestInfo, init);
+    };
+
+    // 2. Connecting an invalid key returns an error and does NOT connect the provider
+    const invalidConn = await origFetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ providerId: 'replicate', apiKey: 'r8_bad_key_0000' }),
+    });
+    assert.equal(invalidConn.status, 401);
+
+    // 3. Connecting valid Replicate + Tavily keys stores encrypted keys, masks keyHint, and populates MARCO catalog
+    const validRepConn = await origFetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ providerId: 'replicate', apiKey: 'r8_valid_secret_8888' }),
+    });
+    assert.equal(validRepConn.status, 200);
+    const validRepText = await validRepConn.text();
+    assert.equal(validRepText.includes('r8_valid_secret_8888'), false);
+    const validRepJson = JSON.parse(validRepText) as {
+      ok: boolean;
+      provider: { providerId: string; status: string; keyHint: string; modelCount: number };
+      models: Array<{ id: string; displayName: string; category: string }>;
+    };
+    assert.equal(validRepJson.ok, true);
+    assert.equal(validRepJson.provider.status, 'connected');
+    assert.equal(validRepJson.provider.keyHint, '••••8888');
+    assert.ok(validRepJson.models.length >= 4);
+    assert.ok(validRepJson.models.some((m) => m.category === 'image'));
+    assert.ok(validRepJson.models.some((m) => m.category === 'video'));
+
+    const validTavilyConn = await origFetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ providerId: 'tavily', apiKey: 'tvly-secret-4321' }),
+    });
+    assert.equal(validTavilyConn.status, 200);
+
+    // 4. Owner sees active image/video/search capabilities via /api/models & /api/video/models without raw keys,
+    //    while another user remains strictly isolated with empty capabilities.
+    const isolatedMemberModels = (await (
+      await origFetch(`${baseUrl}/api/models`, { headers: { Cookie: userCookie } })
+    ).json()) as {
+      imageModels: unknown[];
+      videoModels: unknown[];
+      capabilities: { image: boolean; video: boolean; search: boolean };
+    };
+    assert.equal(isolatedMemberModels.capabilities.image, false);
+    assert.equal(isolatedMemberModels.capabilities.video, false);
+    assert.equal(isolatedMemberModels.capabilities.search, false);
+
+    const publicModelsRes = await origFetch(`${baseUrl}/api/models`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(publicModelsRes.status, 200);
+    const publicModelsText = await publicModelsRes.text();
+    assert.equal(publicModelsText.includes('r8_valid_secret_8888'), false);
+    assert.equal(publicModelsText.includes('tvly-secret-4321'), false);
+    const publicModelsJson = JSON.parse(publicModelsText) as {
+      imageModels: Array<{ id: string; displayName: string }>;
+      videoModels: Array<{ id: string; displayName: string }>;
+      capabilities: { image: boolean; video: boolean; search: boolean };
+    };
+    assert.equal(publicModelsJson.capabilities.image, true);
+    assert.equal(publicModelsJson.capabilities.video, true);
+    assert.equal(publicModelsJson.capabilities.search, true);
+    assert.ok(publicModelsJson.imageModels.length >= 2);
+    assert.ok(publicModelsJson.videoModels.length >= 3);
+
+    const videoModelsRes = await origFetch(`${baseUrl}/api/video/models`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(videoModelsRes.status, 200);
+    const videoModelsJson = (await videoModelsRes.json()) as {
+      models: Array<{ id: string; displayName: string }>;
+    };
+    assert.ok(videoModelsJson.models.length >= 3);
+
+    // Member can connect their own isolated provider via /api/providers/connect
+    const memberProvidersList = await origFetch(`${baseUrl}/api/providers`, {
+      headers: { Cookie: userCookie },
+    });
+    assert.equal(memberProvidersList.status, 200);
+    const memberProvJson = (await memberProvidersList.json()) as { connectedProviders: unknown[] };
+    assert.equal(memberProvJson.connectedProviders.length, 0);
+
+    // Overwriting an existing key requires confirmOverwrite: true (409 otherwise)
+    const overwriteBlocked = await origFetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({ providerId: 'replicate', apiKey: 'r8_valid_secret_8888' }),
+    });
+    assert.equal(overwriteBlocked.status, 409);
+    const overwriteBlockedJson = (await overwriteBlocked.json()) as { code: string };
+    assert.equal(overwriteBlockedJson.code, 'OVERWRITE_CONFIRM_REQUIRED');
+
+    const overwriteConfirmed = await origFetch(`${baseUrl}/api/admin/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        providerId: 'replicate',
+        apiKey: 'r8_valid_secret_8888',
+        confirmOverwrite: true,
+      }),
+    });
+    assert.equal(overwriteConfirmed.status, 200);
+
+    // 5. Owner can rename a MARCO catalog model and toggle it (other user cannot mutate it)
+    const targetModelId = publicModelsJson.videoModels[0].id;
+    const crossUserPatch = await origFetch(
+      `${baseUrl}/api/providers/models/${encodeURIComponent(targetModelId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'marco-ai',
+          Cookie: userCookie,
+        },
+        body: JSON.stringify({ displayName: 'Hijacked' }),
+      }
+    );
+    assert.equal(crossUserPatch.status, 404);
+
+    const renameRes = await origFetch(
+      `${baseUrl}/api/admin/models/${encodeURIComponent(targetModelId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'marco-ai',
+          Cookie: adminCookie,
+        },
+        body: JSON.stringify({ displayName: 'MARCO Studio Director', isDefault: true }),
+      }
+    );
+    assert.equal(renameRes.status, 200);
+    const afterRenameVideo = (await (
+      await origFetch(`${baseUrl}/api/video/models`, { headers: { Cookie: adminCookie } })
+    ).json()) as { models: Array<{ id: string; displayName: string; isDefault: boolean }> };
+    const renamedEntry = afterRenameVideo.models.find((m) => m.id === targetModelId);
+    assert.equal(renamedEntry?.displayName, 'MARCO Studio Director');
+    assert.equal(renamedEntry?.isDefault, true);
+
+    // 6. Disconnecting (pausing) Replicate retains encrypted key & hint while removing active models;
+    //    Reconnecting restores its models without re-entering the key; Deleting removes everything permanently.
+    const pauseRes = await origFetch(`${baseUrl}/api/admin/providers/replicate/disconnect`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(pauseRes.status, 200);
+    const pauseJson = (await pauseRes.json()) as {
+      ok: boolean;
+      provider: { status: string; keyHint: string };
+    };
+    assert.equal(pauseJson.provider.status, 'disconnected');
+    assert.equal(pauseJson.provider.keyHint, '••••8888');
+
+    const afterPausePublic = (await (
+      await origFetch(`${baseUrl}/api/models`, { headers: { Cookie: adminCookie } })
+    ).json()) as {
+      imageModels: unknown[];
+      videoModels: unknown[];
+      capabilities: { image: boolean; video: boolean; search: boolean };
+    };
+    assert.equal(afterPausePublic.capabilities.image, false);
+    assert.equal(afterPausePublic.capabilities.video, false);
+    assert.equal(afterPausePublic.imageModels.length, 0);
+    assert.equal(afterPausePublic.videoModels.length, 0);
+
+    const reconnectRes = await origFetch(`${baseUrl}/api/admin/providers/replicate/reverify`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(reconnectRes.status, 200);
+    const reconnectJson = (await reconnectRes.json()) as {
+      ok: boolean;
+      provider: { status: string };
+    };
+    assert.equal(reconnectJson.ok, true);
+    assert.equal(reconnectJson.provider.status, 'connected');
+
+    const afterReconnectPublic = (await (
+      await origFetch(`${baseUrl}/api/models`, { headers: { Cookie: adminCookie } })
+    ).json()) as {
+      imageModels: unknown[];
+      videoModels: unknown[];
+      capabilities: { image: boolean; video: boolean };
+    };
+    assert.equal(afterReconnectPublic.capabilities.image, true);
+    assert.equal(afterReconnectPublic.capabilities.video, true);
+
+    // 7. Deleting Replicate permanently removes its encrypted credential and models
+    const disconnectRes = await origFetch(`${baseUrl}/api/admin/providers/replicate`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(disconnectRes.status, 200);
+
+    const afterDisconnectPublic = (await (
+      await origFetch(`${baseUrl}/api/models`, { headers: { Cookie: adminCookie } })
+    ).json()) as {
+      imageModels: unknown[];
+      videoModels: unknown[];
+      capabilities: { image: boolean; video: boolean; search: boolean };
+    };
+    assert.equal(afterDisconnectPublic.capabilities.image, false);
+    assert.equal(afterDisconnectPublic.capabilities.video, false);
+    assert.equal(afterDisconnectPublic.capabilities.search, true);
+    assert.equal(afterDisconnectPublic.imageModels.length, 0);
+    assert.equal(afterDisconnectPublic.videoModels.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.MARCO_ENC_KEY;
+    for (const k of envKeysToIsolate) {
+      const prev = savedEnv.get(k);
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+    apiServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('end-to-end /api/providers/test verifies real pipeline, classifies errors, enforces per-user key isolation, and preserves session on 401', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-e2e-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+  process.env.MARCO_ENC_KEY = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+
+  const mockOpenAi = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const auth = req.headers.authorization || '';
+
+    if (req.url === '/openai/models') {
+      if (auth !== 'Bearer sk-user-valid-9999') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Incorrect API key provided: sk-bad-key' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'gpt-4o-mini', active: true },
+            { id: 'gpt-4o', active: true },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (req.url === '/openai/chat/completions') {
+      const payload = JSON.parse(bodyText) as { model?: string; messages?: unknown[] };
+      if (payload.model === 'missing-model') {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'The model missing-model does not exist' } }));
+        return;
+      }
+      if (payload.model === 'empty-model') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '' } }] }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: 'OK verified' } }],
+          usage: { prompt_tokens: 4, completion_tokens: 2 },
+        })
+      );
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => mockOpenAi.listen(0, '127.0.0.1', () => resolve()));
+  const { port: oaiPort } = mockOpenAi.address() as { port: number };
+  process.env.OPENAI_API_BASE = `http://127.0.0.1:${oaiPort}/openai`;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'User A',
+        email: 'usera@e2e.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const userACookie = extractCookieValue(bootRes, 'marco_session')!;
+
+    const signupB = await fetch(`${baseUrl}/api/auth/signup/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'User B',
+        email: 'userb@e2e.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(signupB.status, 201);
+    const userBCookie = extractCookieValue(signupB, 'marco_session')!;
+
+    // 1. Invalid API key fails test cleanly WITHOUT AUTH_REQUIRED and preserves active session
+    const invalidTest = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', apiKey: 'sk-invalid-secret-key' }),
+    });
+    assert.equal(invalidTest.status, 401);
+    const invalidJson = (await invalidTest.json()) as {
+      ok: boolean;
+      status: string;
+      code?: string;
+      steps: Array<{ step: string; ok: boolean }>;
+    };
+    assert.equal(invalidJson.ok, false);
+    assert.equal(invalidJson.status, 'Authentication Failed');
+    assert.notEqual(invalidJson.code, 'AUTH_REQUIRED');
+
+    // Verify User A session is still valid after failed API test
+    const meStillValid = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Cookie: userACookie },
+    });
+    const meJson = (await meStillValid.json()) as { authenticated: boolean };
+    assert.equal(meJson.authenticated, true);
+
+    // 2. Connect valid key for User A via /api/providers/connect
+    const connA = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', apiKey: 'sk-user-valid-9999' }),
+    });
+    assert.equal(connA.status, 200);
+
+    // 3. E2E test using User A's saved encrypted key succeeds across all 5 pipeline steps without leaking key
+    const e2ePass = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ providerId: 'openai' }),
+    });
+    assert.equal(e2ePass.status, 200);
+    const e2ePassText = await e2ePass.text();
+    assert.equal(e2ePassText.includes('sk-user-valid-9999'), false);
+    const e2ePassJson = JSON.parse(e2ePassText) as {
+      ok: boolean;
+      status: string;
+      responsePreview?: string;
+      steps: Array<{ step: string; ok: boolean }>;
+    };
+    assert.equal(e2ePassJson.ok, true);
+    assert.equal(e2ePassJson.status, 'Connected Successfully');
+    assert.equal(e2ePassJson.steps.length, 5);
+    assert.equal(e2ePassJson.steps.every((s) => s.ok), true);
+    assert.ok(e2ePassJson.responsePreview?.includes('OK verified'));
+
+    // 4. Non-existent model classifies as "Model Not Found"
+    const missingModelTest = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', modelId: 'missing-model' }),
+    });
+    assert.equal(missingModelTest.status, 404);
+    const missingJson = (await missingModelTest.json()) as { status: string; ok: boolean };
+    assert.equal(missingJson.ok, false);
+    assert.equal(missingJson.status, 'Model Not Found');
+
+    // 5. Empty response classifies as "Chat Response Failed"
+    const emptyModelTest = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', modelId: 'empty-model' }),
+    });
+    assert.equal(emptyModelTest.status, 502);
+    const emptyJson = (await emptyModelTest.json()) as { status: string; ok: boolean };
+    assert.equal(emptyJson.ok, false);
+    assert.equal(emptyJson.status, 'Chat Response Failed');
+
+    // 6. User B cannot view, test, or delete User A's saved OpenAI key
+    const userBProviders = (await (
+      await fetch(`${baseUrl}/api/providers`, { headers: { Cookie: userBCookie } })
+    ).json()) as { connectedProviders: unknown[] };
+    assert.equal(userBProviders.connectedProviders.length, 0);
+
+    const userBTest = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userBCookie,
+      },
+      body: JSON.stringify({ providerId: 'openai' }),
+    });
+    assert.equal(userBTest.status, 400);
+    const userBTestJson = (await userBTest.json()) as { ok: boolean; status: string };
+    assert.equal(userBTestJson.ok, false);
+    assert.equal(userBTestJson.status, 'Invalid API Key');
+
+    // User B deleting openai must NOT remove User A's openai
+    await fetch(`${baseUrl}/api/providers/openai`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: userBCookie },
+    });
+    const userAStillConnected = (await (
+      await fetch(`${baseUrl}/api/providers`, { headers: { Cookie: userACookie } })
+    ).json()) as { connectedProviders: Array<{ providerId: string; status: string }> };
+    assert.equal(userAStillConnected.connectedProviders.length, 1);
+    assert.equal(userAStillConnected.connectedProviders[0].status, 'connected');
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.MARCO_ENC_KEY;
+    delete process.env.OPENAI_API_BASE;
+    apiServer.close();
+    mockOpenAi.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 

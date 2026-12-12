@@ -1,10 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Eye, Image as ImageIcon, RefreshCw, Search, Sparkles } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Film,
+  Image as ImageIcon,
+  RefreshCw,
+  Search,
+  Settings,
+  Sparkles,
+  Volume2,
+} from 'lucide-react';
 import { isChatCapableModel } from '../../shared/modelClassifier';
 import type {
   CentralAiPublicConfig,
   ClassifiedModel,
   LlmProviderId,
+  MarcoCatalogModel,
   ModelCapability,
   ProviderSummary,
 } from '../../shared/types';
@@ -13,6 +26,7 @@ import { ProviderLogo } from './ProviderLogo';
 interface ModelDropdownProps {
   providers: ProviderSummary[];
   centralAi?: CentralAiPublicConfig | null;
+  catalogModels?: MarcoCatalogModel[];
   selectedProviderId: LlmProviderId;
   selectedModelId: string;
   showHiddenModels: boolean;
@@ -40,6 +54,14 @@ const CAPABILITY_BADGES: Record<ModelCapability, { label: string; className: str
     label: 'Image',
     className: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
   },
+  'video-gen': {
+    label: 'Video',
+    className: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  },
+  audio: {
+    label: 'Audio',
+    className: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+  },
   hidden: {
     label: 'Hidden',
     className: 'bg-slate-500/15 text-slate-500 dark:text-slate-400',
@@ -49,11 +71,13 @@ const CAPABILITY_BADGES: Record<ModelCapability, { label: string; className: str
 export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   providers,
   centralAi,
+  catalogModels,
   selectedProviderId,
   selectedModelId,
   showHiddenModels,
   onSelect,
   onSync,
+  onOpenSettings,
   compact = false,
   labelPrefix,
 }) => {
@@ -73,6 +97,16 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
+  const catalogByKey = useMemo(() => {
+    const map = new Map<string, MarcoCatalogModel>();
+    for (const m of catalogModels || []) {
+      map.set(`${m.providerId}:${m.rawModelId}`, m);
+    }
+    return map;
+  }, [catalogModels]);
+
+  const currentCatalogModel = catalogByKey.get(`${selectedProviderId}:${selectedModelId}`) || null;
+
   const currentSlot = useMemo(
     () => centralAi?.models.find((m) => m.id === selectedModelId) || null,
     [centralAi, selectedModelId]
@@ -91,7 +125,8 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   const anyConnected =
     centralReady || providers.some((p) => p.connected && p.models.length > 0);
   const isCurrentActive =
-    (selectedProviderId === 'openrouter' && centralReady) || Boolean(currentProvider?.connected);
+    Boolean(selectedModelId) &&
+    ((selectedProviderId === 'openrouter' && centralReady) || Boolean(currentProvider?.connected));
 
   const q = query.trim().toLowerCase();
 
@@ -106,12 +141,16 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   };
 
   const renderCapabilityBadge = (cap: ModelCapability) => {
-    const cfg = CAPABILITY_BADGES[cap];
+    const cfg = CAPABILITY_BADGES[cap] || CAPABILITY_BADGES.chat;
     return (
-      <span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 ${cfg.className}`}>
+      <span
+        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 ${cfg.className}`}
+      >
         {cap === 'vision' && <Eye className="w-2.5 h-2.5" />}
         {cap === 'reasoning' && <Sparkles className="w-2.5 h-2.5" />}
         {cap === 'image-gen' && <ImageIcon className="w-2.5 h-2.5" />}
+        {cap === 'video-gen' && <Film className="w-2.5 h-2.5" />}
+        {cap === 'audio' && <Volume2 className="w-2.5 h-2.5" />}
         {cfg.label}
       </span>
     );
@@ -120,13 +159,16 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   const enabledCentralSlots = useMemo(() => {
     const slots = centralAi?.models.filter((m) => m.enabled) || [];
     if (!q) return slots;
-    return slots.filter(
-      (s) =>
+    return slots.filter((s) => {
+      const customName = catalogByKey.get(`openrouter:${s.id}`)?.displayName || '';
+      return (
         s.label.toLowerCase().includes(q) ||
+        customName.toLowerCase().includes(q) ||
         s.id.toLowerCase().includes(q) ||
         s.providerTag.toLowerCase().includes(q)
-    );
-  }, [centralAi, q]);
+      );
+    });
+  }, [centralAi, catalogByKey, q]);
 
   const extraConnectedProviders = useMemo(
     () =>
@@ -137,7 +179,13 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
   );
 
   const displayLabel =
-    currentSlot?.label || currentModel?.label || selectedModelId || 'Select model';
+    !anyConnected && !selectedModelId
+      ? 'No API connected'
+      : currentCatalogModel?.displayName ||
+        currentSlot?.label ||
+        currentModel?.label ||
+        selectedModelId ||
+        'Select model';
 
   return (
     <div ref={rootRef} className="relative">
@@ -165,9 +213,11 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
           {labelPrefix ? `${labelPrefix}: ` : ''}
           {displayLabel}
         </span>
-        {!compact && (currentSlot || currentModel) && (
+        {!compact && (currentCatalogModel || currentSlot || currentModel) && (
           <span className="hidden md:inline-flex">
-            {renderCapabilityBadge(currentSlot?.capability || currentModel!.capability)}
+            {renderCapabilityBadge(
+              currentCatalogModel?.capability || currentSlot?.capability || currentModel!.capability
+            )}
           </span>
         )}
         <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -200,18 +250,31 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
 
           <div className="max-h-[370px] overflow-y-auto p-1.5 space-y-2">
             {!anyConnected && (
-              <div className="p-4 text-center space-y-1.5">
+              <div className="p-4 text-center space-y-2.5">
                 <p className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                  MARCO AI Gateway is awaiting server setup
+                  No AI providers connected yet
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-[#909BB3]">
-                  No user API keys required. Once the administrator sets the server gateway key, all models appear automatically.
+                  Connect OpenRouter, Groq, OpenAI, Anthropic, or Gemini in Settings → Universal API Connection.
                 </p>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false);
+                      onOpenSettings();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full marco-cta-gradient px-3.5 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+                  >
+                    <Settings className="w-3 h-3" />
+                    <span>Open Settings</span>
+                  </button>
+                )}
               </div>
             )}
 
-            {/* Centralized 4 MARCO Studio Models */}
-            {(enabledCentralSlots.length > 0 || centralAi) && (
+            {/* Centralized MARCO Studio Models */}
+            {centralAi?.configured && enabledCentralSlots.length > 0 && (
               <div className="rounded-xl border border-[#E8805A]/20 dark:border-[#E8805A]/20 bg-slate-50/70 dark:bg-white/[0.025] p-1">
                 <div className="flex items-center justify-between px-2.5 py-1.5">
                   <div className="flex items-center gap-2">
@@ -237,6 +300,8 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                   {enabledCentralSlots.map((slot) => {
                     const isSelected =
                       selectedProviderId === 'openrouter' && selectedModelId === slot.id;
+                    const customLabel =
+                      catalogByKey.get(`openrouter:${slot.id}`)?.displayName || slot.label;
                     return (
                       <button
                         key={slot.id}
@@ -256,7 +321,7 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                           <span className="inline-flex items-center justify-center rounded-md bg-slate-200/80 dark:bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-300 shrink-0">
                             {slot.providerTag}
                           </span>
-                          <span className="truncate">{slot.label}</span>
+                          <span className="truncate">{customLabel}</span>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {renderCapabilityBadge(slot.capability)}
@@ -269,12 +334,18 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
               </div>
             )}
 
-            {/* Any extra server-connected providers (shown only when configured) */}
+            {/* Any extra server-connected providers (shown only when connected) */}
             {extraConnectedProviders.map((provider) => {
               const chatModels = provider.models.filter(isChatCapableModel);
-              const filteredModels = chatModels.filter(
-                (m) => !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
-              );
+              const filteredModels = chatModels.filter((m) => {
+                const customName = catalogByKey.get(`${provider.id}:${m.id}`)?.displayName || '';
+                return (
+                  !q ||
+                  m.label.toLowerCase().includes(q) ||
+                  customName.toLowerCase().includes(q) ||
+                  m.id.toLowerCase().includes(q)
+                );
+              });
               const filteredHidden = provider.hiddenModels.filter(
                 (m) => !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
               );
@@ -305,6 +376,8 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                     {filteredModels.map((model: ClassifiedModel) => {
                       const isSelected =
                         model.providerId === selectedProviderId && model.id === selectedModelId;
+                      const customName =
+                        catalogByKey.get(`${provider.id}:${model.id}`)?.displayName || model.label;
                       return (
                         <button
                           key={model.id}
@@ -319,8 +392,11 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                               : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/[0.05]'
                           }`}
                         >
-                          <span className="truncate">{model.label}</span>
-                          {renderCapabilityBadge(model.capability)}
+                          <span className="truncate">{customName}</span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {renderCapabilityBadge(model.capability)}
+                            {isSelected && <Check className="w-3.5 h-3.5 text-[#E8805A]" />}
+                          </div>
                         </button>
                       );
                     })}

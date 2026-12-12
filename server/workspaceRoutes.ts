@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
+import { UNIVERSAL_PROVIDERS } from '../shared/modelClassifier';
 import { getPlanAmountCents } from '../shared/plans';
 import {
   adminCentralAiConfigSchema,
+  adminConnectProviderSchema,
+  adminModelUpdateSchema,
   conversationSaveSchema,
+  integrationKeySchema,
   projectSaveSchema,
   promptSaveSchema,
+  providerTestSchema,
   settingsSchema,
 } from '../shared/schemas';
 import type {
@@ -16,6 +21,7 @@ import type {
   Project,
   PromptTemplate,
 } from '../shared/types';
+import { ProviderFriendlyError } from './adapters/types';
 import {
   type AuthenticatedRequest,
   getUserBillingStatus,
@@ -28,6 +34,17 @@ import {
   testCentralGatewayModels,
 } from './centralAiService';
 import { getMarcoDb } from './db';
+import { logInfo } from './logger';
+import {
+  connectAndVerifyProvider,
+  disconnectConnectedProvider,
+  listCatalogModelsForUser,
+  listConnectedProvidersForUser,
+  pauseConnectedProvider,
+  reverifyConnectedProvider,
+  testProviderEndToEnd,
+  updateCatalogModel,
+} from './providerRegistry';
 
 const upgradePlanSchema = z.object({
   billingCycle: z.enum(['monthly', 'yearly']).default('monthly'),
@@ -495,13 +512,158 @@ export function createWorkspaceRouter(): Router {
     return res.json({ ok: true, billing: getUserBillingStatus(userId) });
   });
 
+  /* --------------------- User-Scoped Provider Management ------------------- */
+
+  router.get('/providers', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.authUser!.id;
+    return res.json({
+      supportedProviders: UNIVERSAL_PROVIDERS,
+      connectedProviders: listConnectedProvidersForUser(userId),
+      models: listCatalogModelsForUser(userId),
+    });
+  });
+
+  router.post(
+    '/providers/connect',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const parsed = adminConnectProviderSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid provider connection request.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const userId = req.authUser!.id;
+      const { providerId, apiKey, confirmOverwrite } = parsed.data;
+      try {
+        const result = await connectAndVerifyProvider(userId, providerId, apiKey, {
+          confirmOverwrite,
+        });
+        recordAudit({
+          actorUserId: userId,
+          actorEmail: req.authUser!.email,
+          action: 'user_connect_provider',
+          details: `Connected and verified provider ${providerId} (${result.models.length} models).`,
+        });
+        return res.json({
+          ok: true,
+          provider: result.provider,
+          models: result.models,
+        });
+      } catch (err) {
+        const statusCode = err instanceof ProviderFriendlyError ? err.statusCode : 400;
+        const code = err instanceof ProviderFriendlyError ? err.code : 'VERIFY_FAILED';
+        const error =
+          err instanceof Error ? err.message : 'Failed to verify and connect provider.';
+        return res.status(statusCode).json({ error, code, providerId });
+      }
+    }
+  );
+
+  router.post(
+    '/providers/test',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const parsed = providerTestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid provider test payload.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const userId = req.authUser!.id;
+      const result = await testProviderEndToEnd(userId, parsed.data);
+      logInfo('provider_e2e_test', {
+        statusCode: result.statusCode,
+        provider: result.providerId,
+        latencyMs: result.latencyMs,
+        status: result.status,
+      });
+      return res.status(result.ok ? 200 : result.statusCode).json(result);
+    }
+  );
+
+  router.post(
+    '/providers/:providerId/reverify',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const parsedId = integrationKeySchema.safeParse(req.params.providerId);
+      if (!parsedId.success) {
+        return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
+      }
+      const result = await reverifyConnectedProvider(req.authUser!.id, parsedId.data);
+      return res.json(result);
+    }
+  );
+
+  router.post(
+    '/providers/:providerId/disconnect',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const parsedId = integrationKeySchema.safeParse(req.params.providerId);
+      if (!parsedId.success) {
+        return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
+      }
+      const userId = req.authUser!.id;
+      const provider = pauseConnectedProvider(userId, parsedId.data);
+      if (!provider) {
+        return res.status(404).json({ error: 'Saved provider not found.', code: 'NOT_FOUND' });
+      }
+      recordAudit({
+        actorUserId: userId,
+        actorEmail: req.authUser!.email,
+        action: 'user_pause_provider',
+        details: `Paused/disconnected provider ${parsedId.data} (encrypted key retained).`,
+      });
+      return res.json({ ok: true, provider });
+    }
+  );
+
+  router.delete(
+    '/providers/:providerId',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const parsedId = integrationKeySchema.safeParse(req.params.providerId);
+      if (!parsedId.success) {
+        return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
+      }
+      const userId = req.authUser!.id;
+      const removed = disconnectConnectedProvider(userId, parsedId.data);
+      recordAudit({
+        actorUserId: userId,
+        actorEmail: req.authUser!.email,
+        action: 'user_delete_provider',
+        details: `Deleted provider ${parsedId.data} (removed=${removed}).`,
+      });
+      return res.json({ ok: true, removed });
+    }
+  );
+
+  router.patch('/providers/models/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const parsed = adminModelUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid model update payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const updated = updateCatalogModel(req.authUser!.id, req.params.id, parsed.data);
+    if (!updated) {
+      return res.status(404).json({ error: 'Catalog model not found.', code: 'NOT_FOUND' });
+    }
+    return res.json({ ok: true, model: updated });
+  });
+
   /* --------------------- Admin Centralized AI Configuration ---------------- */
 
   router.get('/admin/ai-config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     if (req.authUser!.role !== 'admin') {
       return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
     }
-    return res.json({ config: getCentralAiAdminConfig() });
+    return res.json({ config: getCentralAiAdminConfig(req.authUser!.id) });
   });
 
   router.put('/admin/ai-config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -515,12 +677,12 @@ export function createWorkspaceRouter(): Router {
         code: 'VALIDATION_ERROR',
       });
     }
-    const updated = saveCentralAiAdminConfig(parsed.data);
+    const updated = saveCentralAiAdminConfig(req.authUser!.id, parsed.data);
     recordAudit({
       actorUserId: req.authUser!.id,
       actorEmail: req.authUser!.email,
       action: 'admin_update_central_ai_config',
-      details: `Updated 4 centralized models (default: ${updated.defaultModelId}).`,
+      details: `Updated centralized models (default: ${updated.defaultModelId}).`,
     });
     return res.json({ ok: true, config: updated });
   });
@@ -534,10 +696,165 @@ export function createWorkspaceRouter(): Router {
           .status(403)
           .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
       }
-      const report = await testCentralGatewayModels();
+      const report = await testCentralGatewayModels(req.authUser!.id);
       return res.json(report);
     }
   );
+
+  /* ---------------- Admin Universal API Provider Registry ------------------ */
+
+  router.get('/admin/providers', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser!.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+    }
+    const userId = req.authUser!.id;
+    return res.json({
+      supportedProviders: UNIVERSAL_PROVIDERS,
+      connectedProviders: listConnectedProvidersForUser(userId),
+      models: listCatalogModelsForUser(userId),
+    });
+  });
+
+  router.post(
+    '/admin/providers/connect',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (req.authUser!.role !== 'admin') {
+        return res
+          .status(403)
+          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+      }
+
+      const parsed = adminConnectProviderSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid provider connection request.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const userId = req.authUser!.id;
+      const { providerId, apiKey, confirmOverwrite } = parsed.data;
+      try {
+        const result = await connectAndVerifyProvider(userId, providerId, apiKey, {
+          confirmOverwrite,
+        });
+        recordAudit({
+          actorUserId: userId,
+          actorEmail: req.authUser!.email,
+          action: 'admin_connect_provider',
+          details: `Connected and verified provider ${providerId} (${result.models.length} models).`,
+        });
+        return res.json({
+          ok: true,
+          provider: result.provider,
+          models: result.models,
+        });
+      } catch (err) {
+        const statusCode = err instanceof ProviderFriendlyError ? err.statusCode : 400;
+        const code = err instanceof ProviderFriendlyError ? err.code : 'VERIFY_FAILED';
+        const error =
+          err instanceof Error ? err.message : 'Failed to verify and connect provider.';
+        return res.status(statusCode).json({ error, code, providerId });
+      }
+    }
+  );
+
+  router.post(
+    '/admin/providers/:providerId/reverify',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      if (req.authUser!.role !== 'admin') {
+        return res
+          .status(403)
+          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+      }
+      const parsedId = integrationKeySchema.safeParse(req.params.providerId);
+      if (!parsedId.success) {
+        return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
+      }
+      const result = await reverifyConnectedProvider(req.authUser!.id, parsedId.data);
+      return res.json(result);
+    }
+  );
+
+  router.post(
+    '/admin/providers/:providerId/disconnect',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (req.authUser!.role !== 'admin') {
+        return res
+          .status(403)
+          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+      }
+      const parsedId = integrationKeySchema.safeParse(req.params.providerId);
+      if (!parsedId.success) {
+        return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
+      }
+      const userId = req.authUser!.id;
+      const provider = pauseConnectedProvider(userId, parsedId.data);
+      if (!provider) {
+        return res.status(404).json({ error: 'Saved provider not found.', code: 'NOT_FOUND' });
+      }
+      recordAudit({
+        actorUserId: userId,
+        actorEmail: req.authUser!.email,
+        action: 'admin_pause_provider',
+        details: `Paused/disconnected provider ${parsedId.data} (key retained in DB).`,
+      });
+      return res.json({ ok: true, provider });
+    }
+  );
+
+  router.delete(
+    '/admin/providers/:providerId',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (req.authUser!.role !== 'admin') {
+        return res
+          .status(403)
+          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+      }
+      const parsedId = integrationKeySchema.safeParse(req.params.providerId);
+      if (!parsedId.success) {
+        return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
+      }
+      const userId = req.authUser!.id;
+      const removed = disconnectConnectedProvider(userId, parsedId.data);
+      recordAudit({
+        actorUserId: userId,
+        actorEmail: req.authUser!.email,
+        action: 'admin_delete_provider',
+        details: `Deleted provider ${parsedId.data} (removed=${removed}).`,
+      });
+      return res.json({ ok: true, removed });
+    }
+  );
+
+  router.get('/admin/models', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser!.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+    }
+    return res.json({ models: listCatalogModelsForUser(req.authUser!.id) });
+  });
+
+  router.patch('/admin/models/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser!.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
+    }
+    const parsed = adminModelUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid model update payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    const updated = updateCatalogModel(req.authUser!.id, req.params.id, parsed.data);
+    if (!updated) {
+      return res.status(404).json({ error: 'Catalog model not found.', code: 'NOT_FOUND' });
+    }
+    return res.json({ ok: true, model: updated });
+  });
 
   return router;
 }

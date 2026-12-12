@@ -48,9 +48,9 @@ import type {
   ChatMessage,
   Conversation,
   GuestConfig,
-  IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
+  MarcoCatalogModel,
   MarcoSettings,
   Project,
   ProviderSummary,
@@ -59,12 +59,12 @@ import type {
 } from '../../shared/types';
 import {
   ApiClientError,
+  type StudioCapabilities,
   fetchPlacesCardData,
   fetchWeatherCardData,
   generateImage,
   streamChatCompletion,
 } from '../services/api';
-import type { DecryptedIntegrationEntry } from '../services/localDb';
 import { exportChatDocumentInBrowser } from '../utils/clientDocExport';
 import { extractFilesInBrowser } from '../utils/clientFileParser';
 import { MarcoLogo } from './MarcoLogo';
@@ -82,7 +82,9 @@ interface ChatViewProps {
   billing: BillingStatusResponse | null;
   guestConfig: GuestConfig;
   centralAi?: CentralAiPublicConfig | null;
-  localKeys: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>;
+  capabilities?: StudioCapabilities | null;
+  imageModels?: MarcoCatalogModel[];
+  catalogModels?: MarcoCatalogModel[];
   conversation: Conversation;
   providers: ProviderSummary[];
   keys: IntegrationKeyStatus[];
@@ -136,7 +138,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   billing,
   guestConfig,
   centralAi,
-  localKeys,
+  capabilities,
+  imageModels = [],
+  catalogModels = [],
   conversation,
   providers,
   keys,
@@ -165,14 +169,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [hasFirstToken, setHasFirstToken] = useState(false);
   const [thinkingElapsedMs, setThinkingElapsedMs] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [modalError, setModalError] = useState<{ title: string; message: string } | null>(null);
   const [modelSwitchNotice, setModelSwitchNotice] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [compareTarget, setCompareTarget] = useState<{
     providerId: LlmProviderId;
     modelId: string;
-  }>({ providerId: 'openrouter', modelId: 'anthropic/claude-haiku-5.5' });
+  }>({ providerId: 'openrouter', modelId: '' });
   const [webSearchActive, setWebSearchActive] = useState(false);
   const [imageModeActive, setImageModeActive] = useState(false);
+  const [selectedImageModelId, setSelectedImageModelId] = useState<string>('');
   const [showSystemPromptBar, setShowSystemPromptBar] = useState(false);
   const [systemPromptDraft, setSystemPromptDraft] = useState(conversation.systemPrompt || '');
   const [editingLastUser, setEditingLastUser] = useState(false);
@@ -204,16 +210,43 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   const isGuest = !currentUser;
   const maxUploadLimitBytes = guestConfig.maxUploadBytes || MAX_FILE_SIZE_BYTES;
-  const hasSearchKey = keys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected);
-  const hasImageKey = keys.some((k) => (k.id === 'openai' || k.id === 'gemini') && k.connected);
-  const hasWeatherKey = keys.some((k) => k.id === 'openweather' && k.connected);
-  const hasPlacesKey = keys.some((k) => k.id === 'google_places' && k.connected);
+  const hasSearchKey =
+    Boolean(capabilities?.search) ||
+    keys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected);
+  const hasImageKey =
+    Boolean(capabilities?.image || imageModels.length > 0) ||
+    keys.some(
+      (k) =>
+        (k.id === 'openai' ||
+          k.id === 'gemini' ||
+          k.id === 'fal_ai' ||
+          k.id === 'replicate' ||
+          k.id === 'stability') &&
+        k.connected
+    );
+  const hasWeatherKey =
+    Boolean(capabilities?.weather) ||
+    keys.some((k) => k.id === 'openweather' && k.connected);
+  const hasPlacesKey =
+    Boolean(capabilities?.places) ||
+    keys.some((k) => k.id === 'google_places' && k.connected);
   const isCentralReady = Boolean(
     centralAi?.configured && centralAi.models.some((m) => m.enabled)
   );
   const anyConnectedProvider =
     isCentralReady || providers.some((p) => p.connected && p.models.length > 0);
   const activeCentralSlot = centralAi?.models.find((m) => m.id === conversation.modelId);
+
+  useEffect(() => {
+    if (imageModels.length === 0) {
+      setSelectedImageModelId('');
+      return;
+    }
+    if (!imageModels.some((m) => m.id === selectedImageModelId)) {
+      const def = imageModels.find((m) => m.isDefault) || imageModels[0];
+      setSelectedImageModelId(def.id);
+    }
+  }, [imageModels, selectedImageModelId]);
 
   // Sync draft prompt insertion from Prompt Library
   useEffect(() => {
@@ -257,13 +290,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
       ) || allModels[0];
     if (alternate) {
       setCompareTarget({ providerId: alternate.providerId, modelId: alternate.id });
+    } else {
+      setCompareTarget({ providerId: 'openrouter', modelId: '' });
     }
   }, [centralAi, isCentralReady, providers, conversation.providerId, conversation.modelId]);
 
-  // Auto-switch away from non-chat-capable models
+  // Auto-switch away from non-chat-capable models within the same connected provider only
   useEffect(() => {
     const selectedProv = providers.find((p) => p.id === conversation.providerId);
-    if (!selectedProv?.connected) return;
+    if (!selectedProv?.connected || !conversation.modelId) return;
     const chatModels = selectedProv.models.filter(isChatCapableModel);
     if (chatModels.some((m) => m.id === conversation.modelId)) return;
 
@@ -274,19 +309,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     if (!isNonChatModel) return;
 
-    const fallback =
-      (selectedProv.id === 'openai'
-        ? chatModels.find((m) => m.id === 'gpt-4o-mini')
-        : undefined) ||
-      chatModels[0] ||
-      providers
-        .filter((p) => p.connected)
-        .flatMap((p) => p.models.filter(isChatCapableModel))[0];
-
-    if (
-      fallback &&
-      (fallback.providerId !== conversation.providerId || fallback.id !== conversation.modelId)
-    ) {
+    const fallback = chatModels[0];
+    if (fallback && fallback.id !== conversation.modelId) {
       onModelChange(fallback.providerId, fallback.id);
       setModelSwitchNotice(
         `Switched to ${fallback.label} — "${conversation.modelId}" is not a chat-capable model.`
@@ -416,19 +440,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsGenerating(false);
   };
 
-  const resolveSearchCredentials = (): {
-    searchKey?: string;
-    searchProvider?: 'tavily' | 'brave';
-  } => {
-    if (localKeys.tavily?.apiKey) {
-      return { searchKey: localKeys.tavily.apiKey, searchProvider: 'tavily' };
-    }
-    if (localKeys.brave?.apiKey) {
-      return { searchKey: localKeys.brave.apiKey, searchProvider: 'brave' };
-    }
-    return {};
-  };
-
   const runSingleStream = async (opts: {
     targetConv: Conversation;
     historyMessages: ChatMessage[];
@@ -446,7 +457,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     const modelMeta = findModelMeta(opts.providerId, opts.modelId);
     const inputTextForTokens = opts.historyMessages.map((m) => m.content).join('\n');
-    const searchCreds = webSearchActive && hasSearchKey ? resolveSearchCredentials() : {};
 
     const completion = await streamChatCompletion({
       providerId: opts.providerId,
@@ -468,8 +478,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
       topP: settings.topP,
       systemPrompt: buildEffectiveSystemPrompt(),
       useWebSearch: webSearchActive && hasSearchKey,
-      byokKey: localKeys[opts.providerId]?.apiKey,
-      ...searchCreds,
       signal: opts.signal,
       onReasoning: (chunk) => {
         if (!receivedFirst) {
@@ -539,12 +547,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
     if (isGenerating) return;
 
     setErrorBanner(null);
+    setModalError(null);
+
+    const raiseChatError = (title: string, message: string) => {
+      setErrorBanner(message);
+      setModalError({ title, message });
+    };
 
     // Image generation mode
     if (imageModeActive && !overridePrompt) {
       if (!hasImageKey) {
-        setErrorBanner(
-          'No image generation key connected. Add an OpenAI or Google Gemini API key in Settings.'
+        raiseChatError(
+          'Image API Not Connected',
+          'No image generation key connected. Connect OpenAI, Google Gemini, fal.ai, Replicate, or Stability AI in Settings.'
         );
         return;
       }
@@ -566,24 +581,48 @@ export const ChatView: React.FC<ChatViewProps> = ({
       setHasFirstToken(false);
       const started = Date.now();
       try {
-        const chosenImageProvider =
-          conversation.providerId === 'openai' || conversation.providerId === 'gemini'
+        const selectedImgCatalog =
+          imageModels.find((m) => m.id === selectedImageModelId) || imageModels[0] || null;
+
+        type SupportedImageProvider = 'openai' | 'gemini' | 'fal_ai' | 'replicate' | 'stability';
+        const isImgProvider = (id: string): id is SupportedImageProvider =>
+          id === 'openai' ||
+          id === 'gemini' ||
+          id === 'fal_ai' ||
+          id === 'replicate' ||
+          id === 'stability';
+
+        const chosenImageProvider: SupportedImageProvider | undefined =
+          selectedImgCatalog && isImgProvider(selectedImgCatalog.providerId)
+            ? selectedImgCatalog.providerId
+            : (conversation.providerId === 'openai' || conversation.providerId === 'gemini') &&
+              providers.find((p) => p.id === conversation.providerId)?.connected
             ? conversation.providerId
-            : localKeys.openai?.apiKey
+            : providers.find((p) => p.id === 'openai' && p.connected)
             ? 'openai'
-            : localKeys.gemini?.apiKey
+            : providers.find((p) => p.id === 'gemini' && p.connected)
             ? 'gemini'
             : undefined;
+
+        if (!chosenImageProvider) {
+          throw new Error(
+            'No connected image API was found for the selected model. Connect one in Settings.'
+          );
+        }
+
         const imgRes = await generateImage({
           providerId: chosenImageProvider,
+          modelId: selectedImgCatalog?.rawModelId,
           prompt: rawPrompt,
-          byokKey: chosenImageProvider ? localKeys[chosenImageProvider]?.apiKey : undefined,
         });
         const assistantMsg: ChatMessage = {
           id: crypto.randomUUID(),
           role: 'assistant',
           content: `Generated image for: **${rawPrompt}**`,
-          providerId: imgRes.providerId,
+          providerId:
+            imgRes.providerId === 'openai' || imgRes.providerId === 'gemini'
+              ? imgRes.providerId
+              : 'openrouter',
           modelId: imgRes.modelId,
           generatedImage: {
             dataUrl: imgRes.dataUrl,
@@ -605,7 +644,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           messages: [...nextConv.messages, assistantMsg],
         });
       } catch (err) {
-        setErrorBanner(
+        raiseChatError(
+          'Image Generation Failed',
           err instanceof Error ? err.message : 'Unable to generate an image right now.'
         );
       } finally {
@@ -618,24 +658,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
     let activeProviderId = conversation.providerId;
     let activeModelId = conversation.modelId;
 
+    const activeProvObj = providers.find((p) => p.id === activeProviderId);
+    const canRouteCentral = isCentralReady && activeProviderId === 'openrouter';
+    if (!activeModelId || (!canRouteCentral && !activeProvObj?.connected)) {
+      raiseChatError(
+        'API Not Connected',
+        'No API is connected for the selected model. Add and connect your own API key in Settings → Universal API Connection.'
+      );
+      return;
+    }
+
     const currentClassified =
       findModelMeta(activeProviderId, activeModelId) ||
       classifyModel(activeProviderId, activeModelId);
-    if (!isChatCapableModel(currentClassified)) {
-      const selectedProv = providers.find((p) => p.id === activeProviderId);
-      const sameProvChat = selectedProv?.connected
-        ? selectedProv.models.filter(isChatCapableModel)
-        : [];
-      const anyChat = providers
-        .filter((p) => p.connected)
-        .flatMap((p) => p.models.filter(isChatCapableModel));
-      const fallback =
-        (activeProviderId === 'openai'
-          ? sameProvChat.find((m) => m.id === 'gpt-4o-mini')
-          : undefined) ||
-        sameProvChat[0] ||
-        anyChat[0];
-
+    if (!isChatCapableModel(currentClassified) && activeProvObj?.connected) {
+      const sameProvChat = activeProvObj.models.filter(isChatCapableModel);
+      const fallback = sameProvChat[0];
       if (fallback) {
         activeProviderId = fallback.providerId;
         activeModelId = fallback.id;
@@ -646,11 +684,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
       }
     }
 
-    const activeProvObj = providers.find((p) => p.id === activeProviderId);
-    const canRouteCentral = isCentralReady && activeProviderId === 'openrouter';
-    if (!canRouteCentral && !activeProvObj?.connected && !localKeys[activeProviderId]?.apiKey) {
-      setErrorBanner(
-        'Server AI gateway is not configured yet. Please contact the administrator to configure OPENROUTER_API_KEY.'
+    if (compareMode && (!compareTarget.modelId || !anyConnectedProvider)) {
+      raiseChatError(
+        'Compare Model Not Connected',
+        'Select a connected Model B for Compare Mode or disable Compare Mode.'
       );
       return;
     }
@@ -772,11 +809,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (err instanceof ApiClientError && err.modelHidden) {
           onSyncModels().catch(() => undefined);
         }
-        setErrorBanner(
+        const errMsg =
           err instanceof Error
             ? err.message
-            : 'Something went wrong generating a response. Please retry.'
-        );
+            : 'Something went wrong generating a response. Please retry.';
+        raiseChatError('API Request Failed', errMsg);
         applyUpdate((c) => ({
           ...c,
           messages: c.messages.filter(
@@ -929,7 +966,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
           <div className="flex items-center gap-2">
             {m.providerId && <ProviderLogo providerId={m.providerId} className="w-3.5 h-3.5 text-[#E8805A]" />}
             <span className="font-semibold text-slate-900 dark:text-[#F5F6FA]">
-              {m.modelId || 'MARCO AI'}
+              {catalogModels.find((c) => c.rawModelId === m.modelId)?.displayName ||
+                m.modelId ||
+                'MARCO AI'}
             </span>
           </div>
           {m.metrics && (
@@ -1156,6 +1195,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <ModelDropdown
                 providers={providers}
                 centralAi={centralAi}
+                catalogModels={catalogModels}
                 selectedProviderId={conversation.providerId}
                 selectedModelId={conversation.modelId}
                 showHiddenModels={settings.showHiddenModels}
@@ -1170,6 +1210,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   <ModelDropdown
                     providers={providers}
                     centralAi={centralAi}
+                    catalogModels={catalogModels}
                     selectedProviderId={compareTarget.providerId}
                     selectedModelId={compareTarget.modelId}
                     showHiddenModels={settings.showHiddenModels}
@@ -1294,6 +1335,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <ModelDropdown
               providers={providers}
               centralAi={centralAi}
+              catalogModels={catalogModels}
               selectedProviderId={compareTarget.providerId}
               selectedModelId={compareTarget.modelId}
               showHiddenModels={settings.showHiddenModels}
@@ -1385,7 +1427,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   onClick={() => {
                     if (!hasImageKey) {
                       setErrorBanner(
-                        'Connect an OpenAI or Google Gemini key in Settings to generate images.'
+                        'Connect OpenAI, Google Gemini, fal.ai, Replicate, or Stability AI in Settings to generate images.'
                       );
                       return;
                     }
@@ -1443,16 +1485,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
               ) : !anyConnectedProvider ? (
                 <div className="w-full max-w-3xl rounded-2xl border border-amber-500/25 bg-amber-500/[0.08] backdrop-blur-md px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
                   <span>
-                    Server AI gateway key is not configured yet. Ask the administrator to set{' '}
-                    <code className="font-mono-code">OPENROUTER_API_KEY</code> on the server.
+                    No AI chat provider is connected yet. Connect a provider in Settings → Universal API Connection.
                   </span>
-                  {currentUser?.role === 'admin' && (
+                  {currentUser && (
                     <button
                       type="button"
-                      onClick={onSyncModels}
+                      onClick={onOpenSettings}
                       className="rounded-full marco-cta-gradient px-3.5 py-1 font-medium text-white cursor-pointer"
                     >
-                      Refresh Status
+                      Open Settings
                     </button>
                   )}
                 </div>
@@ -1515,10 +1556,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         type="button"
                         onClick={async () => {
                           if (!utilityQuery.trim()) return;
-                          const r = await fetchWeatherCardData(
-                            utilityQuery.trim(),
-                            localKeys.openweather?.apiKey
-                          );
+                          const r = await fetchWeatherCardData(utilityQuery.trim());
                           setWeatherResult(r.weather);
                         }}
                         className="inline-flex items-center gap-1 rounded-full bg-slate-900 dark:bg-white/[0.08] text-white px-3.5 py-1.5 text-xs cursor-pointer"
@@ -1532,10 +1570,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         type="button"
                         onClick={async () => {
                           if (!utilityQuery.trim()) return;
-                          const r = await fetchPlacesCardData(
-                            utilityQuery.trim(),
-                            localKeys.google_places?.apiKey
-                          );
+                          const r = await fetchPlacesCardData(utilityQuery.trim());
                           setPlacesResult(r.places);
                         }}
                         className="inline-flex items-center gap-1 rounded-full bg-slate-900 dark:bg-white/[0.08] text-white px-3.5 py-1.5 text-xs cursor-pointer"
@@ -1800,6 +1835,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </button>
                 )}
 
+                {imageModeActive && imageModels.length > 0 && (
+                  <select
+                    value={selectedImageModelId}
+                    onChange={(e) => setSelectedImageModelId(e.target.value)}
+                    aria-label="Image generation model"
+                    className="rounded-full border border-[#E8805A]/45 bg-[#E8805A]/10 px-2.5 py-1 text-xs font-medium text-[#c85e38] dark:text-[#F4A284] focus:outline-none cursor-pointer"
+                  >
+                    {imageModels.map((im) => (
+                      <option key={im.id} value={im.id} className="bg-white dark:bg-[#0D0F16] text-slate-900 dark:text-white">
+                        {im.displayName}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 {settings.features.voice && (
                   <button
                     type="button"
@@ -1859,6 +1909,49 @@ export const ChatView: React.FC<ChatViewProps> = ({
         >
           <ArtifactPanel artifact={artifact} onClose={() => setArtifact(null)} />
         </Suspense>
+      )}
+
+      {/* Modal Error Dialog with OK button */}
+      {modalError && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => setModalError(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+              {modalError.title}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
+              {modalError.message}
+            </p>
+            <div className="flex justify-end gap-2">
+              {currentUser && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalError(null);
+                    onOpenSettings();
+                  }}
+                  className="rounded-full border border-slate-300 dark:border-white/15 px-4 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  Open Settings
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setModalError(null)}
+                className="rounded-full marco-cta-gradient px-5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -5,21 +5,34 @@ import type {
   CentralAiAdminConfig,
   CentralAiPublicConfig,
   CentralModelSlot,
+  ConnectedProviderRecord,
   Conversation,
   GuestConfig,
   IntegrationKeyId,
   IntegrationKeyStatus,
   LlmProviderId,
+  MarcoCatalogModel,
   MarcoSettings,
   PaymentMethodType,
   PaymentTransactionRecord,
   Project,
   PromptTemplate,
+  ProviderConnectionTestResult,
   ProviderSummary,
   SearchSource,
+  UniversalProviderOption,
   UploadedFilePayload,
   UserPublic,
 } from '../../shared/types';
+
+export interface StudioCapabilities {
+  chat: boolean;
+  image: boolean;
+  video: boolean;
+  search: boolean;
+  weather: boolean;
+  places: boolean;
+}
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -68,14 +81,15 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
-    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    const code = typeof json.code === 'string' ? json.code : undefined;
+    if (res.status === 401 && code === 'AUTH_REQUIRED' && !url.startsWith('/api/auth/')) {
       sessionExpiredHandler?.();
     }
     throw new ApiClientError(
       typeof json.error === 'string' ? json.error : `Request failed (${res.status})`,
       {
         status: res.status,
-        code: typeof json.code === 'string' ? json.code : undefined,
+        code,
         providerId:
           typeof json.providerId === 'string' ? (json.providerId as LlmProviderId) : undefined,
       }
@@ -338,8 +352,227 @@ export function fetchEnvModels(): Promise<{
   providers: ProviderSummary[];
   envKeys: IntegrationKeyStatus[];
   config: GuestConfig;
+  catalogModels?: MarcoCatalogModel[];
+  imageModels?: MarcoCatalogModel[];
+  videoModels?: MarcoCatalogModel[];
+  capabilities?: StudioCapabilities;
 }> {
   return requestJson('/api/models');
+}
+
+/* ------------------ User-Scoped Universal Provider & Catalog API ----------- */
+
+export function fetchProviders(): Promise<{
+  supportedProviders: UniversalProviderOption[];
+  connectedProviders: ConnectedProviderRecord[];
+  models: MarcoCatalogModel[];
+}> {
+  return requestJson('/api/providers');
+}
+
+export function connectProvider(
+  providerId: IntegrationKeyId,
+  apiKey: string,
+  confirmOverwrite = false
+): Promise<{
+  ok: boolean;
+  provider: ConnectedProviderRecord;
+  models: MarcoCatalogModel[];
+}> {
+  return requestJson('/api/providers/connect', {
+    method: 'POST',
+    body: JSON.stringify({ providerId, apiKey, confirmOverwrite }),
+  });
+}
+
+export async function testProviderConnection(payload: {
+  providerId: IntegrationKeyId;
+  modelId?: string;
+  apiKey?: string;
+}): Promise<ProviderConnectionTestResult> {
+  const res = await fetch('/api/providers/test', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'marco-ai',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await res.text();
+  let json: Record<string, unknown> = {};
+  try {
+    json = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    json = {};
+  }
+
+  if (res.status === 401 && json.code === 'AUTH_REQUIRED') {
+    sessionExpiredHandler?.();
+    throw new ApiClientError(
+      typeof json.error === 'string' ? json.error : 'Authentication required.',
+      { status: 401, code: 'AUTH_REQUIRED' }
+    );
+  }
+
+  if (typeof json.status === 'string' && Array.isArray(json.steps)) {
+    return json as unknown as ProviderConnectionTestResult;
+  }
+
+  throw new ApiClientError(
+    typeof json.error === 'string' ? json.error : `Test request failed (${res.status})`,
+    {
+      status: res.status,
+      code: typeof json.code === 'string' ? json.code : undefined,
+    }
+  );
+}
+
+export function reverifyProvider(providerId: IntegrationKeyId): Promise<{
+  ok: boolean;
+  provider: ConnectedProviderRecord | null;
+  error?: string;
+}> {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}/reverify`, {
+    method: 'POST',
+  });
+}
+
+export function pauseProvider(providerId: IntegrationKeyId): Promise<{
+  ok: boolean;
+  provider: ConnectedProviderRecord;
+}> {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}/disconnect`, {
+    method: 'POST',
+  });
+}
+
+export function deleteProvider(
+  providerId: IntegrationKeyId
+): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson(`/api/providers/${encodeURIComponent(providerId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function updateCatalogModel(
+  id: string,
+  updates: { displayName?: string; enabled?: boolean; isDefault?: boolean }
+): Promise<{ ok: boolean; model: MarcoCatalogModel }> {
+  return requestJson(`/api/providers/models/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(updates),
+  });
+}
+
+/* ------------------ Admin Universal Provider & Catalog API ----------------- */
+
+export function fetchAdminProviders(): Promise<{
+  supportedProviders: UniversalProviderOption[];
+  connectedProviders: ConnectedProviderRecord[];
+  models: MarcoCatalogModel[];
+}> {
+  return requestJson('/api/admin/providers');
+}
+
+export function connectAdminProvider(
+  providerId: IntegrationKeyId,
+  apiKey: string,
+  confirmOverwrite = false
+): Promise<{
+  ok: boolean;
+  provider: ConnectedProviderRecord;
+  models: MarcoCatalogModel[];
+}> {
+  return requestJson('/api/admin/providers/connect', {
+    method: 'POST',
+    body: JSON.stringify({ providerId, apiKey, confirmOverwrite }),
+  });
+}
+
+export function reverifyAdminProvider(providerId: IntegrationKeyId): Promise<{
+  ok: boolean;
+  provider: ConnectedProviderRecord | null;
+  error?: string;
+}> {
+  return requestJson(`/api/admin/providers/${encodeURIComponent(providerId)}/reverify`, {
+    method: 'POST',
+  });
+}
+
+export function pauseAdminProvider(providerId: IntegrationKeyId): Promise<{
+  ok: boolean;
+  provider: ConnectedProviderRecord;
+}> {
+  return requestJson(`/api/admin/providers/${encodeURIComponent(providerId)}/disconnect`, {
+    method: 'POST',
+  });
+}
+
+export function disconnectAdminProvider(
+  providerId: IntegrationKeyId
+): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson(`/api/admin/providers/${encodeURIComponent(providerId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export const deleteAdminProvider = disconnectAdminProvider;
+
+export function updateAdminCatalogModel(
+  id: string,
+  updates: { displayName?: string; enabled?: boolean; isDefault?: boolean }
+): Promise<{ ok: boolean; model: MarcoCatalogModel }> {
+  return requestJson(`/api/admin/models/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(updates),
+  });
+}
+
+/* ----------------------------- Video Studio API ---------------------------- */
+
+export function fetchVideoModels(): Promise<{ ok: boolean; models: MarcoCatalogModel[] }> {
+  return requestJson('/api/video/models');
+}
+
+export interface VideoHistoryRecord {
+  id: string;
+  userId: string;
+  prompt: string;
+  negativePrompt?: string;
+  modelId: string;
+  videoUrl: string;
+  imageUrl?: string;
+  aspectRatio?: string;
+  duration?: string;
+  createdAt: string;
+}
+
+export function fetchVideoHistory(): Promise<{ ok: boolean; history: VideoHistoryRecord[] }> {
+  return requestJson('/api/video/history');
+}
+
+export function generateStudioVideo(payload: {
+  prompt: string;
+  negativePrompt?: string;
+  modelId: string;
+  providerId?: 'fal_ai' | 'replicate';
+  imageUrl?: string;
+  aspectRatio: '16:9' | '9:16' | '1:1';
+  duration: '5' | '10';
+  resolution: '720p' | '1080p';
+}): Promise<{ ok: boolean; video: VideoHistoryRecord }> {
+  return requestJson('/api/video/generate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteVideoHistoryItem(id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/video/history/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function fetchAdminCentralAiConfig(): Promise<CentralAiAdminConfig> {
@@ -490,14 +723,14 @@ export async function streamChatCompletion(
     }
 
     if (!res.ok || !res.body) {
-      if (res.status === 401) {
-        sessionExpiredHandler?.();
-      }
       const errJson = (await res.json().catch(() => ({}))) as {
         message?: string;
         error?: string;
         code?: string;
       };
+      if (res.status === 401 && errJson.code === 'AUTH_REQUIRED') {
+        sessionExpiredHandler?.();
+      }
       throw new ApiClientError(
         errJson.message || errJson.error || 'Could not reach the provider. Retry in a moment.',
         {
@@ -653,15 +886,18 @@ export async function streamChatCompletion(
 }
 
 export function generateImage(opts: {
-  providerId?: 'openai' | 'gemini';
+  providerId?: 'openai' | 'gemini' | 'fal_ai' | 'replicate' | 'stability';
   modelId?: string;
   prompt: string;
+  negativePrompt?: string;
+  aspectRatio?: '1:1' | '16:9' | '9:16' | '4:3' | '3:4';
   size?: '1024x1024' | '1792x1024' | '1024x1792';
+  referenceImageUrl?: string;
   byokKey?: string;
 }): Promise<{
   dataUrl: string;
   modelId: string;
-  providerId: 'openai' | 'gemini';
+  providerId: 'openai' | 'gemini' | 'fal_ai' | 'replicate' | 'stability';
   prompt: string;
 }> {
   return requestJson('/api/image', {

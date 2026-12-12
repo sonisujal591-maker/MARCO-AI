@@ -98,7 +98,7 @@ export const Hero: React.FC<HeroProps> = ({
     if (!st || !st.configured) {
       return (
         <span
-          title="Not configured (add API key in server environment)"
+          title="Not connected"
           className="w-2.5 h-2.5 rounded-full bg-slate-500/50 shrink-0 inline-block"
         />
       );

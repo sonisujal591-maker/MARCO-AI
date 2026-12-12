@@ -11,12 +11,20 @@ import { discoverAnthropicModels, streamAnthropicChat, streamAnthropicEvents } f
 import { discoverGeminiModels, generateGeminiImage, streamGeminiChat, streamGeminiEvents } from './geminiAdapter';
 import { discoverGroqModels, streamGroqChat, streamGroqEvents } from './groqAdapter';
 import { discoverOpenAiModels, generateOpenAiImage, streamOpenAiChat, streamOpenAiEvents } from './openaiAdapter';
+import { generateFalImage, generateReplicateImage, generateStabilityImage } from './imageAdapters';
 import {
-  getCentralAiPublicConfig,
   getCentralProviderSummary,
   resolveCentralGateway,
   streamCentralAiChat,
 } from '../centralAiService';
+import {
+  getConnectedImageCatalog,
+  getDbCredentialRow,
+  getDbEnvKeyStatuses,
+  getDbProviderSummaries,
+  resolveDecryptedProviderKey,
+} from '../providerRegistry';
+import { getMarcoDb } from '../db';
 import {
   type AdapterStreamEvent,
   type ModelDiscoveryResult,
@@ -28,17 +36,14 @@ import {
   toFriendlyNetworkError,
 } from './types';
 
-export function getEnvApiKeyForIntegration(id: IntegrationKeyId): string | null {
-  const descriptor = INTEGRATIONS.find((item) => item.id === id);
-  if (!descriptor) return null;
-  const val = (process.env[descriptor.envVarName] || '').trim();
-  return val || null;
+export function getEnvApiKeyForIntegration(userId: string, id: IntegrationKeyId): string | null {
+  return resolveDecryptedProviderKey(userId, id);
 }
 
-export function getStatelessWorkspaceConfig(): GuestConfig {
+export function getStatelessWorkspaceConfig(userId?: string): GuestConfig {
   const rawLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || process.env.GUEST_RATE_LIMIT || '30');
   const rateLimitPerHour = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 30;
-  const central = resolveCentralGateway();
+  const central = resolveCentralGateway(userId);
   return {
     mode: central.configured ? 'admin' : 'byok',
     rateLimitPerHour,
@@ -58,12 +63,13 @@ export const PROVIDER_ADAPTERS: Record<LlmProviderId, ProviderAdapter> = {
       return { models: summary.models, hiddenModels: summary.hiddenModels };
     },
     stream: (messages, model, options) =>
-      streamCentralAiChat({ modelId: model, messages, streamOptions: options }),
+      streamCentralAiChat({ modelId: model, messages, apiKeyOverride: options.apiKey, streamOptions: options }),
     streamChat: (opts) =>
       runStreamWithCallbacks(
         streamCentralAiChat({
           modelId: opts.modelId,
           messages: opts.messages,
+          apiKeyOverride: opts.apiKey,
           streamOptions: opts,
         }),
         opts
@@ -111,74 +117,54 @@ export async function runStatelessModelDiscovery(
 }
 
 /**
- * Queries providers that have server environment variables configured.
- * Does NOT persist user keys, chats, or session state.
+ * Resolves providers strictly from the user's encrypted SQLite credential registry.
+ * Never falls back to environment variables or another user's keys.
  */
-export async function getEnvProvidersOverview(): Promise<{
+export async function getEnvProvidersOverview(userId: string): Promise<{
   providers: ProviderSummary[];
   envKeys: IntegrationKeyStatus[];
 }> {
-  const providers = await Promise.all(
-    LLM_PROVIDER_ORDER.map(async (providerId): Promise<ProviderSummary> => {
-      const adapter = PROVIDER_ADAPTERS[providerId];
-      const envKey = getEnvApiKeyForIntegration(providerId);
-      if (!envKey) {
-        return {
-          id: providerId,
-          name: adapter.name,
-          shortName: adapter.shortName,
-          connected: false,
-          source: 'none',
-          lastSyncedAt: null,
-          statusMessage: 'Add API key in Settings',
-          models: [],
-          hiddenModels: [],
-        };
-      }
+  const dbSummaries = getDbProviderSummaries(userId);
 
-      try {
-        const discovered = await runStatelessModelDiscovery(providerId, envKey);
-        return {
-          id: providerId,
-          name: adapter.name,
-          shortName: adapter.shortName,
-          connected: true,
-          source: 'env',
-          lastSyncedAt: new Date().toISOString(),
-          statusMessage: `Server proxy ready (${discovered.models.length} models)`,
-          models: discovered.models,
-          hiddenModels: discovered.hiddenModels,
-        };
-      } catch (err) {
-        return {
-          id: providerId,
-          name: adapter.name,
-          shortName: adapter.shortName,
-          connected: false,
-          source: 'none',
-          lastSyncedAt: null,
-          statusMessage:
-            err instanceof ProviderFriendlyError ? err.message : 'Server key unavailable',
-          models: [],
-          hiddenModels: [],
-        };
-      }
-    })
-  );
+  const providers = LLM_PROVIDER_ORDER.map((providerId): ProviderSummary => {
+    const dbSummary = dbSummaries.get(providerId);
+    if (dbSummary) {
+      return dbSummary;
+    }
 
-  const envKeys: IntegrationKeyStatus[] = INTEGRATIONS.map((item) => {
-    const hasEnv = Boolean(getEnvApiKeyForIntegration(item.id));
+    const dbCred = getDbCredentialRow(userId, providerId);
+    const adapter = PROVIDER_ADAPTERS[providerId];
+    if (dbCred && dbCred.status !== 'connected') {
+      return {
+        id: providerId,
+        name: adapter.name,
+        shortName: adapter.shortName,
+        connected: false,
+        source: 'none',
+        lastSyncedAt: dbCred.last_verified_at,
+        statusMessage:
+          dbCred.status === 'disconnected'
+            ? 'Provider disconnected'
+            : dbCred.last_error || 'Provider verification failed',
+        models: [],
+        hiddenModels: [],
+      };
+    }
+
     return {
-      id: item.id,
-      name: item.name,
-      category: item.category,
-      envVarName: item.envVarName,
-      connected: hasEnv,
-      source: hasEnv ? 'env' : 'none',
-      description: item.description,
+      id: providerId,
+      name: adapter.name,
+      shortName: adapter.shortName,
+      connected: false,
+      source: 'none',
+      lastSyncedAt: null,
+      statusMessage: 'Add API key in Settings',
+      models: [],
+      hiddenModels: [],
     };
   });
 
+  const envKeys: IntegrationKeyStatus[] = getDbEnvKeyStatuses(userId);
   return { providers, envKeys };
 }
 
@@ -230,15 +216,32 @@ async function verifyOptionalIntegrationKey(id: IntegrationKeyId, apiKey: string
     }
   }
   if (id === 'fal_ai') {
-    const res = await fetch('https://fal.run/fal-ai/kling-video/v1.5/pro/text-to-video', {
+    const res = await fetch('https://queue.fal.run/fal-ai/flux/schnell', {
       method: 'POST',
       headers: { Authorization: `Key ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: 'test' }),
+      body: JSON.stringify({}),
       signal: AbortSignal.timeout(10_000),
     });
-    // 401/403 means bad key, 422 or 200/400 means key is authenticated
     if (res.status === 401 || res.status === 403) {
       throw new Error('Fal.ai API key was rejected.');
+    }
+  }
+  if (id === 'replicate') {
+    const res = await fetch('https://api.replicate.com/v1/account', {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('Replicate API token was rejected.');
+    }
+  }
+  if (id === 'stability') {
+    const res = await fetch('https://api.stability.ai/v1/user/account', {
+      headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('Stability AI API key was rejected.');
     }
   }
 }
@@ -265,7 +268,7 @@ export async function discoverIntegrationTransient(
       source: 'vault',
       last4: apiKey.slice(-4),
       lastSyncedAt: new Date().toISOString(),
-      statusMessage: `Encrypted in browser (${discovered.models.length} models)`,
+      statusMessage: `Verified (${discovered.models.length} models)`,
       models: discovered.models,
       hiddenModels: discovered.hiddenModels,
     };
@@ -288,15 +291,29 @@ export async function discoverIntegrationTransient(
   };
 }
 
-export function resolveStatelessLlmKey(providerId: LlmProviderId, byokKey?: string): string {
-  const candidate =
-    byokKey?.trim() ||
-    (providerId === 'openrouter'
-      ? resolveCentralGateway().apiKey
-      : getEnvApiKeyForIntegration(providerId));
+export function resolveStatelessLlmKey(
+  userId: string | undefined,
+  providerId: LlmProviderId,
+  byokKey?: string
+): string {
+  const candidate = byokKey?.trim() || (userId ? resolveDecryptedProviderKey(userId, providerId) : null);
   if (!candidate) {
+    const dbCred = userId ? getDbCredentialRow(userId, providerId) : undefined;
+    if (dbCred?.status === 'disconnected') {
+      throw new ProviderFriendlyError(
+        `${PROVIDER_ADAPTERS[providerId].name} is disconnected. Reconnect it in Settings.`,
+        { code: 'PROVIDER_DISCONNECTED', providerId, statusCode: 400 }
+      );
+    }
+    if (dbCred?.status === 'error') {
+      throw new ProviderFriendlyError(
+        dbCred.last_error ||
+          `${PROVIDER_ADAPTERS[providerId].name} API key has an error. Re-verify or update it in Settings.`,
+        { code: 'PROVIDER_ERROR', providerId, statusCode: 400 }
+      );
+    }
     throw new ProviderFriendlyError(
-      'Server AI gateway is not configured yet. Ask the administrator to set OPENROUTER_API_KEY.',
+      `${PROVIDER_ADAPTERS[providerId].name} is not connected. Add and connect your API key in Settings.`,
       { code: 'PROVIDER_NOT_CONNECTED', providerId, statusCode: 400 }
     );
   }
@@ -304,29 +321,64 @@ export function resolveStatelessLlmKey(providerId: LlmProviderId, byokKey?: stri
 }
 
 export async function* streamStatelessProviderChat(opts: {
+  userId?: string;
   providerId: LlmProviderId;
   modelId: string;
   messages: ProviderChatInputMessage[];
   byokKey?: string;
   streamOptions: Omit<ProviderStreamOptions, 'apiKey'>;
 }): AsyncGenerator<AdapterStreamEvent> {
-  const centralGateway = resolveCentralGateway();
-  const centralCfg = getCentralAiPublicConfig();
-  const isCentralModel = centralCfg.models.some((m) => m.id === opts.modelId);
-  const hasDirectProviderKey = Boolean(
-    opts.byokKey?.trim() ||
-      (opts.providerId !== 'openrouter' && getEnvApiKeyForIntegration(opts.providerId))
-  );
+  // Check explicit per-user credential connection status and disabled models first
+  if (!opts.byokKey?.trim()) {
+    const dbCred = opts.userId ? getDbCredentialRow(opts.userId, opts.providerId) : undefined;
+    if (!dbCred) {
+      throw new ProviderFriendlyError(
+        `${PROVIDER_ADAPTERS[opts.providerId].name} is not connected. Add your API key in Settings.`,
+        { code: 'PROVIDER_NOT_CONNECTED', providerId: opts.providerId, statusCode: 400 }
+      );
+    }
+    if (dbCred.status === 'disconnected') {
+      throw new ProviderFriendlyError(
+        `${PROVIDER_ADAPTERS[opts.providerId].name} is currently disconnected. Reconnect it in Settings.`,
+        { code: 'PROVIDER_DISCONNECTED', providerId: opts.providerId, statusCode: 400 }
+      );
+    }
+    if (dbCred.status === 'error') {
+      throw new ProviderFriendlyError(
+        dbCred.last_error ||
+          `${PROVIDER_ADAPTERS[opts.providerId].name} key verification failed. Update or re-verify it in Settings.`,
+        { code: 'PROVIDER_ERROR', providerId: opts.providerId, statusCode: 400 }
+      );
+    }
+  }
 
-  // Route through the centralized single-API gateway whenever 'openrouter' is chosen,
-  // or when the centralized gateway is configured and the request targets a central slot (or has no direct per-provider key).
-  if (
-    opts.providerId === 'openrouter' ||
-    (centralGateway.configured && (isCentralModel || !hasDirectProviderKey))
-  ) {
+  if (opts.userId) {
+    try {
+      const db = getMarcoDb();
+      const dbModel = db
+        .prepare(
+          'SELECT display_name, enabled FROM provider_models WHERE user_id = ? AND provider_id = ? AND raw_model_id = ?'
+        )
+        .get(opts.userId, opts.providerId, opts.modelId) as
+        | { display_name: string; enabled: number }
+        | undefined;
+      if (dbModel && !dbModel.enabled) {
+        throw new ProviderFriendlyError(
+          `${dbModel.display_name} is currently disabled. Please select another model.`,
+          { code: 'MODEL_DISABLED', providerId: opts.providerId, statusCode: 400 }
+        );
+      }
+    } catch (err) {
+      if (err instanceof ProviderFriendlyError) throw err;
+    }
+  }
+
+  if (opts.providerId === 'openrouter') {
     for await (const ev of streamCentralAiChat({
+      userId: opts.userId,
       modelId: opts.modelId,
       messages: opts.messages,
+      apiKeyOverride: opts.byokKey,
       streamOptions: opts.streamOptions,
     })) {
       yield ev;
@@ -334,7 +386,7 @@ export async function* streamStatelessProviderChat(opts: {
     return;
   }
 
-  const apiKey = resolveStatelessLlmKey(opts.providerId, opts.byokKey);
+  const apiKey = resolveStatelessLlmKey(opts.userId, opts.providerId, opts.byokKey);
   const adapter = PROVIDER_ADAPTERS[opts.providerId];
   try {
     for await (const ev of adapter.stream(opts.messages, opts.modelId, {
@@ -350,39 +402,125 @@ export async function* streamStatelessProviderChat(opts: {
 }
 
 export async function generateStatelessImage(opts: {
-  providerId?: 'openai' | 'gemini';
+  userId?: string;
+  providerId?: 'openai' | 'gemini' | 'fal_ai' | 'replicate' | 'stability';
   modelId?: string;
   prompt: string;
+  negativePrompt?: string;
+  aspectRatio?: string;
   size: string;
+  referenceImageUrl?: string;
   byokKey?: string;
-}): Promise<{ dataUrl: string; modelId: string; providerId: 'openai' | 'gemini' }> {
+}): Promise<{
+  dataUrl: string;
+  modelId: string;
+  providerId: 'openai' | 'gemini' | 'fal_ai' | 'replicate' | 'stability';
+}> {
   const userKey = opts.byokKey?.trim();
-  const openaiKey =
-    (opts.providerId === 'openai' && userKey ? userKey : null) ||
-    (!opts.providerId && userKey?.startsWith('sk-') ? userKey : null) ||
-    getEnvApiKeyForIntegration('openai');
-  const geminiKey =
-    (opts.providerId === 'gemini' && userKey ? userKey : null) ||
-    (!opts.providerId && userKey && !userKey.startsWith('sk-') ? userKey : null) ||
-    getEnvApiKeyForIntegration('gemini');
+  type ImgProviderId = 'openai' | 'gemini' | 'fal_ai' | 'replicate' | 'stability';
 
-  let chosen: 'openai' | 'gemini' | null = null;
-  if (opts.providerId === 'openai' && openaiKey) chosen = 'openai';
-  else if (opts.providerId === 'gemini' && geminiKey) chosen = 'gemini';
-  else if (openaiKey) chosen = 'openai';
-  else if (geminiKey) chosen = 'gemini';
+  let chosenProvider: ImgProviderId | undefined = opts.providerId;
+  let chosenModelId = opts.modelId?.trim();
 
-  if (!chosen) {
+  if (!chosenProvider && chosenModelId) {
+    const catalogMatch = getConnectedImageCatalog(opts.userId).find(
+      (m) => m.rawModelId === chosenModelId || m.id === chosenModelId
+    );
+    if (catalogMatch) {
+      chosenProvider = catalogMatch.providerId as ImgProviderId;
+      chosenModelId = catalogMatch.rawModelId;
+    } else if (userKey) {
+      if (chosenModelId.startsWith('fal-ai/')) chosenProvider = 'fal_ai';
+      else if (chosenModelId.includes('/')) chosenProvider = 'replicate';
+      else if (chosenModelId.startsWith('stable-image') || chosenModelId.startsWith('sd3'))
+        chosenProvider = 'stability';
+      else if (chosenModelId.includes('gemini') || chosenModelId.includes('imagen'))
+        chosenProvider = 'gemini';
+      else if (chosenModelId.includes('dall-e') || chosenModelId.includes('gpt-image'))
+        chosenProvider = 'openai';
+    }
+  }
+
+  if (!chosenProvider && !userKey) {
+    const catalog = getConnectedImageCatalog(opts.userId);
+    const connectedDefault = catalog.find((m) => m.isDefault) || catalog[0];
+    if (connectedDefault) {
+      chosenProvider = connectedDefault.providerId as ImgProviderId;
+      if (!chosenModelId) chosenModelId = connectedDefault.rawModelId;
+    }
+  }
+
+  if (!chosenProvider && userKey) {
+    chosenProvider = userKey.startsWith('sk-') ? 'openai' : 'gemini';
+  }
+
+  const activeKey = chosenProvider
+    ? opts.providerId === chosenProvider && userKey
+      ? userKey
+      : !opts.providerId && userKey
+      ? userKey
+      : opts.userId
+      ? resolveDecryptedProviderKey(opts.userId, chosenProvider)
+      : null
+    : null;
+
+  if (!chosenProvider || !activeKey) {
+    if (chosenProvider && opts.userId) {
+      const dbCred = getDbCredentialRow(opts.userId, chosenProvider);
+      if (dbCred?.status === 'disconnected') {
+        throw new ProviderFriendlyError(
+          `Image provider ${chosenProvider} is disconnected. Reconnect it in Settings.`,
+          { code: 'PROVIDER_DISCONNECTED', statusCode: 400 }
+        );
+      }
+    }
     throw new ProviderFriendlyError(
-      'Image generation requires an OpenAI or Google Gemini API key. Add one in Settings.',
-      { code: 'IMAGE_KEY_REQUIRED', providerId: opts.providerId || 'openai', statusCode: 400 }
+      'No connected image generation API found. Add and connect an API key in Settings.',
+      { code: 'IMAGE_KEY_REQUIRED', statusCode: 400 }
     );
   }
 
-  if (chosen === 'openai' && openaiKey) {
+  if (chosenProvider === 'fal_ai') {
+    const out = await generateFalImage({
+      apiKey: activeKey,
+      modelId: chosenModelId,
+      prompt: opts.prompt,
+      negativePrompt: opts.negativePrompt,
+      aspectRatio: opts.aspectRatio,
+      size: opts.size,
+      referenceImageUrl: opts.referenceImageUrl,
+    });
+    return { ...out, providerId: 'fal_ai' };
+  }
+
+  if (chosenProvider === 'replicate') {
+    const out = await generateReplicateImage({
+      apiKey: activeKey,
+      modelId: chosenModelId,
+      prompt: opts.prompt,
+      negativePrompt: opts.negativePrompt,
+      aspectRatio: opts.aspectRatio,
+      size: opts.size,
+    });
+    return { ...out, providerId: 'replicate' };
+  }
+
+  if (chosenProvider === 'stability') {
+    const out = await generateStabilityImage({
+      apiKey: activeKey,
+      modelId: chosenModelId,
+      prompt: opts.prompt,
+      negativePrompt: opts.negativePrompt,
+      aspectRatio: opts.aspectRatio,
+      size: opts.size,
+    });
+    return { ...out, providerId: 'stability' };
+  }
+
+  if (chosenProvider === 'openai') {
     const out = await generateOpenAiImage({
-      apiKey: openaiKey,
-      modelId: opts.modelId,
+      apiKey: activeKey,
+      modelId: chosenModelId,
       prompt: opts.prompt,
       size: opts.size,
     });
@@ -390,8 +528,8 @@ export async function generateStatelessImage(opts: {
   }
 
   const out = await generateGeminiImage({
-    apiKey: geminiKey!,
-    modelId: opts.modelId,
+    apiKey: activeKey,
+    modelId: chosenModelId,
     prompt: opts.prompt,
   });
   return { ...out, providerId: 'gemini' };

@@ -1,14 +1,13 @@
-import { PROVIDER_MODELS } from './models.config.js';
+import { getDbCredentialRow, resolveDecryptedProviderKey } from './providerRegistry';
 
-export async function getProvidersStatus() {
+export async function getProvidersStatus(userId) {
   const providerIds = ['gemini', 'groq', 'openai', 'anthropic'];
   const results = [];
 
   for (const provider of providerIds) {
-    const envKeyName = `${provider.toUpperCase()}_API_KEY`;
-    const apiKey = (process.env[envKeyName] || '').trim();
+    const row = userId ? getDbCredentialRow(userId, provider) : undefined;
 
-    if (!apiKey) {
+    if (!row) {
       results.push({
         provider,
         configured: false,
@@ -18,109 +17,37 @@ export async function getProvidersStatus() {
       continue;
     }
 
-    const model = PROVIDER_MODELS[provider];
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 12_000);
-      let res;
-
-      if (provider === 'gemini') {
-        res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-          {
-            method: 'POST',
-            headers: {
-              'x-goog-api-key': apiKey,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
-              generationConfig: { maxOutputTokens: 5 },
-            }),
-            signal: controller.signal,
-          }
-        );
-      } else if (provider === 'groq') {
-        res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'user', content: 'hi' }],
-            max_tokens: 5,
-          }),
-          signal: controller.signal,
-        });
-      } else if (provider === 'openai') {
-        res = await fetch('https://api.openai.com/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model,
-            messages: [{ role: 'user', content: 'hi' }],
-            max_tokens: 5,
-          }),
-          signal: controller.signal,
-        });
-      } else if (provider === 'anthropic') {
-        res = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST',
-          headers: {
-            'x-api-key': apiKey,
-            'anthropic-version': '2023-06-01',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: 5,
-            messages: [{ role: 'user', content: 'hi' }],
-          }),
-          signal: controller.signal,
-        });
-      }
-
-      clearTimeout(timeout);
-
-      if (!res) {
-        results.push({ provider, configured: true, ok: false, error: 'Provider not responding' });
-        continue;
-      }
-
-      if (res.ok) {
-        results.push({ provider, configured: true, ok: true, error: null });
-        continue;
-      }
-
-      const status = res.status;
-      let errorMsg = 'Unknown error, check server logs';
-      if (status === 401) errorMsg = 'Invalid API key';
-      else if (status === 403) errorMsg = 'Key lacks permission';
-      else if (status === 404) errorMsg = 'Model not found';
-      else if (status === 429) errorMsg = 'Quota or rate limit reached';
-
-      console.error(`[provider_status_error] provider=${provider} errorType=${status}`);
-      results.push({ provider, configured: true, ok: false, error: errorMsg });
-    } catch {
-      console.error(`[provider_status_error] provider=${provider} errorType=timeout_or_network`);
-      results.push({ provider, configured: true, ok: false, error: 'Provider not responding' });
+    if (row.status === 'connected') {
+      results.push({
+        provider,
+        configured: true,
+        ok: true,
+        error: null,
+      });
+    } else if (row.status === 'disconnected') {
+      results.push({
+        provider,
+        configured: false,
+        ok: false,
+        error: 'Disconnected',
+      });
+    } else {
+      results.push({
+        provider,
+        configured: true,
+        ok: false,
+        error: row.last_error || 'Verification failed',
+      });
     }
   }
 
   return results;
 }
 
-export async function handleApiChat(reqBody, res) {
+export async function handleApiChat(reqBody, res, userId) {
   const { provider, providerId, model, modelId, messages } = reqBody || {};
-  const prov = (provider || providerId || 'openai').toLowerCase();
-  const mdl = model || modelId || PROVIDER_MODELS[prov] || 'gpt-4o-mini';
-  const envKeyName = `${prov.toUpperCase()}_API_KEY`;
-  const apiKey = (process.env[envKeyName] || '').trim();
+  const prov = String(provider || providerId || '').toLowerCase();
+  const mdl = String(model || modelId || '').trim();
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
@@ -133,10 +60,38 @@ export async function handleApiChat(reqBody, res) {
     }
   };
 
-  if (!apiKey) {
+  if (!prov || !['gemini', 'groq', 'openai', 'anthropic'].includes(prov)) {
     sendEvent('error', {
-      message: `Provider ${prov} is not configured (missing API key in environment variables).`,
-      code: 'PROVIDER_NOT_CONFIGURED',
+      message: 'Unsupported or missing AI provider.',
+      code: 'VALIDATION_ERROR',
+      providerId: prov || 'unknown',
+    });
+    if (!res.writableEnded) res.end();
+    return;
+  }
+
+  if (!mdl) {
+    sendEvent('error', {
+      message: 'No AI model selected. Connect an API key and select a model in Settings.',
+      code: 'MODEL_REQUIRED',
+      providerId: prov,
+    });
+    if (!res.writableEnded) res.end();
+    return;
+  }
+
+  const row = userId ? getDbCredentialRow(userId, prov) : undefined;
+  const apiKey = userId ? resolveDecryptedProviderKey(userId, prov) : null;
+
+  if (!row || !apiKey) {
+    sendEvent('error', {
+      message:
+        row?.status === 'disconnected'
+          ? `Provider ${prov} is disconnected. Reconnect it in Settings.`
+          : row?.status === 'error'
+          ? row.last_error || `Provider ${prov} key failed verification.`
+          : `Provider ${prov} is not connected. Add your API key in Settings.`,
+      code: row?.status === 'disconnected' ? 'PROVIDER_DISCONNECTED' : 'PROVIDER_NOT_CONFIGURED',
       providerId: prov,
     });
     if (!res.writableEnded) res.end();

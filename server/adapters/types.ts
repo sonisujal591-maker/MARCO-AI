@@ -1,4 +1,9 @@
-import type { ClassifiedModel, LlmProviderId, UploadedFilePayload } from '../../shared/types';
+import type {
+  ClassifiedModel,
+  IntegrationKeyId,
+  LlmProviderId,
+  UploadedFilePayload,
+} from '../../shared/types';
 
 export interface ProviderChatInputMessage {
   role: 'user' | 'assistant';
@@ -63,7 +68,7 @@ export interface ProviderAdapter {
 
 export class ProviderFriendlyError extends Error {
   readonly code: string;
-  readonly providerId: LlmProviderId;
+  readonly providerId: IntegrationKeyId;
   readonly statusCode: number;
   readonly runtimeHideReason?: string;
 
@@ -71,7 +76,7 @@ export class ProviderFriendlyError extends Error {
     message: string,
     opts: {
       code: string;
-      providerId: LlmProviderId;
+      providerId?: IntegrationKeyId;
       statusCode?: number;
       runtimeHideReason?: string;
     }
@@ -79,7 +84,7 @@ export class ProviderFriendlyError extends Error {
     super(message);
     this.name = 'ProviderFriendlyError';
     this.code = opts.code;
-    this.providerId = opts.providerId;
+    this.providerId = opts.providerId ?? 'openrouter';
     this.statusCode = opts.statusCode ?? 502;
     this.runtimeHideReason = opts.runtimeHideReason;
   }
@@ -104,6 +109,17 @@ export function isNonStreamingErrorMessage(rawText: string): boolean {
   return /(does not support streaming|streaming is not supported|stream.*not supported|unsupported.*stream)/i.test(
     rawText
   );
+}
+
+export function sanitizeSecretText(raw: string, rawSecret?: string): string {
+  let text = String(raw || '');
+  if (rawSecret && rawSecret.trim().length >= 6) {
+    text = text.split(rawSecret.trim()).join('[REDACTED]');
+  }
+  return text
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{8,}|r8_[A-Za-z0-9_-]{8,}|tvly-[A-Za-z0-9_-]{8,})\b/g, '[REDACTED]')
+    .replace(/(Bearer|Key)\s+[A-Za-z0-9._-]{8,}/gi, '$1 [REDACTED]')
+    .replace(/(x-api-key|x-goog-api-key)\s*[:=]\s*[^\s,;]+/gi, '$1: [REDACTED]');
 }
 
 export function isUnsupportedChatModelMessage(rawText: string): boolean {

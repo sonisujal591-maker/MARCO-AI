@@ -27,6 +27,9 @@ export const integrationKeySchema = z.enum([
   'openai',
   'anthropic',
   'gemini',
+  'fal_ai',
+  'replicate',
+  'stability',
   'tavily',
   'brave',
   'openweather',
@@ -36,6 +39,24 @@ export const integrationKeySchema = z.enum([
 export const discoverKeySchema = z.object({
   providerId: integrationKeySchema,
   apiKey: z.string().trim().min(8, 'API key is too short').max(512),
+});
+
+export const adminConnectProviderSchema = z.object({
+  providerId: integrationKeySchema,
+  apiKey: z.string().trim().min(8, 'API key must be at least 8 characters').max(512),
+  confirmOverwrite: z.boolean().optional(),
+});
+
+export const providerTestSchema = z.object({
+  providerId: integrationKeySchema,
+  modelId: z.string().trim().max(180).optional(),
+  apiKey: z.string().trim().min(8, 'API key must be at least 8 characters').max(512).optional(),
+});
+
+export const adminModelUpdateSchema = z.object({
+  displayName: z.string().trim().min(2, 'Display name must be at least 2 characters').max(80).optional(),
+  enabled: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
 });
 
 export const attachmentSchema = z.object({
@@ -69,11 +90,25 @@ export const chatRequestSchema = z.object({
 });
 
 export const imageGenSchema = z.object({
-  providerId: z.enum(['openai', 'gemini']).optional(),
+  providerId: z.enum(['openai', 'gemini', 'fal_ai', 'replicate', 'stability']).optional(),
   modelId: z.string().trim().max(180).optional(),
   prompt: z.string().trim().min(2).max(4000),
+  negativePrompt: z.string().trim().max(2000).optional(),
+  aspectRatio: z.enum(['1:1', '16:9', '9:16', '4:3', '3:4']).optional(),
   size: z.enum(['1024x1024', '1792x1024', '1024x1792']).default('1024x1024'),
+  referenceImageUrl: z.string().max(12_000_000).optional(),
   byokKey: z.string().trim().min(8).max(512).optional(),
+});
+
+export const videoGenSchema = z.object({
+  prompt: z.string().trim().min(2, 'Prompt is required').max(4000),
+  negativePrompt: z.string().trim().max(2000).optional(),
+  modelId: z.string().trim().min(1).max(180),
+  providerId: z.enum(['fal_ai', 'replicate']).optional(),
+  imageUrl: z.string().max(12_000_000).optional(),
+  aspectRatio: z.enum(['16:9', '9:16', '1:1']).default('16:9'),
+  duration: z.enum(['5', '10']).default('5'),
+  resolution: z.enum(['720p', '1080p']).default('720p'),
 });
 
 export const weatherExtrasSchema = z.object({
@@ -88,7 +123,7 @@ export const placesExtrasSchema = z.object({
 
 export const settingsSchema = z.object({
   defaultProvider: llmProviderSchema,
-  defaultModel: z.string().trim().min(1).max(180),
+  defaultModel: z.string().trim().max(180),
   temperature: z.number().min(0).max(2),
   maxTokens: z.number().int().min(64).max(32768),
   topP: z.number().min(0.05).max(1),
@@ -232,7 +267,7 @@ export const conversationSaveSchema = z.object({
   projectId: z.string().max(160).nullable().optional(),
   systemPrompt: z.string().max(12000).nullable().optional(),
   providerId: llmProviderSchema,
-  modelId: z.string().trim().min(1).max(180),
+  modelId: z.string().trim().max(180),
   shareId: z.string().max(160).nullable().optional(),
   messages: z.array(z.record(z.string(), z.unknown())).max(500),
   createdAt: z.string().max(80),
@@ -269,11 +304,9 @@ export const centralModelSlotSchema = z.object({
 export const adminCentralAiConfigSchema = z
   .object({
     defaultModelId: z.string().trim().min(1).max(180),
-    models: z.array(centralModelSlotSchema).length(4),
+    models: z.array(centralModelSlotSchema).min(1).max(20),
   })
   .refine((v) => v.models.some((m) => m.enabled), {
     message: 'At least one AI model must remain enabled.',
     path: ['models'],
   });
-
-

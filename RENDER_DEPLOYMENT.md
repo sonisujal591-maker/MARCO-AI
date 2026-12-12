@@ -12,9 +12,9 @@ Create a new **Web Service** on Render connected to your GitHub repository:
 
 ---
 
-## 2. Required Environment Variables
+## 2. Environment Variables (Optional Fallback & Security)
 
-In the Render Dashboard → Your Service → **Environment**, add the following environment variables:
+In the Render Dashboard → Your Service → **Environment**, add the following environment variables. Note: You can also connect and manage any provider directly from **Settings → Universal API Connection** in the app (encrypted in SQLite with `MARCO_ENC_KEY`).
 
 ### Core & Security
 - `NODE_ENV` = `production`
@@ -22,13 +22,17 @@ In the Render Dashboard → Your Service → **Environment**, add the following 
 - `SESSION_SECRET` = `[Generate a secure random session secret]`
 - `ALLOWED_ORIGIN` = `https://your-render-app-name.onrender.com`
 
-### AI Provider API Keys
-- `OPENROUTER_API_KEY` = `[Your OpenRouter API Key for Centralized 4-Model Gateway]`
+### Chat AI Provider Keys
+- `OPENROUTER_API_KEY` = `[Your OpenRouter API Key for Centralized Gateway]`
 - `GROQ_API_KEY` = `[Your Groq API Key]`
 - `OPENAI_API_KEY` = `[Your OpenAI API Key]`
 - `ANTHROPIC_API_KEY` = `[Your Anthropic API Key]`
 - `GEMINI_API_KEY` = `[Your Google Gemini API Key]`
-- `FAL_API_KEY` = `[Your Fal.ai API Key for AI Video Studio & Image Generation]`
+
+### Image & Video Generation Keys
+- `FAL_API_KEY` = `[Your Fal.ai API Key for Image & Video Studio]`
+- `REPLICATE_API_TOKEN` = `[Your Replicate API Token for Image & Video Studio]`
+- `STABILITY_API_KEY` = `[Your Stability AI API Key for Image Generation]`
 
 ### Optional Search & Utility Keys
 - `TAVILY_API_KEY` = `[Tavily Search API Key]`

@@ -144,7 +144,8 @@ export async function* streamGroqEvents(
       }
     }
 
-    if (usedNonStreamingFallback || !res.body) {
+    const contentType = res.headers.get('content-type') || '';
+    if (usedNonStreamingFallback || !res.body || contentType.includes('application/json')) {
       const json = (await res.json()) as {
         choices?: Array<{ message?: { content?: string; reasoning?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -153,11 +154,17 @@ export async function* streamGroqEvents(
       const reasoning = json.choices?.[0]?.message?.reasoning || '';
       if (reasoning) yield { type: 'reasoning', text: reasoning };
       if (raw) yield { type: 'token', text: raw };
+      if (!raw && !reasoning) {
+        throw new ProviderFriendlyError(
+          'The selected model returned an empty response. Check your model ID or try again.',
+          { code: 'EMPTY_RESPONSE', providerId: 'groq', statusCode: 502 }
+        );
+      }
       yield {
         type: 'done',
         promptTokens: json.usage?.prompt_tokens,
         completionTokens: json.usage?.completion_tokens,
-        usedNonStreamingFallback,
+        usedNonStreamingFallback: true,
       };
       return;
     }
@@ -166,6 +173,7 @@ export async function* streamGroqEvents(
     let completionTokens: number | undefined;
     let insideThinkTag = false;
     let tagBuffer = '';
+    let emittedOutput = false;
 
     const extractThinkEvents = (delta: string): AdapterStreamEvent[] => {
       const emitted: AdapterStreamEvent[] = [];
@@ -235,10 +243,12 @@ export async function* streamGroqEvents(
 
       const delta = parsed.choices?.[0]?.delta;
       if (delta?.reasoning) {
+        emittedOutput = true;
         yield { type: 'reasoning', text: delta.reasoning };
       }
       if (delta?.content) {
         for (const ev of extractThinkEvents(delta.content)) {
+          emittedOutput = true;
           yield ev;
         }
       }
@@ -248,9 +258,17 @@ export async function* streamGroqEvents(
     }
 
     if (tagBuffer) {
+      emittedOutput = true;
       yield insideThinkTag
         ? { type: 'reasoning', text: tagBuffer }
         : { type: 'token', text: tagBuffer };
+    }
+
+    if (!emittedOutput && !options.signal?.aborted) {
+      throw new ProviderFriendlyError(
+        'The selected model returned an empty response. Check your model ID or try again.',
+        { code: 'EMPTY_RESPONSE', providerId: 'groq', statusCode: 502 }
+      );
     }
 
     yield {

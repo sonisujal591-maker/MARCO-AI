@@ -166,29 +166,40 @@ export async function* streamAnthropicEvents(
       }
     }
 
-    if (usedNonStreamingFallback || !res.body) {
+    const contentType = res.headers.get('content-type') || '';
+    if (usedNonStreamingFallback || !res.body || contentType.includes('application/json')) {
       const json = (await res.json()) as {
         content?: Array<{ type: string; text?: string; thinking?: string }>;
         usage?: { input_tokens?: number; output_tokens?: number };
       };
+      let emittedJson = false;
       for (const block of json.content || []) {
         if (block.type === 'thinking' && block.thinking) {
+          emittedJson = true;
           yield { type: 'reasoning', text: block.thinking };
         } else if (block.type === 'text' && block.text) {
+          emittedJson = true;
           yield { type: 'token', text: block.text };
         }
+      }
+      if (!emittedJson) {
+        throw new ProviderFriendlyError(
+          'The selected model returned an empty response. Check your model ID or try again.',
+          { code: 'EMPTY_RESPONSE', providerId: 'anthropic', statusCode: 502 }
+        );
       }
       yield {
         type: 'done',
         promptTokens: json.usage?.input_tokens,
         completionTokens: json.usage?.output_tokens,
-        usedNonStreamingFallback,
+        usedNonStreamingFallback: true,
       };
       return;
     }
 
     let promptTokens: number | undefined;
     let completionTokens: number | undefined;
+    let emittedOutput = false;
 
     for await (const { data } of iterateSseStream(res.body)) {
       if (data === '[DONE]') continue;
@@ -219,11 +230,20 @@ export async function* streamAnthropicEvents(
       }
       if (parsed.type === 'content_block_delta' && parsed.delta) {
         if (parsed.delta.type === 'thinking_delta' && parsed.delta.thinking) {
+          emittedOutput = true;
           yield { type: 'reasoning', text: parsed.delta.thinking };
         } else if (parsed.delta.type === 'text_delta' && parsed.delta.text) {
+          emittedOutput = true;
           yield { type: 'token', text: parsed.delta.text };
         }
       }
+    }
+
+    if (!emittedOutput && !options.signal?.aborted) {
+      throw new ProviderFriendlyError(
+        'The selected model returned an empty response. Check your model ID or try again.',
+        { code: 'EMPTY_RESPONSE', providerId: 'anthropic', statusCode: 502 }
+      );
     }
 
     yield {

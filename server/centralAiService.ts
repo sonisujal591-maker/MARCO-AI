@@ -15,11 +15,15 @@ import {
   createUpstreamTimeoutSignal,
   isNonStreamingErrorMessage,
   iterateSseStream,
+  sanitizeSecretText,
   toFriendlyNetworkError,
 } from './adapters/types';
 import { getMarcoDb } from './db';
+import { decryptApiKey } from './encryption';
 
-const CENTRAL_CONFIG_DB_KEY = 'central_ai_config';
+function centralConfigDbKey(userId: string): string {
+  return `central_ai_config:${userId}`;
+}
 
 export interface ResolvedCentralGateway {
   configured: boolean;
@@ -28,84 +32,6 @@ export interface ResolvedCentralGateway {
   baseUrl: string;
   keyHint: string | null;
 }
-
-const DEFAULT_OPENROUTER_SLOTS: CentralModelSlot[] = [
-  {
-    slot: 1,
-    id: 'openai/gpt-4o-mini',
-    label: 'GPT-4o Mini',
-    providerTag: 'OpenAI',
-    enabled: true,
-    capability: 'vision',
-    description: 'Fast multimodal intelligence for everyday chat, coding, and vision.',
-  },
-  {
-    slot: 2,
-    id: 'anthropic/claude-haiku-5.5',
-    label: 'Claude Haiku 5.5',
-    providerTag: 'Anthropic',
-    enabled: true,
-    capability: 'vision',
-    description: 'Sharp writing, synthesis, and structured analysis.',
-  },
-  {
-    slot: 3,
-    id: 'google/gemini-4-hydrogen',
-    label: 'Gemini 4 Hydrogen',
-    providerTag: 'Google',
-    enabled: true,
-    capability: 'reasoning',
-    description: 'Deep reasoning, long-context research, and technical synthesis.',
-  },
-  {
-    slot: 4,
-    id: 'meta/muse-ember-1.1:free',
-    label: 'Muse Ember 1.1',
-    providerTag: 'Meta',
-    enabled: true,
-    capability: 'chat',
-    description: 'High-speed open-weight conversational studio model.',
-  },
-];
-
-const DEFAULT_GROQ_SLOTS: CentralModelSlot[] = [
-  {
-    slot: 1,
-    id: 'openai/gpt-oss-120b',
-    label: 'GPT-OSS 120B',
-    providerTag: 'OpenAI OSS',
-    enabled: true,
-    capability: 'reasoning',
-    description: 'Flagship 120B high-speed reasoning and coding model.',
-  },
-  {
-    slot: 2,
-    id: 'openai/gpt-oss-20b',
-    label: 'GPT-OSS 20B',
-    providerTag: 'OpenAI OSS',
-    enabled: true,
-    capability: 'chat',
-    description: 'Ultra-low-latency 20B assistant for rapid answers.',
-  },
-  {
-    slot: 3,
-    id: 'qwen/qwen3.8-27b',
-    label: 'Qwen 3.8 27B',
-    providerTag: 'Qwen',
-    enabled: true,
-    capability: 'reasoning',
-    description: 'Multilingual reasoning and technical problem solving.',
-  },
-  {
-    slot: 4,
-    id: 'allam-2-7b',
-    label: 'ALLaM 2 7B',
-    providerTag: 'Humain',
-    enabled: true,
-    capability: 'chat',
-    description: 'Compact, crisp general-purpose conversational model.',
-  },
-];
 
 function inferProviderTag(modelId: string): string {
   const lower = modelId.toLowerCase();
@@ -116,26 +42,29 @@ function inferProviderTag(modelId: string): string {
   if (lower.includes('qwen')) return 'Qwen';
   if (lower.includes('deepseek')) return 'DeepSeek';
   if (lower.includes('mistral')) return 'Mistral';
-  return 'MARCO';
+  return 'OpenRouter';
 }
 
-function inferLabelFromModelId(modelId: string): string {
-  const base = modelId.split('/').pop() || modelId;
-  return base
-    .replace(/:free$/i, '')
-    .split('-')
-    .map((part) => (part.length <= 3 ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1)))
-    .join(' ');
+function readOpenRouterDbKey(userId: string): string | null {
+  try {
+    const db = getMarcoDb();
+    const row = db
+      .prepare(
+        "SELECT encrypted_api_key FROM provider_credentials WHERE user_id = ? AND provider_id = 'openrouter' AND status = 'connected'"
+      )
+      .get(userId) as { encrypted_api_key?: string } | undefined;
+    if (row?.encrypted_api_key) {
+      const plain = decryptApiKey(row.encrypted_api_key).trim();
+      if (plain) return plain;
+    }
+  } catch {
+    // Ignore DB errors
+  }
+  return null;
 }
 
-export function resolveCentralGateway(): ResolvedCentralGateway {
-  const apiKey =
-    (
-      process.env.OPENROUTER_API_KEY ||
-      process.env.CENTRAL_AI_API_KEY ||
-      process.env.GROQ_API_KEY ||
-      ''
-    ).trim() || null;
+export function resolveCentralGateway(userId?: string): ResolvedCentralGateway {
+  const apiKey = userId ? readOpenRouterDbKey(userId) : null;
 
   const explicitBaseUrl = (
     process.env.CENTRAL_AI_BASE_URL ||
@@ -148,12 +77,7 @@ export function resolveCentralGateway(): ResolvedCentralGateway {
 
   if (explicitBaseUrl) {
     baseUrl = explicitBaseUrl.replace(/\/+$/, '');
-    if (baseUrl.includes('groq.com')) gateway = 'groq';
-    else if (baseUrl.includes('openrouter.ai')) gateway = 'openrouter';
-    else gateway = 'custom';
-  } else if (apiKey?.startsWith('gsk_')) {
-    gateway = 'groq';
-    baseUrl = 'https://api.groq.com/openai/v1';
+    gateway = baseUrl.includes('openrouter.ai') ? 'openrouter' : 'custom';
   }
 
   return {
@@ -165,59 +89,56 @@ export function resolveCentralGateway(): ResolvedCentralGateway {
   };
 }
 
-function getEnvDefaultSlots(gateway: 'openrouter' | 'groq' | 'custom'): CentralModelSlot[] {
-  const fallbackList = gateway === 'groq' ? DEFAULT_GROQ_SLOTS : DEFAULT_OPENROUTER_SLOTS;
-  const availableRaw = (process.env.CENTRAL_AI_AVAILABLE_MODELS || '').trim();
-  const availableSet = availableRaw
-    ? new Set(
-        availableRaw
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
+function readDbOpenRouterSlots(userId: string): { defaultModelId: string; models: CentralModelSlot[] } {
+  try {
+    const db = getMarcoDb();
+    const rows = db
+      .prepare(
+        `SELECT m.raw_model_id, m.display_name, m.capability, m.enabled, m.is_default
+         FROM provider_models m
+         JOIN provider_credentials c
+           ON c.user_id = m.user_id AND c.provider_id = m.provider_id
+         WHERE m.user_id = ? AND m.provider_id = 'openrouter' AND c.status = 'connected'
+         ORDER BY m.is_default DESC, m.display_name ASC`
       )
-    : null;
+      .all(userId) as Array<{
+      raw_model_id: string;
+      display_name: string;
+      capability: 'chat' | 'vision' | 'reasoning' | 'image-gen' | 'hidden';
+      enabled: number;
+      is_default: number;
+    }>;
 
-  const envIds = [
-    process.env.CENTRAL_AI_MODEL_1?.trim(),
-    process.env.CENTRAL_AI_MODEL_2?.trim(),
-    process.env.CENTRAL_AI_MODEL_3?.trim(),
-    process.env.CENTRAL_AI_MODEL_4?.trim(),
-  ];
+    const models: CentralModelSlot[] = rows.map((r, idx) => ({
+      slot: ((idx % 4) + 1) as 1 | 2 | 3 | 4,
+      id: r.raw_model_id,
+      label: r.display_name,
+      providerTag: inferProviderTag(r.raw_model_id),
+      enabled: Boolean(r.enabled),
+      capability: r.capability,
+    }));
 
-  return ([0, 1, 2, 3] as const).map((idx) => {
-    const slotNum = (idx + 1) as 1 | 2 | 3 | 4;
-    const base = fallbackList[idx];
-    const overrideId = envIds[idx];
-    const id = overrideId || base.id;
-    const isEnvOverridden = Boolean(overrideId && overrideId !== base.id);
-    const label = isEnvOverridden ? inferLabelFromModelId(id) : base.label;
-    const providerTag = isEnvOverridden ? inferProviderTag(id) : base.providerTag;
-    const classified = classifyModel('openrouter', id);
-    const enabled = availableSet ? availableSet.has(id) : base.enabled;
-    return {
-      slot: slotNum,
-      id,
-      label,
-      providerTag,
-      enabled,
-      capability: isEnvOverridden ? classified.capability : base.capability,
-      description: isEnvOverridden ? `${providerTag} model routed via MARCO Gateway.` : base.description,
-    };
-  });
+    const enabled = models.filter((m) => m.enabled);
+    const defaultRow = rows.find((r) => Boolean(r.is_default) && Boolean(r.enabled));
+    const defaultModelId = defaultRow?.raw_model_id || enabled[0]?.id || models[0]?.id || '';
+    return { defaultModelId, models };
+  } catch {
+    return { defaultModelId: '', models: [] };
+  }
 }
 
-function readAdminOverridesFromDb(): { defaultModelId: string; models: CentralModelSlot[] } | null {
+function readAdminOverridesFromDb(userId: string): { defaultModelId: string; models: CentralModelSlot[] } | null {
   try {
     const db = getMarcoDb();
     const row = db
       .prepare('SELECT value_json FROM app_config WHERE key = ?')
-      .get(CENTRAL_CONFIG_DB_KEY) as { value_json: string } | undefined;
+      .get(centralConfigDbKey(userId)) as { value_json: string } | undefined;
     if (!row?.value_json) return null;
     const parsed = JSON.parse(row.value_json) as {
       defaultModelId?: string;
       models?: CentralModelSlot[];
     };
-    if (!Array.isArray(parsed.models) || parsed.models.length !== 4) return null;
+    if (!Array.isArray(parsed.models) || parsed.models.length === 0) return null;
     const defaultModelId =
       typeof parsed.defaultModelId === 'string' && parsed.defaultModelId.trim()
         ? parsed.defaultModelId.trim()
@@ -231,29 +152,39 @@ function readAdminOverridesFromDb(): { defaultModelId: string; models: CentralMo
   }
 }
 
-export function getCentralAiPublicConfig(): CentralAiPublicConfig {
-  const gw = resolveCentralGateway();
-  const dbOverrides = readAdminOverridesFromDb();
-  const envSlots = getEnvDefaultSlots(gw.gateway);
-  const models = dbOverrides ? dbOverrides.models : envSlots;
+export function getCentralAiPublicConfig(userId?: string): CentralAiPublicConfig {
+  const gw = resolveCentralGateway(userId);
+  if (!userId || !gw.configured) {
+    return {
+      gateway: gw.gateway,
+      configured: false,
+      defaultModelId: '',
+      models: [],
+    };
+  }
 
-  const envDefault = process.env.CENTRAL_AI_DEFAULT_MODEL?.trim();
+  const dbSlots = readDbOpenRouterSlots(userId);
+  const dbOverrides = readAdminOverridesFromDb(userId);
+  const models =
+    dbOverrides && dbOverrides.models.length > 0 && dbSlots.models.length > 0
+      ? dbOverrides.models
+      : dbSlots.models;
   const enabledModels = models.filter((m) => m.enabled);
-  const requestedDefault = dbOverrides?.defaultModelId || envDefault || models[0]?.id;
+  const requestedDefault = dbOverrides?.defaultModelId || dbSlots.defaultModelId;
   const defaultModel =
     enabledModels.find((m) => m.id === requestedDefault) || enabledModels[0] || models[0];
 
   return {
     gateway: gw.gateway,
-    configured: gw.configured,
-    defaultModelId: defaultModel.id,
+    configured: Boolean(gw.configured && models.length > 0),
+    defaultModelId: defaultModel?.id || '',
     models,
   };
 }
 
-export function getCentralAiAdminConfig(): CentralAiAdminConfig {
-  const gw = resolveCentralGateway();
-  const pub = getCentralAiPublicConfig();
+export function getCentralAiAdminConfig(userId: string): CentralAiAdminConfig {
+  const gw = resolveCentralGateway(userId);
+  const pub = getCentralAiPublicConfig(userId);
   return {
     ...pub,
     keyHint: gw.keyHint,
@@ -261,10 +192,13 @@ export function getCentralAiAdminConfig(): CentralAiAdminConfig {
   };
 }
 
-export function saveCentralAiAdminConfig(input: {
-  defaultModelId: string;
-  models: CentralModelSlot[];
-}): CentralAiAdminConfig {
+export function saveCentralAiAdminConfig(
+  userId: string,
+  input: {
+    defaultModelId: string;
+    models: CentralModelSlot[];
+  }
+): CentralAiAdminConfig {
   const db = getMarcoDb();
   const enabledModels = input.models.filter((m) => m.enabled);
   const validDefault =
@@ -294,13 +228,13 @@ export function saveCentralAiAdminConfig(input: {
      ON CONFLICT(key) DO UPDATE SET
        value_json = excluded.value_json,
        updated_at = excluded.updated_at`
-  ).run(CENTRAL_CONFIG_DB_KEY, JSON.stringify(payload), new Date().toISOString());
+  ).run(centralConfigDbKey(userId), JSON.stringify(payload), new Date().toISOString());
 
-  return getCentralAiAdminConfig();
+  return getCentralAiAdminConfig(userId);
 }
 
-export function getCentralProviderSummary(): ProviderSummary {
-  const cfg = getCentralAiPublicConfig();
+export function getCentralProviderSummary(userId?: string): ProviderSummary {
+  const cfg = getCentralAiPublicConfig(userId);
   const enabledSlots = cfg.models.filter((m) => m.enabled);
   const models: ClassifiedModel[] = enabledSlots.map((slot) => {
     const base = classifyModel('openrouter', slot.id);
@@ -319,7 +253,7 @@ export function getCentralProviderSummary(): ProviderSummary {
   const hiddenModels: ClassifiedModel[] = cfg.models
     .filter((m) => !m.enabled)
     .map((slot) => ({
-      ...classifyModel('openrouter', slot.id, { runtimeHiddenReason: 'Disabled by administrator' }),
+      ...classifyModel('openrouter', slot.id, { runtimeHiddenReason: 'Disabled by user' }),
       id: slot.id,
       label: slot.label,
       providerId: 'openrouter',
@@ -333,11 +267,11 @@ export function getCentralProviderSummary(): ProviderSummary {
     name: 'MARCO Studio Models',
     shortName: 'MARCO AI',
     connected: cfg.configured && enabledSlots.length > 0,
-    source: cfg.configured ? 'env' : 'none',
+    source: cfg.configured ? 'shared' : 'none',
     lastSyncedAt: cfg.configured ? new Date().toISOString() : null,
     statusMessage: cfg.configured
       ? `${gatewayLabel} active (${enabledSlots.length} models ready)`
-      : 'Configure OPENROUTER_API_KEY in server environment',
+      : 'Add API key in Settings',
     models,
     hiddenModels,
   };
@@ -387,23 +321,24 @@ function buildOpenAiCompatibleMessages(
   return formatted;
 }
 
-function mapGatewayHttpError(status: number, rawBody: string): ProviderFriendlyError {
-  const lower = rawBody.toLowerCase();
+function mapGatewayHttpError(status: number, rawBody: string, apiKeyToRedact?: string): ProviderFriendlyError {
+  const sanitized = sanitizeSecretText(rawBody, apiKeyToRedact);
+  const lower = sanitized.toLowerCase();
   if (status === 401) {
     return new ProviderFriendlyError(
-      'Server AI gateway authentication failed. Please contact the administrator.',
-      { code: 'GATEWAY_AUTH_FAILED', providerId: 'openrouter', statusCode: 503 }
+      'OpenRouter API key is invalid or rejected. Check your API key in Settings.',
+      { code: 'GATEWAY_AUTH_FAILED', providerId: 'openrouter', statusCode: 401 }
     );
   }
   if (status === 402 || lower.includes('insufficient') || lower.includes('credits') || lower.includes('quota')) {
     return new ProviderFriendlyError(
-      'AI gateway credits are exhausted. Try another model or ask the administrator to top up credits.',
+      'AI gateway credits are exhausted. Try another model or add credit to your OpenRouter account.',
       { code: 'INSUFFICIENT_CREDITS', providerId: 'openrouter', statusCode: 402 }
     );
   }
   if (status === 403) {
     return new ProviderFriendlyError(
-      'This model is currently restricted by the AI gateway organization. Please switch to another model.',
+      'This model or API key does not have access permission. Check your key or select another model.',
       { code: 'MODEL_RESTRICTED', providerId: 'openrouter', statusCode: 403 }
     );
   }
@@ -451,30 +386,52 @@ async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export async function* streamCentralAiChat(opts: {
+  userId?: string;
   modelId: string;
   messages: ProviderChatInputMessage[];
+  apiKeyOverride?: string;
   streamOptions: Omit<ProviderStreamOptions, 'apiKey'>;
 }): AsyncGenerator<AdapterStreamEvent> {
-  const gw = resolveCentralGateway();
-  if (!gw.configured || !gw.apiKey) {
+  const gw = resolveCentralGateway(opts.userId);
+  const effectiveApiKey = opts.apiKeyOverride?.trim() || gw.apiKey;
+  if (!effectiveApiKey) {
     throw new ProviderFriendlyError(
-      'MARCO AI centralized gateway key is not configured on the server yet.',
-      { code: 'GATEWAY_NOT_CONFIGURED', providerId: 'openrouter', statusCode: 503 }
+      'OpenRouter API key is not connected. Add and connect your API key in Settings.',
+      { code: 'GATEWAY_NOT_CONFIGURED', providerId: 'openrouter', statusCode: 400 }
     );
   }
 
-  const cfg = getCentralAiPublicConfig();
-  const matchedSlot = cfg.models.find((m) => m.id === opts.modelId);
+  const cfg = opts.userId ? getCentralAiPublicConfig(opts.userId) : null;
+  const matchedSlot = cfg?.models.find((m) => m.id === opts.modelId);
   if (matchedSlot && !matchedSlot.enabled) {
     throw new ProviderFriendlyError(
-      `${matchedSlot.label} is currently disabled by the administrator. Please select another model.`,
+      `${matchedSlot.label} is currently disabled. Please select another model.`,
       { code: 'MODEL_DISABLED', providerId: 'openrouter', statusCode: 400 }
     );
   }
 
+  if (opts.userId) {
+    try {
+      const db = getMarcoDb();
+      const dbModel = db
+        .prepare(
+          "SELECT display_name, enabled FROM provider_models WHERE user_id = ? AND provider_id = 'openrouter' AND raw_model_id = ?"
+        )
+        .get(opts.userId, opts.modelId) as { display_name: string; enabled: number } | undefined;
+      if (dbModel && !dbModel.enabled) {
+        throw new ProviderFriendlyError(
+          `${dbModel.display_name} is currently disabled. Please select another model.`,
+          { code: 'MODEL_DISABLED', providerId: 'openrouter', statusCode: 400 }
+        );
+      }
+    } catch (err) {
+      if (err instanceof ProviderFriendlyError) throw err;
+    }
+  }
+
   const effectiveModelId = matchedSlot ? matchedSlot.id : opts.modelId;
   const endpoint = `${gw.baseUrl}/chat/completions`;
-  const headers = buildGatewayHeaders(gw.apiKey, gw.gateway);
+  const headers = buildGatewayHeaders(effectiveApiKey, gw.gateway);
   const messages = buildOpenAiCompatibleMessages(opts.messages, opts.streamOptions.systemPrompt);
   const upstream = createUpstreamTimeoutSignal(opts.streamOptions.signal, 55_000);
 
@@ -537,14 +494,15 @@ export async function* streamCentralAiChat(opts: {
         res = await attemptFetch(false);
         if (!res.ok) {
           const retryErrText = await res.text().catch(() => '');
-          throw mapGatewayHttpError(res.status, retryErrText);
+          throw mapGatewayHttpError(res.status, retryErrText, effectiveApiKey);
         }
       } else {
-        throw mapGatewayHttpError(res.status, errText);
+        throw mapGatewayHttpError(res.status, errText, effectiveApiKey);
       }
     }
 
-    if (usedNonStreamingFallback || !res.body) {
+    const contentType = res.headers.get('content-type') || '';
+    if (usedNonStreamingFallback || !res.body || contentType.includes('application/json')) {
       const json = (await res.json()) as {
         choices?: Array<{ message?: { content?: string; reasoning?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -553,11 +511,17 @@ export async function* streamCentralAiChat(opts: {
       const reasoning = json.choices?.[0]?.message?.reasoning || '';
       if (reasoning) yield { type: 'reasoning', text: reasoning };
       if (raw) yield { type: 'token', text: raw };
+      if (!raw && !reasoning) {
+        throw new ProviderFriendlyError(
+          'The selected model returned an empty response. Check your model ID or try again.',
+          { code: 'EMPTY_RESPONSE', providerId: 'openrouter', statusCode: 502 }
+        );
+      }
       yield {
         type: 'done',
         promptTokens: json.usage?.prompt_tokens,
         completionTokens: json.usage?.completion_tokens,
-        usedNonStreamingFallback,
+        usedNonStreamingFallback: true,
       };
       return;
     }
@@ -566,6 +530,7 @@ export async function* streamCentralAiChat(opts: {
     let completionTokens: number | undefined;
     let insideThinkTag = false;
     let tagBuffer = '';
+    let emittedOutput = false;
 
     const extractThinkEvents = (delta: string): AdapterStreamEvent[] => {
       const emitted: AdapterStreamEvent[] = [];
@@ -628,15 +593,17 @@ export async function* streamCentralAiChat(opts: {
 
       if (parsed.error?.message) {
         const statusNum = typeof parsed.error.code === 'number' ? parsed.error.code : 400;
-        throw mapGatewayHttpError(statusNum, parsed.error.message);
+        throw mapGatewayHttpError(statusNum, parsed.error.message, effectiveApiKey);
       }
 
       const delta = parsed.choices?.[0]?.delta;
       if (delta?.reasoning) {
+        emittedOutput = true;
         yield { type: 'reasoning', text: delta.reasoning };
       }
       if (delta?.content) {
         for (const ev of extractThinkEvents(delta.content)) {
+          emittedOutput = true;
           yield ev;
         }
       }
@@ -646,9 +613,17 @@ export async function* streamCentralAiChat(opts: {
     }
 
     if (tagBuffer) {
+      emittedOutput = true;
       yield insideThinkTag
         ? { type: 'reasoning', text: tagBuffer }
         : { type: 'token', text: tagBuffer };
+    }
+
+    if (!emittedOutput && !opts.streamOptions.signal?.aborted) {
+      throw new ProviderFriendlyError(
+        'The selected model returned an empty response. Check your model ID or try again.',
+        { code: 'EMPTY_RESPONSE', providerId: 'openrouter', statusCode: 502 }
+      );
     }
 
     yield {
@@ -672,7 +647,7 @@ export async function* streamCentralAiChat(opts: {
   }
 }
 
-export async function testCentralGatewayModels(): Promise<{
+export async function testCentralGatewayModels(userId: string): Promise<{
   ok: boolean;
   gateway: 'openrouter' | 'groq' | 'custom';
   configured: boolean;
@@ -686,8 +661,8 @@ export async function testCentralGatewayModels(): Promise<{
     message: string;
   }>;
 }> {
-  const gw = resolveCentralGateway();
-  const cfg = getCentralAiPublicConfig();
+  const gw = resolveCentralGateway(userId);
+  const cfg = getCentralAiPublicConfig(userId);
   if (!gw.configured || !gw.apiKey) {
     return {
       ok: false,
@@ -699,8 +674,8 @@ export async function testCentralGatewayModels(): Promise<{
         label: m.label,
         enabled: m.enabled,
         ok: false,
-        status: 503,
-        message: 'Server gateway API key is not configured.',
+        status: 400,
+        message: 'OpenRouter API key is not connected in Settings.',
       })),
     };
   }
@@ -718,7 +693,7 @@ export async function testCentralGatewayModels(): Promise<{
           enabled: false,
           ok: true,
           status: 200,
-          message: 'Disabled by administrator',
+          message: 'Disabled by user',
         };
       }
       try {
@@ -745,7 +720,7 @@ export async function testCentralGatewayModels(): Promise<{
           };
         }
         const errText = await res.text().catch(() => '');
-        const friendly = mapGatewayHttpError(res.status, errText);
+        const friendly = mapGatewayHttpError(res.status, errText, gw.apiKey || undefined);
         return {
           slot: slot.slot,
           modelId: slot.id,

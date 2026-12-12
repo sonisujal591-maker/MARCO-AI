@@ -76,25 +76,39 @@ function parseCookies(req: Request): Record<string, string> {
   return result;
 }
 
-export function setSessionCookie(res: Response, rawToken: string, expiresAtMs: number): void {
+function isHttpsRequest(req?: Request): boolean {
+  if (!req) return process.env.NODE_ENV === 'production';
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
+    return true;
+  }
+  return Boolean(req.secure);
+}
+
+export function setSessionCookie(
+  res: Response,
+  rawToken: string,
+  expiresAtMs: number,
+  req?: Request
+): void {
   const maxAgeSec = Math.max(60, Math.floor((expiresAtMs - Date.now()) / 1000));
+  const secure = isHttpsRequest(req);
   const cookieParts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     'Path=/',
     'HttpOnly',
-    'Secure',
-    'SameSite=None',
-    'Partitioned',
+    ...(secure ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
     `Max-Age=${maxAgeSec}`,
   ];
   res.append('Set-Cookie', cookieParts.join('; '));
 }
 
-export function clearSessionCookie(res: Response): void {
-  res.append(
-    'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`
-  );
+export function clearSessionCookie(res: Response, req?: Request): void {
+  const secure = isHttpsRequest(req);
+  const flags = secure
+    ? 'Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0'
+    : 'Path=/; HttpOnly; SameSite=Lax; Max-Age=0';
+  res.append('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${flags}`);
 }
 
 function extractSessionToken(req: Request): string | null {
@@ -248,7 +262,8 @@ export function incrementUserDailyUsage(userId: string): void {
 
 export function createSessionForUser(
   userId: string,
-  res: Response
+  res: Response,
+  req?: Request
 ): { rawToken: string; expiresAt: number } {
   const db = getMarcoDb();
   const rawToken = crypto.randomBytes(32).toString('hex');
@@ -264,7 +279,7 @@ export function createSessionForUser(
   ).run(id, tokenHash, userId, expiresAt, nowIso, nowIso);
 
   db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(nowIso, userId);
-  setSessionCookie(res, rawToken, expiresAt);
+  setSessionCookie(res, rawToken, expiresAt, req);
   return { rawToken, expiresAt };
 }
 
@@ -274,7 +289,7 @@ export function revokeSession(req: Request, res: Response): void {
     const db = getMarcoDb();
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashSessionToken(raw));
   }
-  clearSessionCookie(res);
+  clearSessionCookie(res, req);
 }
 
 export function revokeAllUserSessions(userId: string): void {

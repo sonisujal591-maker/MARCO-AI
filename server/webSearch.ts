@@ -1,20 +1,31 @@
 import type { SearchSource } from '../shared/types';
+import { resolveDecryptedProviderKey } from './providerRegistry';
+
+function formatSearchContext(sources: SearchSource[]): string {
+  if (sources.length === 0) return '';
+  return [
+    'Live web search results (cite relevant sources cleanly with markdown links when useful):',
+    ...sources.map((s, idx) => `[${idx + 1}] ${s.title} (${s.url})\n${s.snippet}`),
+  ].join('\n\n');
+}
 
 export async function runWebSearchStateless(opts: {
+  userId?: string;
   query: string;
   searchKey?: string;
   searchProvider?: 'tavily' | 'brave';
 }): Promise<{
   provider: 'tavily' | 'brave' | 'none';
   sources: SearchSource[];
+  contextText: string;
 }> {
   const cleanQuery = opts.query.trim().slice(0, 400);
-  if (!cleanQuery) return { provider: 'none', sources: [] };
+  if (!cleanQuery) return { provider: 'none', sources: [], contextText: '' };
 
   const tavilyKey =
     (opts.searchProvider === 'tavily' && opts.searchKey?.trim()) ||
     (!opts.searchProvider && opts.searchKey?.trim().startsWith('tvly-') ? opts.searchKey.trim() : null) ||
-    (process.env.TAVILY_API_KEY || '').trim() ||
+    (opts.userId ? resolveDecryptedProviderKey(opts.userId, 'tavily') : null) ||
     null;
 
   const braveKey =
@@ -22,7 +33,7 @@ export async function runWebSearchStateless(opts: {
     (!opts.searchProvider && opts.searchKey?.trim() && !opts.searchKey.trim().startsWith('tvly-')
       ? opts.searchKey.trim()
       : null) ||
-    (process.env.BRAVE_API_KEY || '').trim() ||
+    (opts.userId ? resolveDecryptedProviderKey(opts.userId, 'brave') : null) ||
     null;
 
   if (tavilyKey) {
@@ -49,7 +60,7 @@ export async function runWebSearchStateless(opts: {
           url: r.url!,
           snippet: (r.content || '').slice(0, 280),
         }));
-      return { provider: 'tavily', sources };
+      return { provider: 'tavily', sources, contextText: formatSearchContext(sources) };
     }
   }
 
@@ -76,17 +87,17 @@ export async function runWebSearchStateless(opts: {
           url: r.url!,
           snippet: (r.description || '').slice(0, 280),
         }));
-      return { provider: 'brave', sources };
+      return { provider: 'brave', sources, contextText: formatSearchContext(sources) };
     }
   }
 
-  return { provider: 'none', sources: [] };
+  return { provider: 'none', sources: [], contextText: '' };
 }
 
-export async function fetchWeatherCardStateless(city: string, userApiKey?: string) {
-  const key = userApiKey?.trim() || (process.env.OPENWEATHER_API_KEY || '').trim();
+export async function fetchWeatherCardStateless(city: string, userId?: string, userApiKey?: string) {
+  const key = userApiKey?.trim() || (userId ? resolveDecryptedProviderKey(userId, 'openweather') : null);
   if (!key) {
-    throw new Error('OpenWeather API key is not configured in Settings or environment.');
+    throw new Error('OpenWeather API key is not connected in Settings.');
   }
   const res = await fetch(
     `https://api.openweathermap.org/data/2.5/weather?q=${encodeURIComponent(city)}&units=metric&appid=${encodeURIComponent(
@@ -114,10 +125,10 @@ export async function fetchWeatherCardStateless(city: string, userApiKey?: strin
   };
 }
 
-export async function fetchPlacesCardStateless(query: string, userApiKey?: string) {
-  const key = userApiKey?.trim() || (process.env.GOOGLE_PLACES_API_KEY || '').trim();
+export async function fetchPlacesCardStateless(query: string, userId?: string, userApiKey?: string) {
+  const key = userApiKey?.trim() || (userId ? resolveDecryptedProviderKey(userId, 'google_places') : null);
   if (!key) {
-    throw new Error('Google Places API key is not configured in Settings or environment.');
+    throw new Error('Google Places API key is not connected in Settings.');
   }
   const res = await fetch(
     `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(

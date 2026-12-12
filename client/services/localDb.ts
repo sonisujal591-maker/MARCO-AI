@@ -5,7 +5,6 @@ import type {
   BillingStatusResponse,
   Conversation,
   IntegrationKeyId,
-  LlmProviderId,
   MarcoSettings,
   PaymentTransactionRecord,
   Project,
@@ -14,18 +13,13 @@ import type {
   UserPublic,
   UserRole,
 } from '../../shared/types';
-import {
-  clearMasterCryptoKey,
-  decryptSecret,
-  encryptSecret,
-  hashPasswordSha256,
-} from './cryptoStorage';
+import { clearMasterCryptoKey, hashPasswordSha256 } from './cryptoStorage';
 
 const DB_NAME = 'marco-ai-local-v1';
 const DB_VERSION = 1;
 
 export interface StoredEncryptedKeyRecord {
-  compositeKey: string; // `${userId}:${integrationId}`
+  compositeKey: string;
   userId: string;
   integrationId: IntegrationKeyId;
   iv: string;
@@ -204,10 +198,23 @@ export async function getStorageUsageEstimate(): Promise<{
 
 /**
  * One-time migration from legacy localStorage keys into IndexedDB.
- * Encrypts any plaintext BYOK keys found in localStorage, then removes them.
+ * Purges any legacy browser-stored API keys so credentials live exclusively in backend encrypted storage.
  */
 export async function migrateLegacyLocalStorage(): Promise<void> {
   const db = await getDb();
+
+  const keyCleanupDone = await db.get('meta', 'keyCleanupV2');
+  if (keyCleanupDone?.value !== '1') {
+    try {
+      localStorage.removeItem('marco_guest_byok_v1');
+      await db.clear('encryptedKeys');
+      await clearMasterCryptoKey();
+    } catch {
+      // Ignore cleanup errors
+    }
+    await db.put('meta', { key: 'keyCleanupV2', value: '1' });
+  }
+
   const migrated = await db.get('meta', 'migrationDoneV1');
   if (migrated?.value === '1') return;
 
@@ -238,31 +245,7 @@ export async function migrateLegacyLocalStorage(): Promise<void> {
       localStorage.removeItem('marco_guest_settings_v1');
     }
 
-    const rawByok = localStorage.getItem('marco_guest_byok_v1');
-    if (rawByok) {
-      const parsed = JSON.parse(rawByok) as {
-        keys?: Partial<Record<LlmProviderId, string>>;
-        providerSummaries?: Partial<Record<LlmProviderId, ProviderSummary>>;
-      };
-      if (parsed?.keys) {
-        for (const [provId, apiKey] of Object.entries(parsed.keys)) {
-          if (typeof apiKey === 'string' && apiKey.trim()) {
-            const encrypted = await encryptSecret(apiKey.trim());
-            await db.put('encryptedKeys', {
-              compositeKey: `guest:${provId}`,
-              userId: 'guest',
-              integrationId: provId as IntegrationKeyId,
-              iv: encrypted.iv,
-              ciphertext: encrypted.ciphertext,
-              last4: apiKey.trim().slice(-4),
-              providerSummary: parsed.providerSummaries?.[provId as LlmProviderId],
-              updatedAt: new Date().toISOString(),
-            });
-          }
-        }
-      }
-      localStorage.removeItem('marco_guest_byok_v1');
-    }
+    localStorage.removeItem('marco_guest_byok_v1');
   } catch {
     // Ignore malformed legacy entries
   }
@@ -359,63 +342,7 @@ export async function saveLocalSettings(
   return settings;
 }
 
-/* --------------------------- Encrypted API Keys ---------------------------- */
-
-export interface DecryptedIntegrationEntry {
-  integrationId: IntegrationKeyId;
-  apiKey: string;
-  last4: string;
-  providerSummary?: ProviderSummary;
-}
-
-export async function saveEncryptedIntegrationKey(
-  userId: string,
-  integrationId: IntegrationKeyId,
-  rawApiKey: string,
-  providerSummary?: ProviderSummary
-): Promise<void> {
-  const clean = rawApiKey.trim();
-  const encrypted = await encryptSecret(clean);
-  const db = await getDb();
-  await db.put('encryptedKeys', {
-    compositeKey: `${userId}:${integrationId}`,
-    userId,
-    integrationId,
-    iv: encrypted.iv,
-    ciphertext: encrypted.ciphertext,
-    last4: clean.slice(-4),
-    providerSummary,
-    updatedAt: new Date().toISOString(),
-  });
-}
-
-export async function removeEncryptedIntegrationKey(
-  userId: string,
-  integrationId: IntegrationKeyId
-): Promise<void> {
-  const db = await getDb();
-  await db.delete('encryptedKeys', `${userId}:${integrationId}`);
-}
-
-export async function loadDecryptedIntegrationKeys(
-  userId: string
-): Promise<Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>>> {
-  const db = await getDb();
-  const rows = await db.getAllFromIndex('encryptedKeys', 'byUser', userId);
-  const result: Partial<Record<IntegrationKeyId, DecryptedIntegrationEntry>> = {};
-  for (const row of rows) {
-    const plain = await decryptSecret({ iv: row.iv, ciphertext: row.ciphertext });
-    if (plain) {
-      result[row.integrationId] = {
-        integrationId: row.integrationId,
-        apiKey: plain,
-        last4: row.last4,
-        providerSummary: row.providerSummary,
-      };
-    }
-  }
-  return result;
-}
+/* -------- API keys are stored exclusively encrypted in backend SQLite ------- */
 
 /* ------------------------- Local Device Accounts --------------------------- */
 

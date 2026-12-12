@@ -39,7 +39,13 @@ import {
 } from './server/webSearch';
 import { createWorkspaceRouter } from './server/workspaceRoutes';
 import { createVideoRouter } from './server/videoRoutes';
-import { getProvidersStatus, handleApiChat } from './server/providerService.js';
+import { getProvidersStatus } from './server/providerService.js';
+import {
+  getConnectedImageCatalog,
+  getConnectedVideoCatalog,
+  getDbProviderSummaries,
+  listActiveCatalogModelsPublic,
+} from './server/providerRegistry';
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -104,7 +110,7 @@ export async function createMarcoApp(options?: {
     if (origin && isOriginAllowed(req, allowedOrigins)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With, Authorization');
       res.setHeader('Vary', 'Origin');
     } else if (origin && req.path.startsWith('/api/')) {
@@ -146,9 +152,9 @@ export async function createMarcoApp(options?: {
     res.json({ ok: true });
   });
 
-  app.get('/api/providers/status', async (_req: Request, res: Response) => {
+  app.get('/api/providers/status', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const providers = await getProvidersStatus();
+      const providers = await getProvidersStatus(req.authUser!.id);
       return res.json({ providers });
     } catch {
       return res.status(500).json({ error: 'Could not fetch provider statuses.' });
@@ -156,7 +162,7 @@ export async function createMarcoApp(options?: {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, centralAiConfigured: resolveCentralGateway().configured });
+    res.json({ ok: true, centralAiConfigured: false });
   });
 
   /* --------------------- Authentication & Workspace API -------------------- */
@@ -167,13 +173,40 @@ export async function createMarcoApp(options?: {
 
   /* --------------------- Protected Provider Discovery ---------------------- */
 
-  app.get('/api/models', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/models', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
+    const userId = req.authUser!.id;
     try {
-      const centralAi = getCentralAiPublicConfig();
-      const centralProvider = getCentralProviderSummary();
-      const { providers: envProviders, envKeys } = await getEnvProvidersOverview();
+      const centralAi = getCentralAiPublicConfig(userId);
+      const dbSummaries = getDbProviderSummaries(userId);
+      const centralProvider = dbSummaries.get('openrouter') || getCentralProviderSummary(userId);
+      const { providers: envProviders, envKeys } = await getEnvProvidersOverview(userId);
       const providers = [centralProvider, ...envProviders];
+      const catalogModels = listActiveCatalogModelsPublic(userId);
+      const imageModels = getConnectedImageCatalog(userId);
+      const videoModels = getConnectedVideoCatalog(userId);
+
+      const capabilities = {
+        chat: centralAi.configured || providers.some((p) => p.connected && p.models.length > 0),
+        image:
+          imageModels.length > 0 ||
+          envKeys.some(
+            (k) =>
+              (k.id === 'openai' ||
+                k.id === 'gemini' ||
+                k.id === 'fal_ai' ||
+                k.id === 'replicate' ||
+                k.id === 'stability') &&
+              k.connected
+          ),
+        video:
+          videoModels.length > 0 ||
+          envKeys.some((k) => (k.id === 'fal_ai' || k.id === 'replicate') && k.connected),
+        search: envKeys.some((k) => (k.id === 'tavily' || k.id === 'brave') && k.connected),
+        weather: envKeys.some((k) => k.id === 'openweather' && k.connected),
+        places: envKeys.some((k) => k.id === 'google_places' && k.connected),
+      };
+
       logInfo('proxy_models_overview', {
         statusCode: 200,
         provider: centralAi.configured ? centralAi.gateway : 'all',
@@ -183,7 +216,11 @@ export async function createMarcoApp(options?: {
         centralAi,
         providers,
         envKeys,
-        config: getStatelessWorkspaceConfig(),
+        config: getStatelessWorkspaceConfig(userId),
+        catalogModels,
+        imageModels,
+        videoModels,
+        capabilities,
       });
     } catch {
       logError('proxy_models_overview_error', {
@@ -243,8 +280,134 @@ export async function createMarcoApp(options?: {
 
   /* ------------------------ Protected SSE Chat Proxy ----------------------- */
 
-  app.post('/api/chat', async (req: Request, res: Response) => {
-    await handleApiChat(req.body, res);
+  app.post('/api/chat', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+    const start = Date.now();
+    const parsed = chatRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid chat payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const {
+      providerId,
+      modelId,
+      messages,
+      temperature,
+      maxTokens,
+      topP,
+      systemPrompt,
+      useWebSearch,
+      byokKey,
+      searchKey,
+      searchProvider,
+    } = parsed.data;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeSse = (event: string, data: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
+    const userId = req.authUser!.id;
+    let effectiveSystemPrompt = withMarcoCreatorIdentity(systemPrompt);
+    let sources: SearchSource[] = [];
+
+    try {
+      if (useWebSearch) {
+        const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+        if (lastUserMsg?.content) {
+          const searchResult = await runWebSearchStateless({
+            userId,
+            query: lastUserMsg.content,
+            searchKey,
+            searchProvider,
+          }).catch(() => null);
+          if (searchResult && searchResult.sources.length > 0) {
+            sources = searchResult.sources;
+            writeSse('sources', { sources });
+            effectiveSystemPrompt = `${effectiveSystemPrompt}\n\n${searchResult.contextText}`;
+          }
+        }
+      }
+
+      for await (const ev of streamStatelessProviderChat({
+        userId,
+        providerId,
+        modelId,
+        messages,
+        byokKey,
+        streamOptions: {
+          temperature,
+          maxTokens,
+          topP,
+          systemPrompt: effectiveSystemPrompt,
+          signal: controller.signal,
+        },
+      })) {
+        if (controller.signal.aborted) break;
+        if (ev.type === 'reasoning') {
+          writeSse('reasoning', { text: ev.text });
+        } else if (ev.type === 'token') {
+          writeSse('token', { text: ev.text });
+        } else if (ev.type === 'done') {
+          if (req.authUser?.id) {
+            incrementUserDailyUsage(req.authUser.id);
+          }
+          writeSse('done', {
+            usedNonStreamingFallback: Boolean(ev.usedNonStreamingFallback),
+            usage: {
+              promptTokens: ev.promptTokens,
+              completionTokens: ev.completionTokens,
+            },
+            ms: Date.now() - start,
+            sources,
+          });
+        }
+      }
+
+      logInfo('proxy_chat_stream', {
+        statusCode: 200,
+        provider: providerId,
+        latencyMs: Date.now() - start,
+      });
+    } catch (err) {
+      const errorCode = err instanceof ProviderFriendlyError ? err.code : 'CHAT_ERROR';
+      const errorMsg =
+        err instanceof ProviderFriendlyError
+          ? err.message
+          : 'Could not complete chat response. Please try again.';
+      logError('proxy_chat_stream_error', {
+        statusCode: err instanceof ProviderFriendlyError ? err.statusCode : 500,
+        provider: providerId,
+        latencyMs: Date.now() - start,
+        errorType: errorCode,
+      });
+      writeSse('error', {
+        message: errorMsg,
+        code: errorCode,
+        providerId,
+        modelHidden: err instanceof ProviderFriendlyError ? Boolean(err.runtimeHideReason) : false,
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
   });
 
   /* ------------------------ Protected Image & Utilities -------------------- */
@@ -266,7 +429,10 @@ export async function createMarcoApp(options?: {
     }
 
     try {
-      const generated = await generateStatelessImage(parsed.data);
+      const generated = await generateStatelessImage({
+        ...parsed.data,
+        userId: req.authUser!.id,
+      });
       logInfo('proxy_image', {
         statusCode: 200,
         provider: generated.providerId,
@@ -305,7 +471,11 @@ export async function createMarcoApp(options?: {
       });
     }
     try {
-      const weather = await fetchWeatherCardStateless(parsed.data.city, parsed.data.apiKey);
+      const weather = await fetchWeatherCardStateless(
+        parsed.data.city,
+        req.authUser!.id,
+        parsed.data.apiKey
+      );
       logInfo('proxy_extras_weather', {
         statusCode: 200,
         provider: 'openweather',
@@ -336,7 +506,11 @@ export async function createMarcoApp(options?: {
       });
     }
     try {
-      const places = await fetchPlacesCardStateless(parsed.data.query, parsed.data.apiKey);
+      const places = await fetchPlacesCardStateless(
+        parsed.data.query,
+        req.authUser!.id,
+        parsed.data.apiKey
+      );
       logInfo('proxy_extras_places', {
         statusCode: 200,
         provider: 'google_places',

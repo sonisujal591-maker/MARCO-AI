@@ -182,6 +182,36 @@ function runAdditiveMigrations(db: Database.Database): void {
       duration TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS provider_credentials (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_id TEXT NOT NULL,
+      category TEXT NOT NULL,
+      encrypted_api_key TEXT NOT NULL,
+      key_hint TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'connected' CHECK(status IN ('connected', 'error', 'disconnected')),
+      last_error TEXT,
+      last_verified_at TEXT,
+      capabilities_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, provider_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS provider_models (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      provider_id TEXT NOT NULL,
+      raw_model_id TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      category TEXT NOT NULL,
+      capability TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      supported_modes_json TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Safe additive column migrations on existing users table (never drops or resets existing data)
@@ -204,6 +234,84 @@ function runAdditiveMigrations(db: Database.Database): void {
     db.exec('ALTER TABLE users ADD COLUMN google_sub TEXT');
   }
 
+  // Migrate legacy global provider_credentials & provider_models to per-user ownership
+  if (!hasColumn(db, 'provider_credentials', 'user_id')) {
+    const firstAdmin = db
+      .prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1")
+      .get() as { id: string } | undefined;
+
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE provider_credentials_new (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          provider_id TEXT NOT NULL,
+          category TEXT NOT NULL,
+          encrypted_api_key TEXT NOT NULL,
+          key_hint TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'connected' CHECK(status IN ('connected', 'error', 'disconnected')),
+          last_error TEXT,
+          last_verified_at TEXT,
+          capabilities_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (user_id, provider_id)
+        );
+      `);
+      if (firstAdmin?.id) {
+        db.prepare(
+          `INSERT INTO provider_credentials_new (
+            user_id, provider_id, category, encrypted_api_key, key_hint,
+            status, last_error, last_verified_at, capabilities_json, updated_at
+          )
+          SELECT ?, provider_id, category, encrypted_api_key, key_hint,
+                 status, last_error, last_verified_at, capabilities_json, updated_at
+          FROM provider_credentials`
+        ).run(firstAdmin.id);
+      }
+      db.exec('DROP TABLE provider_credentials;');
+      db.exec('ALTER TABLE provider_credentials_new RENAME TO provider_credentials;');
+    })();
+  }
+
+  if (!hasColumn(db, 'provider_models', 'user_id')) {
+    const firstAdmin = db
+      .prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1")
+      .get() as { id: string } | undefined;
+
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE provider_models_new (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          provider_id TEXT NOT NULL,
+          raw_model_id TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          category TEXT NOT NULL,
+          capability TEXT NOT NULL,
+          endpoint TEXT NOT NULL,
+          supported_modes_json TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          is_default INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      if (firstAdmin?.id) {
+        db.prepare(
+          `INSERT INTO provider_models_new (
+            id, user_id, provider_id, raw_model_id, display_name, category, capability,
+            endpoint, supported_modes_json, enabled, is_default, created_at, updated_at
+          )
+          SELECT ? || ':' || provider_id || ':' || raw_model_id, ?, provider_id, raw_model_id,
+                 display_name, category, capability, endpoint, supported_modes_json,
+                 enabled, is_default, created_at, updated_at
+          FROM provider_models`
+        ).run(firstAdmin.id, firstAdmin.id);
+      }
+      db.exec('DROP TABLE provider_models;');
+      db.exec('ALTER TABLE provider_models_new RENAME TO provider_models;');
+    })();
+  }
+
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_e164
       ON users(phone_e164)
@@ -217,6 +325,8 @@ function runAdditiveMigrations(db: Database.Database): void {
       ON conversations(user_id, updated_at);
     CREATE INDEX IF NOT EXISTS idx_sessions_user
       ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_provider_models_user_provider
+      ON provider_models(user_id, provider_id);
   `);
 }
 

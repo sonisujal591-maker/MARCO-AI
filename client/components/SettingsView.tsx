@@ -1,89 +1,116 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   CreditCard,
   Database,
   Download,
+  Eye,
+  EyeOff,
   HardDrive,
-  KeyRound,
+  Link2,
   Lock,
   LogOut,
+  Pencil,
+  PlugZap,
   RefreshCw,
   Shield,
-  Sliders,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Unplug,
   Upload,
   User,
+  XCircle,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
+import { PROVIDER_CATEGORY_LABELS, UNIVERSAL_PROVIDERS } from '../../shared/modelClassifier';
 import type {
   BillingStatusResponse,
-  CentralAiPublicConfig,
+  ConnectedProviderRecord,
   IntegrationKeyId,
-  IntegrationKeyStatus,
-  LlmProviderId,
-  MarcoSettings,
-  ProviderSummary,
+  MarcoCatalogModel,
+  ProviderCategory,
+  ProviderConnectionTestResult,
   UiLanguage,
+  UniversalProviderOption,
   UserPublic,
 } from '../../shared/types';
 import {
+  ApiClientError,
+  type StudioCapabilities,
   changeAccountPassword,
-  discoverIntegrationKey,
-  saveServerSettings,
+  connectProvider,
+  deleteProvider,
+  fetchProviders,
+  pauseProvider,
+  reverifyProvider,
+  testProviderConnection,
   updateAccountProfile,
+  updateCatalogModel,
 } from '../services/api';
 import {
   clearAllLocalData,
   exportFullBackup,
   getStorageUsageEstimate,
   importFullBackup,
-  removeEncryptedIntegrationKey,
-  saveEncryptedIntegrationKey,
-  saveLocalSettings,
 } from '../services/localDb';
-import { ProviderLogo } from './ProviderLogo';
 
 interface SettingsViewProps {
   userId: string;
   currentUser: UserPublic | null;
   billing: BillingStatusResponse | null;
-  centralAi?: CentralAiPublicConfig | null;
   language: UiLanguage;
-  settings: MarcoSettings;
-  providers: ProviderSummary[];
-  keys: IntegrationKeyStatus[];
+  capabilities?: StudioCapabilities | null;
   onClose: () => void;
   onOpenSignIn: () => void;
   onOpenPricing: () => void;
-  onSettingsUpdated: (next: MarcoSettings) => void;
   onUserUpdated?: (next: UserPublic) => void;
   onLogout?: () => void;
-  onSyncModels: () => Promise<void>;
+  onSyncModels: (preferred?: { providerId?: IntegrationKeyId; modelId?: string }) => Promise<void>;
   onWorkspaceDataChanged: () => Promise<void>;
   onDataCleared: () => Promise<void>;
 }
+
+const CATEGORY_ORDER: ProviderCategory[] = ['chat', 'image', 'video', 'search', 'utilities'];
+
+const SUGGESTED_MODELS_BY_PROVIDER: Partial<Record<IntegrationKeyId, string[]>> = {
+  openai: ['gpt-4o-mini', 'gpt-4o', 'o3-mini'],
+  anthropic: ['claude-sonnet-4-20250514', 'claude-3-5-haiku-20241022'],
+  gemini: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+  groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+  openrouter: ['openai/gpt-4o-mini', 'anthropic/claude-sonnet-4', 'google/gemini-2.5-flash'],
+};
 
 function formatBytesMb(bytes: number): string {
   if (!bytes || bytes <= 0) return '0.00 MB';
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatDateShort(iso: string | null): string {
+  if (!iso) return 'Not verified';
+  try {
+    return new Date(iso).toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+    });
+  } catch {
+    return iso;
+  }
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   userId,
   currentUser,
   billing,
-  centralAi,
   language,
-  settings,
-  providers,
-  keys,
+  capabilities,
   onClose,
   onOpenSignIn,
   onOpenPricing,
-  onSettingsUpdated,
   onUserUpdated,
   onLogout,
   onSyncModels,
@@ -91,20 +118,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDataCleared,
 }) => {
   const strings = UI_STRINGS[language];
-  const [draft, setDraft] = useState<MarcoSettings>(settings);
-  const [keyInputs, setKeyInputs] = useState<Record<string, string>>({});
-  const [verifying, setVerifying] = useState<Record<string, boolean>>({});
-  const [keyErrors, setKeyErrors] = useState<Record<string, string>>({});
-  const [keyMessages, setKeyMessages] = useState<Record<string, string>>({});
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+
   const [syncingAll, setSyncingAll] = useState(false);
 
+  // User-Scoped Universal API Connection state
+  const [supportedProviders, setSupportedProviders] =
+    useState<UniversalProviderOption[]>(UNIVERSAL_PROVIDERS);
+  const [connectedProviders, setConnectedProviders] = useState<ConnectedProviderRecord[]>([]);
+  const [catalogModels, setCatalogModels] = useState<MarcoCatalogModel[]>([]);
+  const [loadingProviders, setLoadingProviders] = useState(false);
+
+  const [selectedOptionValue, setSelectedOptionValue] = useState<string>('chat::openrouter');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [testModelInput, setTestModelInput] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [testingConnection, setTestingConnection] = useState(false);
+  const [connectStatusMsg, setConnectStatusMsg] = useState<string | null>(null);
+  const [connectErrorMsg, setConnectErrorMsg] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<ProviderConnectionTestResult | null>(null);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+
+  // Explicit Confirmation Modals (Overwrite Key / Delete Key)
+  const [confirmOverwriteModal, setConfirmOverwriteModal] = useState<{
+    providerId: IntegrationKeyId;
+    providerName: string;
+    apiKey: string;
+  } | null>(null);
+  const [confirmDeleteModal, setConfirmDeleteModal] = useState<ConnectedProviderRecord | null>(null);
+
+  // Model catalog editing state
+  const [catalogFilter, setCatalogFilter] = useState<'all' | ProviderCategory>('all');
+  const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [editingDisplayName, setEditingDisplayName] = useState('');
+  const [modelBusyId, setModelBusyId] = useState<string | null>(null);
+
+  // Modal error/notice dialog (no alert())
+  const [modalAlert, setModalAlert] = useState<{ title: string; message: string } | null>(null);
+
+  // Account Profile state
   const [profileName, setProfileName] = useState(currentUser?.name || '');
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileNotice, setProfileNotice] = useState<string | null>(null);
   const [profileError, setProfileError] = useState<string | null>(null);
 
+  // Password Change state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
@@ -122,11 +180,51 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [dataError, setDataError] = useState<string | null>(null);
   const [confirmClearModal, setConfirmClearModal] = useState(false);
   const [clearingData, setClearingData] = useState(false);
+
   const importInputRef = useRef<HTMLInputElement>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedProviderId = (selectedOptionValue.split('::')[1] ||
+    'openrouter') as IntegrationKeyId;
+  const selectedProviderMeta = useMemo(
+    () =>
+      supportedProviders.find((p) => p.providerId === selectedProviderId) || supportedProviders[0],
+    [supportedProviders, selectedProviderId]
+  );
+
+  const existingSavedForSelected = useMemo(
+    () => connectedProviders.find((p) => p.providerId === selectedProviderId) || null,
+    [connectedProviders, selectedProviderId]
+  );
+
+  const modelSuggestionsForSelected = useMemo(() => {
+    const saved = catalogModels
+      .filter((m) => m.providerId === selectedProviderId && m.category === 'chat')
+      .map((m) => m.rawModelId);
+    const defaults = SUGGESTED_MODELS_BY_PROVIDER[selectedProviderId] || [];
+    return Array.from(new Set([...saved, ...defaults]));
+  }, [catalogModels, selectedProviderId]);
+
+  const loadProviderRegistry = useCallback(async () => {
+    if (!currentUser) return;
+    setLoadingProviders(true);
+    try {
+      const res = await fetchProviders();
+      setSupportedProviders(res.supportedProviders);
+      setConnectedProviders(res.connectedProviders);
+      setCatalogModels(res.models);
+    } catch (err) {
+      setConnectErrorMsg(
+        err instanceof Error ? err.message : 'Unable to load provider connections.'
+      );
+    } finally {
+      setLoadingProviders(false);
+    }
+  }, [currentUser]);
 
   useEffect(() => {
-    setDraft(settings);
-  }, [settings]);
+    loadProviderRegistry();
+  }, [loadProviderRegistry]);
 
   useEffect(() => {
     setProfileName(currentUser?.name || '');
@@ -140,70 +238,266 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     getStorageUsageEstimate().then(setStorageStats).catch(() => undefined);
   };
 
-  const handleVerifyKey = async (id: IntegrationKeyId) => {
-    const rawKey = (keyInputs[id] || '').trim();
-    if (!rawKey) return;
-    setVerifying((p) => ({ ...p, [id]: true }));
-    setKeyErrors((p) => ({ ...p, [id]: '' }));
-    setKeyMessages((p) => ({ ...p, [id]: '' }));
-    try {
-      const res = await discoverIntegrationKey(id, rawKey);
-      await saveEncryptedIntegrationKey(userId, id, rawKey, res.providerSummary);
-      setKeyInputs((p) => ({ ...p, [id]: '' }));
-      await onWorkspaceDataChanged();
-      refreshStorageStats();
-      setKeyMessages((p) => ({
-        ...p,
-        [id]: res.providerSummary
-          ? `Encrypted in browser (${res.providerSummary.models.length} models detected)`
-          : 'Encrypted & saved in browser IndexedDB',
-      }));
-    } catch (err) {
-      setKeyErrors((p) => ({
-        ...p,
-        [id]: err instanceof Error ? err.message : 'Verification failed.',
-      }));
-    } finally {
-      setVerifying((p) => ({ ...p, [id]: false }));
-    }
-  };
-
-  const handleRemoveKey = async (item: IntegrationKeyStatus) => {
-    await removeEncryptedIntegrationKey(userId, item.id);
-    setKeyMessages((p) => ({ ...p, [item.id]: '' }));
-    await onWorkspaceDataChanged();
-    refreshStorageStats();
-  };
-
   const handleSyncAll = async () => {
     setSyncingAll(true);
     try {
-      await onSyncModels();
+      await Promise.all([onSyncModels(), loadProviderRegistry()]);
     } finally {
       setSyncingAll(false);
     }
   };
 
-  const handleSaveSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSavingSettings(true);
-    setSaveNotice(null);
+  const performConnect = async (
+    providerId: IntegrationKeyId,
+    rawKey: string,
+    confirmOverwrite: boolean
+  ) => {
+    setConnecting(true);
+    setConnectErrorMsg(null);
+    setConnectStatusMsg(null);
     try {
-      const saved = await saveLocalSettings(userId, draft);
-      if (currentUser) {
-        await saveServerSettings(saved);
-      }
-      onSettingsUpdated(saved);
-      setSaveNotice(
-        currentUser
-          ? 'Preferences saved to your account & device.'
-          : 'Preferences encrypted & saved on this device.'
+      const res = await connectProvider(providerId, rawKey, confirmOverwrite);
+      setApiKeyInput('');
+      setShowApiKey(false);
+      setConfirmOverwriteModal(null);
+      setConnectStatusMsg(
+        `${res.provider.name} connected & verified (${res.models.length} models registered).`
       );
-      window.setTimeout(() => setSaveNotice(null), 2400);
+      const preferredModelId =
+        testModelInput.trim() ||
+        res.models.find((m) => m.category === 'chat' && m.enabled)?.rawModelId;
+      await Promise.all([
+        loadProviderRegistry(),
+        onSyncModels({ providerId, modelId: preferredModelId }),
+      ]);
     } catch (err) {
-      setSaveNotice(err instanceof Error ? err.message : 'Could not save preferences.');
+      if (err instanceof ApiClientError && err.code === 'OVERWRITE_CONFIRM_REQUIRED') {
+        const meta = supportedProviders.find((p) => p.providerId === providerId);
+        setConfirmOverwriteModal({
+          providerId,
+          providerName: meta?.name || providerId,
+          apiKey: rawKey,
+        });
+        return;
+      }
+      const msg =
+        err instanceof Error ? err.message : 'Connection verification failed. Key was not saved.';
+      setConnectErrorMsg(msg);
+      setModalAlert({
+        title: 'API Connection Failed',
+        message: msg,
+      });
     } finally {
-      setSavingSettings(false);
+      setConnecting(false);
+    }
+  };
+
+  const handleConnectAndVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = apiKeyInput.trim();
+    if (!trimmed) {
+      setConnectErrorMsg('Please paste an API key before connecting.');
+      return;
+    }
+
+    if (existingSavedForSelected) {
+      setConfirmOverwriteModal({
+        providerId: selectedProviderId,
+        providerName: selectedProviderMeta?.name || selectedProviderId,
+        apiKey: trimmed,
+      });
+      return;
+    }
+
+    await performConnect(selectedProviderId, trimmed, false);
+  };
+
+  const handleTestConnection = async (
+    providerOverride?: IntegrationKeyId,
+    modelOverride?: string
+  ) => {
+    const targetProviderId = providerOverride || selectedProviderId;
+    const isSameAsForm = !providerOverride || providerOverride === selectedProviderId;
+    const trimmedKey = isSameAsForm ? apiKeyInput.trim() : '';
+    const savedRow = connectedProviders.find((p) => p.providerId === targetProviderId);
+
+    if (!trimmedKey && !savedRow) {
+      setConnectErrorMsg('Enter an API key or save a provider connection first to run a test.');
+      return;
+    }
+
+    setTestingConnection(true);
+    if (providerOverride) setRowBusyId(providerOverride);
+    setConnectErrorMsg(null);
+    setConnectStatusMsg(null);
+    setTestResult(null);
+
+    try {
+      const modelToTest = (modelOverride ?? (isSameAsForm ? testModelInput : '')).trim();
+      const result = await testProviderConnection({
+        providerId: targetProviderId,
+        ...(modelToTest ? { modelId: modelToTest } : {}),
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+      });
+      setTestResult(result);
+      if (result.ok) {
+        setConnectStatusMsg(
+          `${result.providerName}: ${result.status}${
+            result.modelTested ? ` (${result.modelTested})` : ''
+          } in ${result.latencyMs}ms.`
+        );
+        if (!trimmedKey) {
+          await Promise.all([
+            loadProviderRegistry(),
+            onSyncModels({ providerId: targetProviderId, modelId: result.modelTested }),
+          ]);
+        }
+      } else {
+        setConnectErrorMsg(result.error || result.status);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to test provider connection.';
+      setConnectErrorMsg(msg);
+      setModalAlert({
+        title: 'Connection Test Error',
+        message: msg,
+      });
+    } finally {
+      setTestingConnection(false);
+      if (providerOverride) setRowBusyId(null);
+    }
+  };
+
+  const handleReverifyProvider = async (providerId: IntegrationKeyId) => {
+    setRowBusyId(providerId);
+    setConnectErrorMsg(null);
+    setConnectStatusMsg(null);
+    try {
+      const res = await reverifyProvider(providerId);
+      await Promise.all([loadProviderRegistry(), onSyncModels({ providerId })]);
+      if (res.ok) {
+        setConnectStatusMsg(`${res.provider?.name || providerId} connected & verified.`);
+      } else {
+        setModalAlert({
+          title: 'Provider Verification Failed',
+          message: res.error || 'Could not verify stored credentials.',
+        });
+      }
+    } catch (err) {
+      setModalAlert({
+        title: 'Verification Error',
+        message: err instanceof Error ? err.message : 'Unable to verify provider.',
+      });
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handlePauseProvider = async (provider: ConnectedProviderRecord) => {
+    setRowBusyId(provider.providerId);
+    setConnectErrorMsg(null);
+    setConnectStatusMsg(null);
+    try {
+      await pauseProvider(provider.providerId);
+      await Promise.all([loadProviderRegistry(), onSyncModels()]);
+      setConnectStatusMsg(
+        `${provider.name} disconnected. Your saved key is kept so you can reconnect anytime.`
+      );
+    } catch (err) {
+      setModalAlert({
+        title: 'Disconnect Failed',
+        message: err instanceof Error ? err.message : 'Could not disconnect provider.',
+      });
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteProvider = async () => {
+    if (!confirmDeleteModal) return;
+    const provider = confirmDeleteModal;
+    setRowBusyId(provider.providerId);
+    setConnectErrorMsg(null);
+    setConnectStatusMsg(null);
+    try {
+      await deleteProvider(provider.providerId);
+      setConfirmDeleteModal(null);
+      await Promise.all([loadProviderRegistry(), onSyncModels()]);
+      setConnectStatusMsg(`${provider.name} API key and models were permanently deleted.`);
+    } catch (err) {
+      setModalAlert({
+        title: 'Delete Failed',
+        message: err instanceof Error ? err.message : 'Could not delete provider.',
+      });
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleEditProviderKey = (provider: ConnectedProviderRecord) => {
+    setSelectedOptionValue(`${provider.category}::${provider.providerId}`);
+    setApiKeyInput('');
+    setConnectErrorMsg(null);
+    setConnectStatusMsg(null);
+    setTestResult(null);
+    apiKeyInputRef.current?.focus();
+    apiKeyInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleToggleModelEnabled = async (model: MarcoCatalogModel) => {
+    setModelBusyId(model.id);
+    try {
+      await updateCatalogModel(model.id, { enabled: !model.enabled });
+      await Promise.all([loadProviderRegistry(), onSyncModels()]);
+    } catch (err) {
+      setModalAlert({
+        title: 'Model Update Failed',
+        message: err instanceof Error ? err.message : 'Could not update model state.',
+      });
+    } finally {
+      setModelBusyId(null);
+    }
+  };
+
+  const handleSetDefaultModel = async (model: MarcoCatalogModel) => {
+    setModelBusyId(model.id);
+    try {
+      await updateCatalogModel(model.id, { isDefault: true, enabled: true });
+      await Promise.all([
+        loadProviderRegistry(),
+        onSyncModels({ providerId: model.providerId, modelId: model.rawModelId }),
+      ]);
+    } catch (err) {
+      setModalAlert({
+        title: 'Default Update Failed',
+        message: err instanceof Error ? err.message : 'Could not set default model.',
+      });
+    } finally {
+      setModelBusyId(null);
+    }
+  };
+
+  const handleSaveModelDisplayName = async (model: MarcoCatalogModel) => {
+    const trimmed = editingDisplayName.trim();
+    if (trimmed.length < 2) {
+      setModalAlert({
+        title: 'Invalid Name',
+        message: 'Display name must be at least 2 characters.',
+      });
+      return;
+    }
+    setModelBusyId(model.id);
+    try {
+      await updateCatalogModel(model.id, { displayName: trimmed });
+      setEditingModelId(null);
+      await Promise.all([loadProviderRegistry(), onSyncModels()]);
+    } catch (err) {
+      setModalAlert({
+        title: 'Rename Failed',
+        message: err instanceof Error ? err.message : 'Could not rename model.',
+      });
+    } finally {
+      setModelBusyId(null);
     }
   };
 
@@ -312,7 +606,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setConfirmClearModal(false);
       await onDataCleared();
       refreshStorageStats();
-      setDataNotice('All local chats, projects, keys, and game saves have been erased.');
+      setDataNotice('All local chats, projects, and game saves have been erased.');
     } catch (err) {
       setDataError(err instanceof Error ? err.message : 'Failed to clear local data.');
     } finally {
@@ -320,128 +614,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const allAvailableModels = [
-    ...(centralAi?.models
-      .filter((m) => m.enabled)
-      .map((slot) => ({
-        id: slot.id,
-        label: `${slot.providerTag} · ${slot.label}`,
-        providerId: 'openrouter' as LlmProviderId,
-        capability: slot.capability,
-      })) || []),
-    ...providers
-      .filter((p) => p.id !== 'openrouter' && p.connected)
-      .flatMap((p) =>
-        p.models.map((m) => ({
-          id: m.id,
-          label: m.label,
-          providerId: m.providerId,
-          capability: m.capability,
-        }))
-      ),
-  ];
-
-  const renderKeyGroup = (title: string, subtitle: string, items: IntegrationKeyStatus[]) => (
-    <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
-      <div>
-        <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">{title}</h3>
-        <p className="text-xs text-slate-500 dark:text-[#909BB3] mt-0.5">{subtitle}</p>
-      </div>
-      <div className="space-y-3">
-        {items.map((item) => {
-          const isLlm =
-            item.id === 'groq' ||
-            item.id === 'openai' ||
-            item.id === 'anthropic' ||
-            item.id === 'gemini';
-          const canDelete = item.source === 'vault' && item.connected;
-
-          return (
-            <div
-              key={item.id}
-              className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/80 dark:bg-[#07080C] p-3.5 space-y-2.5"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  {isLlm ? (
-                    <ProviderLogo
-                      providerId={item.id as LlmProviderId}
-                      className="w-4 h-4 text-[#E8805A]"
-                    />
-                  ) : (
-                    <KeyRound className="w-4 h-4 text-[#E8805A]" />
-                  )}
-                  <div>
-                    <div className="text-sm font-medium text-slate-900 dark:text-[#F5F6FA]">
-                      {item.name}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-[#909BB3]">
-                      {item.description}
-                    </div>
-                  </div>
-                </div>
-
-                {item.connected ? (
-                  <div className="flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-2.5 py-1 text-xs font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      {item.last4 ? `Encrypted ••••${item.last4}` : 'Server Env Ready'}
-                      {item.source === 'vault' ? ' (browser AES-GCM)' : ' (proxy env)'}
-                    </span>
-                    {canDelete && (
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveKey(item)}
-                        title="Remove API key"
-                        className="p-1.5 rounded-full text-slate-400 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <span className="text-xs text-slate-400">Not connected</span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="password"
-                  value={keyInputs[item.id] || ''}
-                  onChange={(e) => setKeyInputs((p) => ({ ...p, [item.id]: e.target.value }))}
-                  placeholder={`Paste ${item.name} key (AES-GCM encrypted in IndexedDB)...`}
-                  autoComplete="off"
-                  className="flex-1 rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-[#0D0F16] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
-                />
-                <button
-                  type="button"
-                  onClick={() => handleVerifyKey(item.id)}
-                  disabled={verifying[item.id] || !(keyInputs[item.id] || '').trim()}
-                  className="rounded-full marco-cta-gradient disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition-all cursor-pointer"
-                >
-                  {verifying[item.id] ? 'Verifying...' : 'Verify'}
-                </button>
-              </div>
-
-              {keyErrors[item.id] && (
-                <p className="text-xs text-red-600 dark:text-red-400">{keyErrors[item.id]}</p>
-              )}
-              {keyMessages[item.id] && (
-                <p className="text-xs text-emerald-600 dark:text-emerald-400">
-                  {keyMessages[item.id]}
-                </p>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </section>
-  );
+  const filteredCatalogModels = useMemo(() => {
+    if (catalogFilter === 'all') return catalogModels;
+    return catalogModels.filter((m) => m.category === catalogFilter);
+  }, [catalogModels, catalogFilter]);
 
   return (
     <div className="flex-1 overflow-y-auto bg-[#F6F7FB] dark:bg-[#050507] p-4 sm:p-8 relative">
       <div aria-hidden="true" className="pointer-events-none absolute inset-0 marco-aurora-backdrop" />
       <div className="relative z-10 max-w-4xl mx-auto space-y-6 pb-12 animate-marco-fade">
+        {/* Top Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <button
@@ -459,10 +641,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <p className="text-xs text-slate-500 dark:text-[#909BB3]">
                 {currentUser ? (
                   <>
-                    Signed in as <strong>{currentUser.name || currentUser.email}</strong> ({currentUser.role}). Workspace syncs securely with automatic 24/7 AI gateway connectivity.
+                    Signed in as <strong>{currentUser.name || currentUser.email}</strong> ({currentUser.role}).
                   </>
                 ) : (
-                  'Workspace settings & preferences.'
+                  'Workspace & account settings.'
                 )}
               </p>
             </div>
@@ -501,12 +683,573 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
+        {/* Security Notice */}
         <div className="rounded-2xl border border-[#E8805A]/25 bg-[#E8805A]/8 px-4 py-3 flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
           <Shield className="w-4 h-4 text-[#E8805A] shrink-0" />
           <span>
-            All AI requests route through MARCO AI&apos;s centralized server gateway. API credentials stay strictly on the backend and are never exposed or required from users.
+            API keys are private to your account, encrypted with AES-256-GCM in backend storage, never stored in browser storage, and never shared across users.
           </span>
         </div>
+
+        {/* UNIVERSAL API CONNECTION INTERFACE (Authenticated Users) */}
+        {currentUser ? (
+          <>
+            <form
+              onSubmit={handleConnectAndVerify}
+              className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/90 dark:bg-[#0D0F16]/90 backdrop-blur-md p-5 sm:p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <PlugZap className="w-4 h-4 text-[#E8805A]" />
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                      Universal API Connection
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+                      Connect, verify, and run an end-to-end live test for your own chat, image, video, search, or utility API keys.
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-medium text-slate-500 dark:text-[#909BB3] tabular-nums">
+                  {connectedProviders.filter((p) => p.status === 'connected').length} connected
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
+                <div className="md:col-span-4 space-y-1.5">
+                  <label
+                    htmlFor="marco-universal-provider"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Provider Selection
+                  </label>
+                  <select
+                    id="marco-universal-provider"
+                    value={selectedOptionValue}
+                    onChange={(e) => {
+                      setSelectedOptionValue(e.target.value);
+                      setTestModelInput('');
+                      setConnectErrorMsg(null);
+                      setConnectStatusMsg(null);
+                      setTestResult(null);
+                    }}
+                    className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2.5 text-xs text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
+                  >
+                    {CATEGORY_ORDER.map((cat) => {
+                      const items = supportedProviders.filter((p) => p.categories.includes(cat));
+                      if (items.length === 0) return null;
+                      return (
+                        <optgroup key={cat} label={PROVIDER_CATEGORY_LABELS[cat]}>
+                          {items.map((item) => (
+                            <option key={`${cat}::${item.providerId}`} value={`${cat}::${item.providerId}`}>
+                              {item.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div className="md:col-span-5 space-y-1.5">
+                  <label
+                    htmlFor="marco-universal-apikey"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    API Key {existingSavedForSelected?.keyHint ? `(${existingSavedForSelected.keyHint} saved)` : ''}
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      id="marco-universal-apikey"
+                      ref={apiKeyInputRef}
+                      type={showApiKey ? 'text' : 'password'}
+                      value={apiKeyInput}
+                      onChange={(e) => setApiKeyInput(e.target.value)}
+                      placeholder={
+                        existingSavedForSelected?.keyHint
+                          ? `Saved (${existingSavedForSelected.keyHint}) — paste new key to replace`
+                          : selectedProviderMeta?.keyPlaceholder || 'Paste provider API key...'
+                      }
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] pl-3 pr-10 py-2.5 text-xs font-mono-code text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowApiKey((v) => !v)}
+                      aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                      className="absolute right-2.5 p-1 text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                    >
+                      {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="md:col-span-3 space-y-1.5">
+                  <label
+                    htmlFor="marco-universal-modelid"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Model ID (for test)
+                  </label>
+                  <input
+                    id="marco-universal-modelid"
+                    type="text"
+                    list="marco-provider-model-suggestions"
+                    value={testModelInput}
+                    onChange={(e) => setTestModelInput(e.target.value)}
+                    placeholder={modelSuggestionsForSelected[0] || 'Auto / default model'}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2.5 text-xs font-mono-code text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
+                  />
+                  <datalist id="marco-provider-model-suggestions">
+                    {modelSuggestionsForSelected.map((id) => (
+                      <option key={id} value={id} />
+                    ))}
+                  </datalist>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                {selectedProviderMeta && (
+                  <p className="text-[11px] text-slate-500 dark:text-[#909BB3]">
+                    {selectedProviderMeta.description}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 ml-auto">
+                  <button
+                    type="button"
+                    disabled={
+                      testingConnection ||
+                      connecting ||
+                      (!apiKeyInput.trim() && !existingSavedForSelected)
+                    }
+                    onClick={() => handleTestConnection()}
+                    className="rounded-xl border border-slate-300 dark:border-white/15 bg-slate-50 dark:bg-white/[0.04] hover:border-[#E8805A] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  >
+                    {testingConnection ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#E8805A]" />
+                        <span>Testing...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Activity className="w-3.5 h-3.5 text-[#E8805A]" />
+                        <span>Test Connection</span>
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={connecting || testingConnection || !apiKeyInput.trim()}
+                    className="rounded-xl marco-cta-gradient disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  >
+                    {connecting ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Verifying...</span>
+                      </>
+                    ) : (
+                      <span>Connect &amp; Verify</span>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {connectStatusMsg && (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{connectStatusMsg}</span>
+                </div>
+              )}
+
+              {connectErrorMsg && (
+                <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 flex items-center gap-2 text-xs text-red-700 dark:text-red-300">
+                  <XCircle className="w-4 h-4 shrink-0" />
+                  <span>{connectErrorMsg}</span>
+                </div>
+              )}
+
+              {testResult && (
+                <div
+                  className={`rounded-2xl border p-4 space-y-3 ${
+                    testResult.ok
+                      ? 'border-emerald-500/35 bg-emerald-500/[0.06]'
+                      : 'border-red-500/35 bg-red-500/[0.06]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {testResult.ok ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                      ) : (
+                        <XCircle className="w-4 h-4 text-red-500 shrink-0" />
+                      )}
+                      <span className="text-xs font-bold text-slate-900 dark:text-[#F5F6FA]">
+                        {testResult.providerName} — {testResult.status}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 font-mono-code text-[11px] text-slate-500 dark:text-[#909BB3]">
+                      {testResult.modelTested && <span>{testResult.modelTested}</span>}
+                      <span>HTTP {testResult.statusCode}</span>
+                      <span>{testResult.latencyMs}ms</span>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                    {testResult.steps.map((s) => (
+                      <div
+                        key={s.step}
+                        className={`rounded-xl border px-3 py-2 space-y-0.5 text-[11px] ${
+                          s.ok
+                            ? 'border-emerald-500/25 bg-white/70 dark:bg-[#07080C]/80'
+                            : 'border-red-500/35 bg-white/70 dark:bg-[#07080C]/80'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                          {s.ok ? (
+                            <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3 h-3 text-red-500 shrink-0" />
+                          )}
+                          <span>{s.label}</span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 dark:text-[#909BB3] leading-snug break-words">
+                          {s.detail}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {testResult.responsePreview && (
+                    <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-white/80 dark:bg-[#07080C] px-3 py-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <span className="font-semibold text-slate-900 dark:text-white">Preview: </span>
+                      <span className="font-mono-code">{testResult.responsePreview}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </form>
+
+            {/* CONNECTED PROVIDERS MANAGEMENT */}
+            <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/90 dark:bg-[#0D0F16]/90 backdrop-blur-md p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Link2 className="w-4 h-4 text-[#E8805A]" />
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                      Connected Providers
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+                      Manage your private backend API connections, test live replies, reverify credentials, or delete saved keys.
+                    </p>
+                  </div>
+                </div>
+                {loadingProviders && (
+                  <RefreshCw className="w-4 h-4 text-slate-400 animate-spin" />
+                )}
+              </div>
+
+              {capabilities && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px]">
+                  {[
+                    { label: 'Chat', active: Boolean(capabilities.chat) },
+                    { label: 'Image', active: Boolean(capabilities.image) },
+                    { label: 'Video', active: Boolean(capabilities.video) },
+                    { label: 'Search', active: Boolean(capabilities.search) },
+                    { label: 'Weather', active: Boolean(capabilities.weather) },
+                    { label: 'Places', active: Boolean(capabilities.places) },
+                  ].map((cap) => (
+                    <div
+                      key={cap.label}
+                      className="rounded-xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/70 dark:bg-[#07080C] px-2.5 py-1.5 flex items-center justify-between gap-1.5"
+                    >
+                      <span className="text-slate-600 dark:text-slate-300 truncate">{cap.label}</span>
+                      <span
+                        className={`font-semibold shrink-0 ${
+                          cap.active ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                        }`}
+                      >
+                        {cap.active ? 'Ready' : 'Off'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {connectedProviders.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-slate-300 dark:border-white/10 p-6 text-center text-xs text-slate-500 dark:text-[#909BB3]">
+                  No providers connected yet. Choose a provider above and paste your API key to activate models and chat.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200/80 dark:divide-white/[0.07] rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#07080C] overflow-hidden">
+                  {connectedProviders.map((prov) => {
+                    const isBusy = rowBusyId === prov.providerId;
+                    const isHealthy = prov.status === 'connected';
+                    const isPaused = prov.status === 'disconnected';
+                    return (
+                      <div
+                        key={prov.providerId}
+                        className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-slate-900 dark:text-[#F5F6FA]">
+                              {prov.name}
+                            </span>
+                            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-[#909BB3]">
+                              {PROVIDER_CATEGORY_LABELS[prov.category]}
+                            </span>
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                isHealthy
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : isPaused
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
+                              • {isHealthy ? 'Connected' : isPaused ? 'Disconnected' : 'Error'}
+                            </span>
+                            {prov.keyHint && (
+                              <span className="font-mono-code text-[11px] text-slate-400">
+                                {prov.keyHint}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-[#909BB3]">
+                            <span className="tabular-nums">
+                              {prov.modelCount} {prov.modelCount === 1 ? 'model' : 'models'}
+                            </span>
+                            <span>•</span>
+                            <span className="capitalize">
+                              {prov.capabilities.join(' · ') || prov.category}
+                            </span>
+                            <span>•</span>
+                            <span>
+                              Verified: {formatDateShort(prov.lastVerifiedAt)}
+                            </span>
+                          </div>
+
+                          {prov.lastError && (
+                            <p className="text-[11px] text-red-600 dark:text-red-400">
+                              {prov.lastError}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy || testingConnection || isPaused}
+                            onClick={() => handleTestConnection(prov.providerId)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/10 bg-white dark:bg-white/[0.04] hover:border-[#E8805A] px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                          >
+                            <Activity className="w-3 h-3 text-[#E8805A]" />
+                            <span>Test</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleEditProviderKey(prov)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/10 bg-white dark:bg-white/[0.04] hover:border-[#E8805A] px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            <span>Edit Key</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleReverifyProvider(prov.providerId)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-white/10 bg-white dark:bg-white/[0.04] hover:border-[#E8805A] px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
+                            <span>{isHealthy ? 'Reverify' : 'Reconnect'}</span>
+                          </button>
+                          {isHealthy && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => handlePauseProvider(prov)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300 cursor-pointer disabled:opacity-50"
+                            >
+                              <Unplug className="w-3 h-3" />
+                              <span>Disconnect</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteModal(prov)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 hover:bg-red-500/20 px-2.5 py-1.5 text-[11px] font-medium text-red-600 dark:text-red-300 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* MARCO AI MODEL CATALOG MANAGEMENT */}
+            {catalogModels.length > 0 && (
+              <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/90 dark:bg-[#0D0F16]/90 backdrop-blur-md p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <SlidersHorizontal className="w-4 h-4 text-[#E8805A]" />
+                    <div>
+                      <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                        MARCO AI Model Catalog
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+                        Customize MARCO display names, toggle model availability, or set category defaults.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 text-xs">
+                    {(['all', 'chat', 'image', 'video'] as const).map((cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setCatalogFilter(cat)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium uppercase cursor-pointer transition-colors ${
+                          catalogFilter === cat
+                            ? 'bg-[#E8805A] text-white'
+                            : 'bg-slate-100 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="max-h-[340px] overflow-y-auto divide-y divide-slate-200/80 dark:divide-white/[0.07] rounded-2xl border border-slate-200/80 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#07080C]">
+                  {filteredCatalogModels.map((model) => {
+                    const isEditing = editingModelId === model.id;
+                    const busy = modelBusyId === model.id;
+                    return (
+                      <div
+                        key={model.id}
+                        className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                      >
+                        <div className="min-w-0 space-y-0.5 flex-1">
+                          {isEditing ? (
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={editingDisplayName}
+                                onChange={(e) => setEditingDisplayName(e.target.value)}
+                                className="flex-1 max-w-xs rounded-lg border border-[#E8805A] bg-white dark:bg-[#0D0F16] px-2.5 py-1 text-xs text-slate-900 dark:text-[#F5F6FA] focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleSaveModelDisplayName(model)}
+                                className="rounded-lg bg-[#E8805A] text-white px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingModelId(null)}
+                                className="rounded-lg border border-slate-300 dark:border-white/10 px-2.5 py-1 text-[11px] text-slate-500 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-slate-900 dark:text-[#F5F6FA]">
+                                {model.displayName}
+                              </span>
+                              <span className="text-[10px] uppercase tracking-wider text-slate-500 dark:text-[#909BB3]">
+                                {model.category} · {model.providerId}
+                              </span>
+                              {model.isDefault && (
+                                <span className="text-[10px] font-semibold text-[#E8805A] uppercase">
+                                  Default
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div className="font-mono-code text-[11px] text-slate-400 truncate">
+                            {model.rawModelId}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {!isEditing && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setEditingModelId(model.id);
+                                setEditingDisplayName(model.displayName);
+                              }}
+                              className="rounded-lg border border-slate-300 dark:border-white/10 px-2.5 py-1 text-[11px] text-slate-600 dark:text-slate-300 hover:border-[#E8805A] cursor-pointer"
+                            >
+                              Rename
+                            </button>
+                          )}
+                          {!model.isDefault && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleSetDefaultModel(model)}
+                              className="rounded-lg border border-slate-300 dark:border-white/10 px-2.5 py-1 text-[11px] text-slate-600 dark:text-slate-300 hover:border-[#E8805A] cursor-pointer"
+                            >
+                              Set Default
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleToggleModelEnabled(model)}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold cursor-pointer ${
+                              model.enabled
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-200 dark:bg-white/[0.08] text-slate-500'
+                            }`}
+                          >
+                            {model.enabled ? 'Enabled' : 'Disabled'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </>
+        ) : (
+          <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <PlugZap className="w-4 h-4 text-[#E8805A]" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                Sign in to Connect API Keys
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-[#909BB3]">
+              Sign in to securely connect and store your own encrypted API keys in MARCO AI.
+            </p>
+            <button
+              type="button"
+              onClick={onOpenSignIn}
+              className="rounded-full marco-cta-gradient px-4 py-1.5 text-xs font-semibold text-white cursor-pointer"
+            >
+              Sign in
+            </button>
+          </section>
+        )}
 
         {/* Account Profile Card */}
         {currentUser && (
@@ -521,7 +1264,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   Account Profile
                 </h3>
               </div>
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E8805A]/15 text-[#c85e38] dark:text-[#F4A284] px-2.5 py-1 text-[11px] font-semibold uppercase">
+              <span className="text-[11px] font-semibold uppercase text-[#c85e38] dark:text-[#F4A284]">
                 {currentUser.role} · {currentUser.authProvider || 'password'}
               </span>
             </div>
@@ -587,7 +1330,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Data &amp; Privacy
               </h3>
             </div>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 dark:bg-white/[0.05] px-3 py-1 text-[11px] font-mono-code text-slate-600 dark:text-[#909BB3]">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-mono-code text-slate-600 dark:text-[#909BB3]">
               <HardDrive className="w-3.5 h-3.5 text-[#E8805A]" />
               <span>
                 {formatBytesMb(storageStats.usageBytes)} used
@@ -598,7 +1341,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
-            Your chats are saved on this device only. Messages are sent to the AI provider you choose to answer them; MARCO AI does not store them on its servers.
+            Your workspace syncs safely with your account. You can export or restore local workspace backups anytime.
           </p>
 
           <div className="flex flex-wrap items-center gap-2.5">
@@ -646,7 +1389,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           {dataError && <p className="text-xs text-red-600 dark:text-red-400">{dataError}</p>}
         </section>
 
-        {/* Local Workspace Plan Summary */}
+        {/* Plan Summary */}
         <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -657,7 +1400,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <p className="text-xs text-slate-500 dark:text-[#909BB3]">
               {billing
-                ? `Active local plan: ${billing.plan.toUpperCase()} (${billing.status})`
+                ? `Active plan: ${billing.plan.toUpperCase()} (${billing.status})`
                 : strings.billingSubtitle}
             </p>
           </div>
@@ -672,277 +1415,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         </section>
-
-        {/* Centralized MARCO AI Gateway Status */}
-        <section className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
-                Centralized AI Gateway (24/7 Server Connection)
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-[#909BB3] mt-0.5">
-                All studio models are permanently connected through the MARCO AI server gateway—no API key setup required.
-              </p>
-            </div>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
-                centralAi?.configured
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  centralAi?.configured ? 'bg-emerald-400' : 'bg-amber-400'
-                }`}
-              />
-              {centralAi?.configured ? '24/7 Gateway Active' : 'Awaiting Server Setup'}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {(centralAi?.models || []).map((slot) => (
-              <div
-                key={slot.slot}
-                className="rounded-2xl border border-slate-200/80 dark:border-white/[0.07] bg-slate-50/80 dark:bg-[#07080C] p-3.5 space-y-1.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <ProviderLogo providerId="openrouter" className="w-4 h-4 text-[#E8805A] shrink-0" />
-                    <span className="text-xs font-semibold text-slate-900 dark:text-[#F5F6FA] truncate">
-                      {slot.label}
-                    </span>
-                  </div>
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase shrink-0 ${
-                      slot.enabled
-                        ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                        : 'bg-slate-200 dark:bg-white/[0.08] text-slate-500'
-                    }`}
-                  >
-                    {slot.enabled ? 'Ready' : 'Disabled'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-[#909BB3]">
-                  <span className="font-medium text-slate-700 dark:text-slate-300">
-                    {slot.providerTag}
-                  </span>
-                  <span>•</span>
-                  <span className="uppercase">{slot.capability}</span>
-                </div>
-                {slot.description && (
-                  <p className="text-[11px] text-slate-500 dark:text-[#909BB3] line-clamp-2">
-                    {slot.description}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {currentUser?.role === 'admin' &&
-          renderKeyGroup(
-            'Optional Search & Utility Keys (Admin Only)',
-            'Optional browser keys for Tavily/Brave web grounding or Weather/Places utility cards.',
-            keys.filter((k) => k.category === 'search' || k.category === 'optional')
-          )}
-
-        {/* Model & Workspace Preferences */}
-        <form
-          onSubmit={handleSaveSettings}
-          className="rounded-[20px] border border-slate-200/85 dark:border-white/[0.08] bg-white/85 dark:bg-[#0D0F16]/85 backdrop-blur-md p-5 space-y-5"
-        >
-          <div className="flex items-center gap-2">
-            <Sliders className="w-4 h-4 text-[#E8805A]" />
-            <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
-              Model &amp; Workspace Preferences
-            </h3>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Default Model
-              </label>
-              <select
-                value={`${draft.defaultProvider}:${draft.defaultModel}`}
-                onChange={(e) => {
-                  const [prov, ...rest] = e.target.value.split(':');
-                  setDraft({
-                    ...draft,
-                    defaultProvider: prov as LlmProviderId,
-                    defaultModel: rest.join(':'),
-                  });
-                }}
-                className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
-              >
-                {allAvailableModels.length === 0 ? (
-                  <option value={`${draft.defaultProvider}:${draft.defaultModel}`}>
-                    {draft.defaultModel} (connect provider above)
-                  </option>
-                ) : (
-                  allAvailableModels.map((m) => (
-                    <option key={`${m.providerId}:${m.id}`} value={`${m.providerId}:${m.id}`}>
-                      [{m.providerId.toUpperCase()}] {m.label} ({m.capability})
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Max Output Tokens ({draft.maxTokens})
-              </label>
-              <input
-                type="number"
-                min={64}
-                max={32768}
-                step={64}
-                value={draft.maxTokens}
-                onChange={(e) =>
-                  setDraft({ ...draft, maxTokens: Math.max(64, Number(e.target.value) || 2048) })
-                }
-                className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Temperature ({draft.temperature.toFixed(2)})
-              </label>
-              <input
-                type="range"
-                min={0}
-                max={2}
-                step={0.05}
-                value={draft.temperature}
-                onChange={(e) => setDraft({ ...draft, temperature: Number(e.target.value) })}
-                className="w-full accent-[#E8805A]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Top-P ({draft.topP.toFixed(2)})
-              </label>
-              <input
-                type="range"
-                min={0.05}
-                max={1}
-                step={0.05}
-                value={draft.topP}
-                onChange={(e) => setDraft({ ...draft, topP: Number(e.target.value) })}
-                className="w-full accent-[#E8805A]"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
-              Global System Prompt
-            </label>
-            <textarea
-              rows={3}
-              value={draft.systemPrompt}
-              onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
-              className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.showHiddenModels}
-                onChange={(e) => setDraft({ ...draft, showHiddenModels: e.target.checked })}
-                className="accent-[#E8805A]"
-              />
-              <span className="text-slate-700 dark:text-slate-300">
-                Show collapsed &quot;Other models (hidden)&quot; toggle in dropdown
-              </span>
-            </label>
-
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.features.webSearch}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    features: { ...draft.features, webSearch: e.target.checked },
-                  })
-                }
-                className="accent-[#E8805A]"
-              />
-              <span className="text-slate-700 dark:text-slate-300">Enable Web Search button</span>
-            </label>
-
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.features.imageGen}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    features: { ...draft.features, imageGen: e.target.checked },
-                  })
-                }
-                className="accent-[#E8805A]"
-              />
-              <span className="text-slate-700 dark:text-slate-300">
-                Enable Image Generation mode
-              </span>
-            </label>
-
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.features.codePreview}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    features: { ...draft.features, codePreview: e.target.checked },
-                  })
-                }
-                className="accent-[#E8805A]"
-              />
-              <span className="text-slate-700 dark:text-slate-300">
-                Enable HTML / React / Python / JS Artifact Preview
-              </span>
-            </label>
-
-            <label className="flex items-center gap-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.features.voice}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    features: { ...draft.features, voice: e.target.checked },
-                  })
-                }
-                className="accent-[#E8805A]"
-              />
-              <span className="text-slate-700 dark:text-slate-300">
-                Enable Voice Input &amp; Read-Aloud
-              </span>
-            </label>
-          </div>
-
-          <div className="flex items-center justify-between pt-2">
-            <span className="text-xs text-emerald-600 dark:text-emerald-400">
-              {saveNotice || ''}
-            </span>
-            <button
-              type="submit"
-              disabled={savingSettings}
-              className="rounded-full marco-cta-gradient px-5 py-2.5 text-xs font-semibold text-white shadow-sm cursor-pointer disabled:opacity-50"
-            >
-              {savingSettings ? 'Saving...' : 'Save Preferences'}
-            </button>
-          </div>
-        </form>
 
         {/* Set or Change Account Password */}
         {currentUser && (
@@ -1016,6 +1488,98 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
       </div>
 
+      {/* Overwrite Existing API Key Confirmation Modal */}
+      {confirmOverwriteModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => !connecting && setConfirmOverwriteModal(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                Replace saved {confirmOverwriteModal.providerName} key?
+              </h3>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
+              You already have an encrypted API key saved for {confirmOverwriteModal.providerName}. Replacing it will overwrite the previous key in your account.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={connecting}
+                onClick={() => setConfirmOverwriteModal(null)}
+                className="rounded-full border border-slate-300 dark:border-white/15 px-4 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={connecting}
+                onClick={() =>
+                  performConnect(
+                    confirmOverwriteModal.providerId,
+                    confirmOverwriteModal.apiKey,
+                    true
+                  )
+                }
+                className="rounded-full marco-cta-gradient px-4 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {connecting ? 'Replacing...' : 'Replace Key'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete API Key Confirmation Modal */}
+      {confirmDeleteModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => !rowBusyId && setConfirmDeleteModal(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2.5">
+              <Trash2 className="w-5 h-5 text-red-500 shrink-0" />
+              <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+                Delete {confirmDeleteModal.name} API key?
+              </h3>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
+              This will permanently remove your encrypted {confirmDeleteModal.name} key ({confirmDeleteModal.keyHint || 'saved key'}) and its catalog models from your account.
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(rowBusyId)}
+                onClick={() => setConfirmDeleteModal(null)}
+                className="rounded-full border border-slate-300 dark:border-white/15 px-4 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(rowBusyId)}
+                onClick={handleConfirmDeleteProvider}
+                className="rounded-full bg-red-600 hover:bg-red-700 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
+              >
+                {rowBusyId === confirmDeleteModal.providerId ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Clear All Local Data Confirmation Modal */}
       {confirmClearModal && (
         <div
@@ -1032,7 +1596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Clear all local data?
             </h3>
             <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
-              This will permanently erase all saved conversations, projects, prompts, encrypted API keys, local profiles, and game save slots from this browser.
+              This will permanently erase all saved conversations, projects, prompts, local profiles, and game save slots from this browser.
             </p>
             <div className="flex items-center justify-end gap-2">
               <button
@@ -1049,6 +1613,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="rounded-full bg-red-600 hover:bg-red-700 px-4 py-1.5 text-xs font-semibold text-white cursor-pointer disabled:opacity-50"
               >
                 {clearingData ? 'Clearing...' : 'Erase everything'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Error / Notice Modal Dialog with OK button */}
+      {modalAlert && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs"
+          onClick={() => setModalAlert(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
+              {modalAlert.title}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
+              {modalAlert.message}
+            </p>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setModalAlert(null)}
+                className="rounded-full marco-cta-gradient px-5 py-1.5 text-xs font-semibold text-white cursor-pointer"
+              >
+                OK
               </button>
             </div>
           </div>

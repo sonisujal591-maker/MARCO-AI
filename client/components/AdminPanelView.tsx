@@ -275,7 +275,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       if (res.ok) {
         setAiNotice('Gateway connectivity check completed.');
       } else if (!res.configured) {
-        setAiError('Server API key is missing. Set OPENROUTER_API_KEY in server environment variables.');
+        setAiError('OpenRouter is not connected. Add and verify your OpenRouter API key in Settings → Universal API Connection.');
       }
     } catch (err) {
       setAiError(err instanceof Error ? err.message : 'Unable to test AI Gateway models.');
@@ -526,7 +526,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                     Centralized AI Gateway &amp; 4 Studio Models
                   </h2>
                   <p className="text-xs text-[#647087] dark:text-[#909BB3]">
-                    All users share one centralized backend gateway key configured in server environment variables (<code className="font-mono-code">OPENROUTER_API_KEY</code> or <code className="font-mono-code">CENTRAL_AI_API_KEY</code>).
+                    Manage active studio model slots backed by the OpenRouter API key connected in Settings → Universal API Connection.
                   </p>
                 </div>
                 <button

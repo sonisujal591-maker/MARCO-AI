@@ -21,18 +21,22 @@ export function encryptApiKey(plainText: string): string {
 }
 
 export function decryptApiKey(cipherText: string): string {
-  if (!cipherText || !cipherText.includes(':')) return cipherText;
+  if (!cipherText || !cipherText.includes(':')) return '';
   try {
-    const [ivHex, tagHex, encHex] = cipherText.split(':');
+    const parts = cipherText.split(':');
+    if (parts.length !== 3) return '';
+    const [ivHex, tagHex, encHex] = parts;
+    if (!ivHex || !tagHex || !encHex) return '';
     const iv = Buffer.from(ivHex, 'hex');
     const tag = Buffer.from(tagHex, 'hex');
     const encrypted = Buffer.from(encHex, 'hex');
+    if (iv.length !== 12 || tag.length !== 16) return '';
     const key = getEncryptionKey();
     const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
     return decrypted.toString('utf8');
   } catch {
-    return cipherText;
+    return '';
   }
 }

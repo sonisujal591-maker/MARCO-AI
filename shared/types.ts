@@ -7,9 +7,21 @@ export type IntegrationKeyId =
   | 'brave'
   | 'openweather'
   | 'google_places'
-  | 'fal_ai';
+  | 'fal_ai'
+  | 'replicate'
+  | 'stability';
 
-export type ModelCapability = 'chat' | 'vision' | 'reasoning' | 'image-gen' | 'hidden';
+export type ProviderCategory = 'chat' | 'image' | 'video' | 'search' | 'utilities';
+
+export type ModelCapability =
+  | 'chat'
+  | 'vision'
+  | 'reasoning'
+  | 'image-gen'
+  | 'video-gen'
+  | 'audio'
+  | 'hidden';
+
 export type ThemeMode = 'dark' | 'light';
 export type UiLanguage = 'en' | 'gu';
 export type UserRole = 'admin' | 'user';
@@ -126,6 +138,7 @@ export interface ClassifiedModel {
   contextWindow?: number;
   inputCostPer1M?: number;
   outputCostPer1M?: number;
+  rawModelId?: string;
 }
 
 export interface ProviderSummary {
@@ -150,6 +163,70 @@ export interface IntegrationKeyStatus {
   source: 'vault' | 'shared' | 'env' | 'none';
   last4?: string;
   description: string;
+}
+
+export interface ConnectedProviderRecord {
+  providerId: IntegrationKeyId;
+  name: string;
+  category: ProviderCategory;
+  capabilities: string[];
+  status: 'connected' | 'error' | 'disconnected';
+  keyHint: string | null;
+  modelCount: number;
+  lastVerifiedAt: string | null;
+  lastError: string | null;
+  source: 'db' | 'env';
+}
+
+export interface MarcoCatalogModel {
+  id: string;
+  providerId: IntegrationKeyId;
+  rawModelId: string;
+  displayName: string;
+  category: ProviderCategory;
+  capability: ModelCapability;
+  endpoint: string;
+  supportedModes: string[];
+  enabled: boolean;
+  isDefault: boolean;
+}
+
+export interface UniversalProviderOption {
+  providerId: IntegrationKeyId;
+  name: string;
+  category: ProviderCategory;
+  categories: ProviderCategory[];
+  envVarName: string;
+  description: string;
+  keyPlaceholder: string;
+}
+
+export type ProviderConnectionTestStatus =
+  | 'Connected Successfully'
+  | 'Authentication Failed'
+  | 'Invalid API Key'
+  | 'Model Not Found'
+  | 'API Request Failed'
+  | 'Chat Response Failed';
+
+export interface ProviderConnectionTestStep {
+  step: 'api_key' | 'auth' | 'api_request' | 'ai_response' | 'chat_format';
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface ProviderConnectionTestResult {
+  ok: boolean;
+  providerId: IntegrationKeyId;
+  providerName: string;
+  status: ProviderConnectionTestStatus;
+  statusCode: number;
+  modelTested?: string;
+  latencyMs: number;
+  responsePreview?: string;
+  error?: string;
+  steps: ProviderConnectionTestStep[];
 }
 
 export interface UploadedFilePayload {
@@ -187,7 +264,7 @@ export interface ChatMessage {
     dataUrl: string;
     prompt: string;
     modelId: string;
-    providerId: LlmProviderId;
+    providerId: IntegrationKeyId;
   };
   sources?: SearchSource[];
   metrics?: MessageMetrics;
@@ -302,4 +379,3 @@ export interface CentralAiAdminConfig extends CentralAiPublicConfig {
   keyHint: string | null;
   gatewayUrl: string;
 }
-
