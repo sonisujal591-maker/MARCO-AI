@@ -19,6 +19,7 @@ import {
   Sun,
   Trash2,
   User,
+  Video,
   X,
 } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
@@ -53,6 +54,7 @@ interface SidebarProps {
   onOpenProjects: () => void;
   onOpenPrompts: () => void;
   onOpenGames: () => void;
+  onOpenVideo: () => void;
   onOpenHero?: () => void;
   onOpenPricing: () => void;
   onOpenSettings: () => void;
@@ -97,6 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenProjects,
   onOpenPrompts,
   onOpenGames,
+  onOpenVideo,
   onOpenHero,
   onOpenPricing,
   onOpenSettings,
@@ -415,6 +418,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <Gamepad2 className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
           <span className="truncate">{strings.games}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            onOpenVideo();
+            onCloseMobile();
+          }}
+          className={`w-full flex items-center gap-2.5 rounded-xl px-2.5 py-1.5 transition-colors cursor-pointer ${
+            activeView === 'video'
+              ? 'bg-[#E8805A]/14 text-[#c85e38] dark:text-[#F4A284] font-medium'
+              : 'text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA]'
+          }`}
+        >
+          <Video className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+          <span className="truncate">AI Video Studio</span>
         </button>
 
         <button

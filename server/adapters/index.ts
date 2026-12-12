@@ -229,6 +229,18 @@ async function verifyOptionalIntegrationKey(id: IntegrationKeyId, apiKey: string
       }
     }
   }
+  if (id === 'fal_ai') {
+    const res = await fetch('https://fal.run/fal-ai/kling-video/v1.5/pro/text-to-video', {
+      method: 'POST',
+      headers: { Authorization: `Key ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'test' }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    // 401/403 means bad key, 422 or 200/400 means key is authenticated
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('Fal.ai API key was rejected.');
+    }
+  }
 }
 
 /**

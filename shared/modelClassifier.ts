@@ -65,6 +65,13 @@ export const INTEGRATIONS: IntegrationDescriptor[] = [
     envVarName: 'GOOGLE_PLACES_API_KEY',
     description: 'Optional local places lookup card inside chat.',
   },
+  {
+    id: 'fal_ai',
+    name: 'Fal.ai Video Studio',
+    category: 'optional',
+    envVarName: 'FAL_API_KEY',
+    description: 'Generative AI video models (Kling, Minimax, Wan, LTX, Veo).',
+  },
 ];
 
 export const LLM_PROVIDER_ORDER: LlmProviderId[] = ['groq', 'openai', 'anthropic', 'gemini'];

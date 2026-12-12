@@ -6,7 +6,8 @@ export type IntegrationKeyId =
   | 'tavily'
   | 'brave'
   | 'openweather'
-  | 'google_places';
+  | 'google_places'
+  | 'fal_ai';
 
 export type ModelCapability = 'chat' | 'vision' | 'reasoning' | 'image-gen' | 'hidden';
 export type ThemeMode = 'dark' | 'light';

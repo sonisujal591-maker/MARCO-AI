@@ -23,3 +23,9 @@ services:
         sync: false
       - key: BRAVE_API_KEY
         sync: false
+      - key: FAL_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: MARCO_ENC_KEY
+        sync: false

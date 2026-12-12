@@ -38,6 +38,7 @@ import {
   runWebSearchStateless,
 } from './server/webSearch';
 import { createWorkspaceRouter } from './server/workspaceRoutes';
+import { createVideoRouter } from './server/videoRoutes';
 import { getProvidersStatus, handleApiChat } from './server/providerService.js';
 
 
@@ -162,6 +163,7 @@ export async function createMarcoApp(options?: {
 
   app.use('/api/auth', createAuthRouter());
   app.use('/api', createWorkspaceRouter());
+  app.use('/api/video', createVideoRouter());
 
   /* --------------------- Protected Provider Discovery ---------------------- */
 

@@ -169,6 +169,19 @@ function runAdditiveMigrations(db: Database.Database): void {
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS video_generations (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      prompt TEXT NOT NULL,
+      negative_prompt TEXT,
+      model_id TEXT NOT NULL,
+      video_url TEXT NOT NULL,
+      image_url TEXT,
+      aspect_ratio TEXT,
+      duration TEXT,
+      created_at TEXT NOT NULL
+    );
   `);
 
   // Safe additive column migrations on existing users table (never drops or resets existing data)

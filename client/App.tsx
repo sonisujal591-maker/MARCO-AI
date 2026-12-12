@@ -58,6 +58,9 @@ import {
 const GamesView = lazy(() =>
   import('./components/GamesView').then((m) => ({ default: m.GamesView }))
 );
+const VideoGenView = lazy(() =>
+  import('./components/VideoGenView').then((m) => ({ default: m.VideoGenView }))
+);
 const SettingsView = lazy(() =>
   import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
@@ -186,6 +189,7 @@ type AppView =
   | 'hero'
   | 'auth'
   | 'chat'
+  | 'video'
   | 'games'
   | 'settings'
   | 'admin'
@@ -218,6 +222,7 @@ export default function App() {
     if (pathname === '/billing/success') return 'billing_success';
     if (pathname === '/pricing') return 'pricing';
     if (pathname === '/games') return 'games';
+    if (pathname === '/video') return 'video';
     if (pathname === '/settings') return 'settings';
     if (pathname === '/admin') return 'admin';
     if (pathname === '/chat') return 'chat';
@@ -281,6 +286,10 @@ export default function App() {
     } else if (nextView === 'games') {
       if (window.location.pathname !== '/games') {
         window.history.replaceState({}, '', '/games');
+      }
+    } else if (nextView === 'video') {
+      if (window.location.pathname !== '/video') {
+        window.history.replaceState({}, '', '/video');
       }
     } else if (nextView === 'auth') {
       if (window.location.pathname !== '/login' && window.location.pathname !== '/signup') {
@@ -838,6 +847,7 @@ export default function App() {
         onOpenProjects={() => setShowProjectsModal(true)}
         onOpenPrompts={() => setShowPromptsModal(true)}
         onOpenGames={() => navigateView('games')}
+        onOpenVideo={() => navigateView('video')}
         onOpenHero={() => navigateView('hero')}
         onOpenPricing={() => {
           pricingReturnViewRef.current = 'chat';
@@ -856,6 +866,13 @@ export default function App() {
           <GamesView
             onOpenMobileMenu={() => setOpenMobileSidebar(true)}
             onBackToChat={() => navigateView('chat')}
+          />
+        </Suspense>
+      ) : view === 'video' ? (
+        <Suspense fallback={<LazyFallback />}>
+          <VideoGenView
+            onOpenMobileMenu={() => setOpenMobileSidebar(true)}
+            onOpenSettings={() => navigateView('settings')}
           />
         </Suspense>
       ) : view === 'admin' && currentUser?.role === 'admin' ? (
