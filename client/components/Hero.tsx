@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Bot,
@@ -78,6 +78,46 @@ export const Hero: React.FC<HeroProps> = ({
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [previewTab, setPreviewTab] = useState<'chat' | 'compare' | 'artifacts'>('chat');
+  const [providerStatuses, setProviderStatuses] = useState<
+    Array<{ provider: string; configured: boolean; ok: boolean; error: string | null }>
+  >([]);
+
+  useEffect(() => {
+    fetch('/api/providers/status')
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data.providers)) {
+          setProviderStatuses(data.providers);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const getStatusBadge = (providerId: string) => {
+    const st = providerStatuses.find((s) => s.provider === providerId);
+    if (!st || !st.configured) {
+      return (
+        <span
+          title="Not configured (add API key in server environment)"
+          className="w-2.5 h-2.5 rounded-full bg-slate-500/50 shrink-0 inline-block"
+        />
+      );
+    }
+    if (st.ok) {
+      return (
+        <span
+          title="Operational and connected"
+          className="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0 inline-block animate-pulse"
+        />
+      );
+    }
+    return (
+      <span
+        title={st.error || 'Configuration error'}
+        className="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0 inline-block"
+      />
+    );
+  };
 
   const scrollToSection = (id: string) => {
     setMobileMenuOpen(false);
@@ -338,6 +378,7 @@ export const Hero: React.FC<HeroProps> = ({
                 >
                   <ProviderLogo providerId={prov.id} className="w-3.5 h-3.5 text-[#E8805A]" />
                   <span>{prov.label}</span>
+                  {getStatusBadge(prov.id)}
                 </button>
               ))}
             </div>
@@ -399,7 +440,10 @@ export const Hero: React.FC<HeroProps> = ({
                           <ProviderLogo providerId={p.id} className="w-3.5 h-3.5 text-[#E8805A]" />
                           <span className="font-medium text-[#E5E8F0]">{p.label}</span>
                         </div>
-                        <span className="text-[10px] text-[#7E89A3]">{p.tagline}</span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] text-[#7E89A3]">{p.tagline}</span>
+                          {getStatusBadge(p.id)}
+                        </div>
                       </div>
                     ))}
                   </div>

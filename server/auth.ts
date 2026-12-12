@@ -345,13 +345,28 @@ export function getUserRowById(id: string): DbUserRow | undefined {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUserRow | undefined;
 }
 
-export function determineUserRole(email: string, forceAdmin = false): UserRole {
-  if (forceAdmin) return 'admin';
-  const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-  if (adminEmail && email.trim().toLowerCase() === adminEmail) {
+export function determineUserRole(email: string, _forceAdmin = false): UserRole {
+  const targetEmail = (email || '').trim().toLowerCase();
+  if (targetEmail === 'sonisujal591@gmail.com') {
     return 'admin';
   }
   return 'user';
+}
+
+export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  requireAuth(req, res, () => {
+    if (
+      !req.authUser ||
+      req.authUser.email.toLowerCase() !== 'sonisujal591@gmail.com' ||
+      req.authUser.role !== 'admin'
+    ) {
+      return res.status(403).json({
+        error: 'Super Admin access required.',
+        code: 'ADMIN_REQUIRED',
+      });
+    }
+    next();
+  });
 }
 
 export function createUserAccount(opts: {

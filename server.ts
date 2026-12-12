@@ -38,6 +38,8 @@ import {
   runWebSearchStateless,
 } from './server/webSearch';
 import { createWorkspaceRouter } from './server/workspaceRoutes';
+import { getProvidersStatus, handleApiChat } from './server/providerService.js';
+
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -143,6 +145,15 @@ export async function createMarcoApp(options?: {
     res.json({ ok: true });
   });
 
+  app.get('/api/providers/status', async (_req: Request, res: Response) => {
+    try {
+      const providers = await getProvidersStatus();
+      return res.json({ providers });
+    } catch {
+      return res.status(500).json({ error: 'Could not fetch provider statuses.' });
+    }
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, centralAiConfigured: resolveCentralGateway().configured });
   });
@@ -230,170 +241,8 @@ export async function createMarcoApp(options?: {
 
   /* ------------------------ Protected SSE Chat Proxy ----------------------- */
 
-  app.post('/api/chat', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
-    const start = Date.now();
-    const authUser = req.authUser!;
-    const billingStatus = getUserBillingStatus(authUser.id);
-    if (billingStatus.usageToday >= billingStatus.dailyLimit) {
-      return res.status(429).json({
-        error: `Daily message limit (${billingStatus.dailyLimit}) reached for your ${billingStatus.plan.toUpperCase()} plan. Upgrade to Pro for higher limits.`,
-        code: 'DAILY_LIMIT_REACHED',
-      });
-    }
-
-    const parsed = chatRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
-      logInfo('proxy_chat', {
-        statusCode: 400,
-        provider: 'unknown',
-        latencyMs: Date.now() - start,
-        errorType: 'VALIDATION_ERROR',
-      });
-      return res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Invalid chat request.',
-        code: 'VALIDATION_ERROR',
-      });
-    }
-
-    const {
-      providerId,
-      modelId,
-      messages,
-      temperature,
-      maxTokens,
-      topP,
-      systemPrompt,
-      useWebSearch,
-      byokKey,
-      searchKey,
-      searchProvider,
-    } = parsed.data;
-
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders?.();
-
-    const sendEvent = (event: string, data: unknown) => {
-      if (!res.writableEnded) {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      }
-    };
-
-    const controller = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) controller.abort();
-    });
-
-    let effectiveSystemPrompt = withMarcoCreatorIdentity(systemPrompt);
-    let searchSources: SearchSource[] = [];
-    let finalStatusCode = 200;
-    let errorType: string | undefined;
-    let terminated = false;
-
-    try {
-      if (useWebSearch) {
-        const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
-        if (lastUserMsg) {
-          const searchResult = await runWebSearchStateless({
-            query: lastUserMsg.content,
-            searchKey,
-            searchProvider,
-          });
-          if (searchResult.sources.length > 0) {
-            searchSources = searchResult.sources;
-            sendEvent('sources', { sources: searchSources, provider: searchResult.provider });
-            const citationBlock = searchSources
-              .map((s, idx) => `[${idx + 1}] ${s.title} (${s.url}) — ${s.snippet}`)
-              .join('\n');
-            effectiveSystemPrompt = `${effectiveSystemPrompt}\n\nWeb Search Grounding Notes:\n${citationBlock}\n\nSynthesize and paraphrase the sources clearly in your own words; never dump long copied blocks verbatim, and cite sources inline with [1], [2], etc.`;
-          }
-        }
-      }
-
-      let promptTokens: number | undefined;
-      let completionTokens: number | undefined;
-      let usedNonStreamingFallback = false;
-
-      // Direct SSE passthrough: write every streamed token immediately without buffering
-      for await (const ev of streamStatelessProviderChat({
-        providerId,
-        modelId,
-        messages,
-        byokKey,
-        streamOptions: {
-          systemPrompt: effectiveSystemPrompt || undefined,
-          temperature,
-          maxTokens,
-          topP,
-          signal: controller.signal,
-        },
-      })) {
-        if (controller.signal.aborted) break;
-        if (ev.type === 'token') {
-          sendEvent('token', { text: ev.text });
-        } else if (ev.type === 'reasoning') {
-          if (ev.text) sendEvent('reasoning', { text: ev.text });
-        } else if (ev.type === 'done') {
-          promptTokens = ev.promptTokens;
-          completionTokens = ev.completionTokens;
-          usedNonStreamingFallback = ev.usedNonStreamingFallback;
-        }
-      }
-
-      incrementUserDailyUsage(authUser.id);
-      sendEvent('done', {
-        usage: { promptTokens, completionTokens },
-        model: modelId,
-        ms: Date.now() - start,
-        providerId,
-        usedNonStreamingFallback,
-        sources: searchSources,
-      });
-      terminated = true;
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        if (err instanceof ProviderFriendlyError) {
-          finalStatusCode = err.statusCode;
-          errorType = err.code;
-          sendEvent('error', {
-            message: err.message,
-            code: err.code,
-            providerId: err.providerId,
-            modelHidden: Boolean(err.runtimeHideReason),
-          });
-        } else {
-          finalStatusCode = 502;
-          errorType = 'CHAT_ERROR';
-          sendEvent('error', {
-            message: 'Could not reach the provider. Retry in a moment.',
-            code: 'CHAT_ERROR',
-          });
-        }
-        terminated = true;
-      } else {
-        errorType = 'CLIENT_ABORTED';
-      }
-    } finally {
-      if (!terminated && !res.writableEnded && !controller.signal.aborted) {
-        finalStatusCode = 502;
-        errorType = 'STREAM_INCOMPLETE';
-        sendEvent('error', {
-          message: 'Could not reach the provider. Retry in a moment.',
-          code: 'STREAM_INCOMPLETE',
-        });
-      }
-      logInfo('proxy_chat', {
-        statusCode: finalStatusCode,
-        provider: providerId,
-        latencyMs: Date.now() - start,
-        ...(errorType ? { errorType } : {}),
-      });
-      if (!res.writableEnded) {
-        res.end();
-      }
-    }
+  app.post('/api/chat', async (req: Request, res: Response) => {
+    await handleApiChat(req.body, res);
   });
 
   /* ------------------------ Protected Image & Utilities -------------------- */
