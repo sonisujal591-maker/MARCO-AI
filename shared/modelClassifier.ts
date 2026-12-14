@@ -166,12 +166,12 @@ const HIDDEN_MODEL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /realtime/i, reason: 'Realtime audio websocket model' },
   { pattern: /(\baudio\b|-audio|audio-preview)/i, reason: 'Audio-only model' },
   {
-    pattern: /(rerank|aqa|babbage|davinci|robotics|computer-use|sora|veo)/i,
+    pattern: /(rerank|aqa|babbage|davinci|robotics|computer-use|sora|veo|deep-research)/i,
     reason: 'Non-chat specialized model',
   },
 ];
 
-const IMAGE_GEN_PATTERN = /(dall-e|gpt-image|imagen|-image($|-)|flash-image|flash-lite-image|flux|stable-image|sd3)/i;
+const IMAGE_GEN_PATTERN = /(dall-e|gpt-image|imagen|-image($|-)|flash-image|flash-lite-image|nano-banana|flux|stable-image|sd3)/i;
 
 const REASONING_PATTERN =
   /(^o[134](-|$)|gpt-5|deepseek-r1|r1-distill|qwq|qwen3|thinking|reasoner|claude-3-7|claude-sonnet-4|claude-opus-4|gemini-2\.5-pro|gemini-2\.5-flash-thinking)/i;
@@ -218,6 +218,7 @@ export function classifyModel(
     supportedGenerationMethods?: string[];
     runtimeHiddenReason?: string;
     contextWindow?: number;
+    outputTokenLimit?: number;
   }
 ): ClassifiedModel {
   const id = rawModelId.replace(/^models\//, '').trim();
@@ -235,6 +236,7 @@ export function classifyModel(
       supportsReasoning: false,
       hiddenReason: meta.runtimeHiddenReason,
       contextWindow: meta?.contextWindow,
+      outputTokenLimit: meta?.outputTokenLimit,
       ...pricing,
     };
   }
@@ -251,6 +253,7 @@ export function classifyModel(
         supportsReasoning: false,
         hiddenReason: rule.reason,
         contextWindow: meta?.contextWindow,
+        outputTokenLimit: meta?.outputTokenLimit,
         ...pricing,
       };
     }
@@ -266,6 +269,7 @@ export function classifyModel(
       supportsVision: false,
       supportsReasoning: false,
       contextWindow: meta?.contextWindow,
+      outputTokenLimit: meta?.outputTokenLimit,
       ...pricing,
     };
   }
@@ -286,6 +290,7 @@ export function classifyModel(
       supportsReasoning: false,
       hiddenReason: 'Does not support generateContent',
       contextWindow: meta?.contextWindow,
+      outputTokenLimit: meta?.outputTokenLimit,
       ...pricing,
     };
   }
@@ -302,6 +307,7 @@ export function classifyModel(
       supportsReasoning: false,
       hiddenReason: 'Non-chat OpenAI model',
       contextWindow: meta?.contextWindow,
+      outputTokenLimit: meta?.outputTokenLimit,
       ...pricing,
     };
   }
@@ -319,6 +325,7 @@ export function classifyModel(
     supportsVision,
     supportsReasoning,
     contextWindow: meta?.contextWindow ?? (providerId === 'gemini' ? 1000000 : 128000),
+    outputTokenLimit: meta?.outputTokenLimit,
     ...pricing,
   };
 }

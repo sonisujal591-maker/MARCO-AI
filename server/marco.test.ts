@@ -2059,5 +2059,777 @@ test('end-to-end /api/providers/test verifies real pipeline, classifies errors, 
   }
 });
 
+test('HTTP 429 classification, Retry-After controlled retry, SSE events, connected status preservation, and full >24 model list', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-429-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+  process.env.MARCO_ENC_KEY = Buffer.alloc(32, 9).toString('base64');
+  process.env.MARCO_RETRY_BASE_MS = '20';
+
+  let openaiChatCalls = 0;
+  let geminiGenCalls = 0;
+
+  // Build 28 accessible Gemini models to ensure discovery/catalog does not truncate at 24
+  const geminiModels = Array.from({ length: 28 }, (_, idx) => ({
+    name: idx === 0 ? 'models/gemini-2.5-flash' : `models/gemini-custom-${idx + 1}`,
+    displayName: idx === 0 ? 'Gemini 2.5 Flash' : `Gemini Custom ${idx + 1}`,
+    supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+  }));
+
+  const mockServer = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (url === '/openai/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'gpt-4o-mini' },
+            { id: 'gpt-4o' },
+            { id: 'gpt-4.1-mini' },
+          ],
+        })
+      );
+      return;
+    }
+
+    if (url === '/openai/chat/completions') {
+      openaiChatCalls += 1;
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        const body = JSON.parse(raw || '{}') as { model?: string; stream?: boolean };
+        const model = body.model || '';
+        if (model === 'gpt-4o-mini' && openaiChatCalls === 1) {
+          // Transient 429 with Retry-After: 1
+          res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'Retry-After': '1',
+          });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: 'Rate limit reached for requests per min (RPM).',
+                type: 'rate_limit_error',
+                code: 'rate_limit_exceeded',
+              },
+            })
+          );
+          return;
+        }
+        if (model === 'gpt-4o-mini') {
+          if (body.stream) {
+            res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+            res.write('data: {"choices":[{"delta":{"content":"Recovered after retry!"}}]}\n\n');
+            res.end('data: [DONE]\n\n');
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { content: 'Recovered after retry!' } }],
+              })
+            );
+          }
+          return;
+        }
+        if (model === 'gpt-4o') {
+          // Non-retryable quota exhausted
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: 'You exceeded your current quota, please check your plan and billing details.',
+                type: 'insufficient_quota',
+                code: 'insufficient_quota',
+              },
+            })
+          );
+          return;
+        }
+        if (model === 'gpt-4.1-mini') {
+          // Large Retry-After should NOT sleep 60s or retry blindly
+          res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'Retry-After': '60',
+          });
+          res.end(
+            JSON.stringify({
+              error: {
+                message: 'Rate limit reached, retry after 60s.',
+                type: 'rate_limit_error',
+                code: 'rate_limit_exceeded',
+              },
+            })
+          );
+          return;
+        }
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'Too many requests per minute',
+              type: 'rate_limit_error',
+              code: 'rate_limit_exceeded',
+            },
+          })
+        );
+      });
+      return;
+    }
+
+    if (url.startsWith('/gemini/models?')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ models: geminiModels }));
+      return;
+    }
+
+    if (url.includes('/gemini/models/gemini-2.5-flash:')) {
+      geminiGenCalls += 1;
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: 429,
+            status: 'RESOURCE_EXHAUSTED',
+            message: 'Quota exceeded for quota metric, limit: 0, model: gemini-2.5-flash',
+            details: [
+              {
+                '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+                violations: [
+                  {
+                    quotaMetric: 'generativelanguage.googleapis.com/generate_content_free_tier_requests',
+                    quotaValue: '0',
+                  },
+                ],
+              },
+            ],
+          },
+        })
+      );
+      return;
+    }
+
+    if (url.includes('/gemini/models/gemini-custom-')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'Custom Gemini 2 OK' }] } }],
+        })
+      );
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'Not found' } }));
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = mockServer.address() as { port: number };
+  process.env.OPENAI_API_BASE = `http://127.0.0.1:${port}/openai`;
+  process.env.GEMINI_API_BASE = `http://127.0.0.1:${port}/gemini`;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    // 0. Health check reports DB OK
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as { ok: boolean; db: string };
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.db, 'ok');
+
+    // Bootstrap admin & sign in
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Sujal',
+        email: 'sujal@marco.test',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const cookie = extractCookieValue(bootRes, 'marco_session')!;
+    assert.ok(cookie);
+
+    // 1. Connect OpenAI (gpt-4o-mini, gpt-4o, gpt-4.1-mini)
+    const connOpenAi = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', apiKey: 'sk-test-openai-429' }),
+    });
+    assert.equal(connOpenAi.status, 200);
+
+    // 2. Connect Gemini with 28 models and verify all 28 are stored (not capped at 24)
+    const connGemini = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ providerId: 'gemini', apiKey: 'AIzaTest429Key1234567890' }),
+    });
+    assert.equal(connGemini.status, 200);
+    const connGeminiJson = (await connGemini.json()) as {
+      models: Array<{ rawModelId: string }>;
+    };
+    assert.ok(connGeminiJson.models.length >= 28);
+
+    // 3. /api/chat/stream on gpt-4o-mini hits 429 (Retry-After: 1), emits SSE retry event, then succeeds
+    openaiChatCalls = 0;
+    const chatRetryRes = await fetch(`${baseUrl}/api/chat/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Say hello' }],
+        temperature: 0.7,
+        maxTokens: 64,
+        topP: 1,
+      }),
+    });
+    assert.equal(chatRetryRes.status, 200);
+    const sseBody = await chatRetryRes.text();
+    assert.match(sseBody, /event:\s*retry/);
+    assert.match(sseBody, /Recovered after retry!/);
+    assert.equal(openaiChatCalls, 2);
+
+    // 3b. /api/chat/completions returns JSON completion cleanly
+    const jsonCompletionRes = await fetch(`${baseUrl}/api/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Hello JSON' }],
+        temperature: 0.7,
+        maxTokens: 64,
+        topP: 1,
+      }),
+    });
+    assert.equal(jsonCompletionRes.status, 200);
+    const jsonCompletion = (await jsonCompletionRes.json()) as { ok: boolean; content: string };
+    assert.equal(jsonCompletion.ok, true);
+    assert.match(jsonCompletion.content, /Recovered after retry!/);
+
+    // 4. Non-retryable quota_exhausted on gpt-4o stops with 0 retries & preserves connected status
+    openaiChatCalls = 0;
+    const quotaTestRes = await fetch(`${baseUrl}/api/providers/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', modelId: 'gpt-4o' }),
+    });
+    assert.equal(quotaTestRes.status, 429);
+    const quotaJson = (await quotaTestRes.json()) as {
+      ok: boolean;
+      status: string;
+      rateLimitCause: string;
+      retryAttempts: number;
+      providerMessage: string;
+      accessibleModels: unknown[];
+    };
+    assert.equal(quotaJson.ok, false);
+    assert.equal(quotaJson.status, 'Quota Exhausted');
+    assert.equal(quotaJson.rateLimitCause, 'quota_exhausted');
+    assert.equal(quotaJson.retryAttempts ?? 0, 0);
+    assert.match(quotaJson.providerMessage, /exceeded your current quota/i);
+    assert.equal(openaiChatCalls, 1);
+
+    // 5. Large Retry-After: 60 aborts immediately (0 retries) instead of waiting 60s
+    openaiChatCalls = 0;
+    const largeRetryAfterChat = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openai',
+        modelId: 'gpt-4.1-mini',
+        messages: [{ role: 'user', content: 'Test Retry-After 60' }],
+        temperature: 0.7,
+        maxTokens: 64,
+        topP: 1,
+      }),
+    });
+    assert.equal(largeRetryAfterChat.status, 200);
+    const largeSse = await largeRetryAfterChat.text();
+    assert.match(largeSse, /event:\s*error/);
+    assert.match(largeSse, /"rateLimitCause":"rate_limit"/);
+    assert.match(largeSse, /"retryAfterSeconds":60/);
+    assert.equal(openaiChatCalls, 1);
+
+    // 6. Gemini limit: 0 free-tier restriction classifies as provider_restriction with 0 retries,
+    // returns all 28 accessibleModels, keeps gemini status = 'connected', and lets user manually test gemini-custom-2
+    geminiGenCalls = 0;
+    const geminiTestRes = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ providerId: 'gemini', modelId: 'gemini-2.5-flash' }),
+    });
+    assert.equal(geminiTestRes.status, 429);
+    const geminiTestJson = (await geminiTestRes.json()) as {
+      ok: boolean;
+      status: string;
+      rateLimitCause: string;
+      retryAttempts: number;
+      accessibleModels: Array<{ rawModelId: string }>;
+    };
+    assert.equal(geminiTestJson.ok, false);
+    assert.equal(geminiTestJson.status, 'Provider Restricted');
+    assert.equal(geminiTestJson.rateLimitCause, 'provider_restriction');
+    assert.equal(geminiTestJson.retryAttempts ?? 0, 0);
+    assert.equal(geminiTestJson.accessibleModels.length, 28);
+    assert.equal(geminiGenCalls, 1);
+
+    // Verify provider stays 'connected' in /api/providers after 429 quota/restriction
+    const provListRes = await fetch(`${baseUrl}/api/providers`, { headers: { Cookie: cookie } });
+    const provListJson = (await provListRes.json()) as {
+      connectedProviders: Array<{ providerId: string; status: string }>;
+    };
+    const openaiRow = provListJson.connectedProviders.find((p) => p.providerId === 'openai');
+    const geminiRow = provListJson.connectedProviders.find((p) => p.providerId === 'gemini');
+    assert.equal(openaiRow?.status, 'connected');
+    assert.equal(geminiRow?.status, 'connected');
+
+    // User manually selects another accessible model (gemini-custom-2) and tests it -> succeeds
+    const manualModelTest = await fetch(`${baseUrl}/api/providers/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ providerId: 'gemini', modelId: 'gemini-custom-2' }),
+    });
+    assert.equal(manualModelTest.status, 200);
+    const manualModelJson = (await manualModelTest.json()) as {
+      ok: boolean;
+      status: string;
+      responsePreview: string;
+    };
+    assert.equal(manualModelJson.ok, true);
+    assert.equal(manualModelJson.status, 'Connected Successfully');
+    assert.match(manualModelJson.responsePreview, /Custom Gemini 2 OK/);
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.MARCO_ENC_KEY;
+    delete process.env.MARCO_RETRY_BASE_MS;
+    delete process.env.OPENAI_API_BASE;
+    delete process.env.GEMINI_API_BASE;
+    apiServer.close();
+    mockServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Google Gemini HTTP 400 complete fix: dynamic pagination & live probing, Gemma/outputTokenLimit compatibility, error status codes, and OpenRouter isolation', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-gemini-400-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+  process.env.MARCO_ENC_KEY = Buffer.alloc(32, 11).toString('base64');
+  process.env.MARCO_RETRY_BASE_MS = '20';
+
+  const capturedRequests: Array<{
+    url: string;
+    apiKeyHeader?: string | string[];
+    authHeader?: string | string[];
+    body?: Record<string, unknown>;
+  }> = [];
+
+  const mockServer = http.createServer((req, res) => {
+    const url = req.url || '';
+    let raw = '';
+    req.on('data', (c) => (raw += c));
+    req.on('end', () => {
+      const parsedBody = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+      capturedRequests.push({
+        url,
+        apiKeyHeader: req.headers['x-goog-api-key'],
+        authHeader: req.headers.authorization,
+        body: parsedBody,
+      });
+
+      const key = String(req.headers['x-goog-api-key'] || '');
+
+      if (url.startsWith('/gemini/models?')) {
+        if (key === 'AIzaInvalidKey123456') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: 'INVALID_ARGUMENT',
+                message: 'API key not valid. Please pass a valid API key.',
+                details: [{ reason: 'API_KEY_INVALID' }],
+              },
+            })
+          );
+          return;
+        }
+        if (key === 'AIzaRestrictedKey12345') {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 403,
+                status: 'PERMISSION_DENIED',
+                message: 'Requests to this API generativelanguage.googleapis.com are blocked.',
+                details: [{ reason: 'API_KEY_SERVICE_BLOCKED' }],
+              },
+            })
+          );
+          return;
+        }
+
+        if (url.includes('pageToken=page2')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              models: [
+                {
+                  name: 'models/gemma-3-27b-it',
+                  displayName: 'Gemma 3 27B IT',
+                  supportedGenerationMethods: ['generateContent'],
+                  inputTokenLimit: 131072,
+                  outputTokenLimit: 4096,
+                },
+                {
+                  name: 'models/gemini-deprecated-exp',
+                  displayName: 'Deprecated Exp',
+                  supportedGenerationMethods: ['generateContent'],
+                },
+                {
+                  name: 'models/nano-banana-pro-preview',
+                  displayName: 'Nano Banana Pro',
+                  supportedGenerationMethods: ['generateContent'],
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-flash',
+                displayName: 'Gemini 2.5 Flash',
+                supportedGenerationMethods: ['generateContent'],
+                inputTokenLimit: 1048576,
+                outputTokenLimit: 8192,
+              },
+              {
+                name: 'models/embedding-001',
+                displayName: 'Embedding 001',
+                supportedGenerationMethods: ['embedContent'],
+              },
+              {
+                name: 'models/gemini-broken-probe',
+                displayName: 'Broken Probe Model',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+            nextPageToken: 'page2',
+          })
+        );
+        return;
+      }
+
+      if (url.includes('/gemini/models/gemini-broken-probe:generateContent')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 400,
+              status: 'FAILED_PRECONDITION',
+              message: 'Model gemini-broken-probe is not supported for generateContent.',
+            },
+          })
+        );
+        return;
+      }
+
+      if (url.includes('/gemini/models/gemini-deprecated-exp:generateContent')) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 404,
+              status: 'NOT_FOUND',
+              message: 'models/gemini-deprecated-exp is not found for API version v1beta.',
+            },
+          })
+        );
+        return;
+      }
+
+      if (url.includes('/gemini/models/gemini-2.5-flash:streamGenerateContent')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(
+          `data: ${JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Hello from Gemini 2.5 Flash!' }] } }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 6 },
+          })}\n\n`
+        );
+        res.end();
+        return;
+      }
+
+      if (url.includes('/gemini/models/gemini-2.5-flash:generateContent')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Probe OK' }] } }],
+          })
+        );
+        return;
+      }
+
+      if (url.includes('/gemini/models/gemma-3-27b-it:')) {
+        if (parsedBody?.systemInstruction) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: {
+                code: 400,
+                status: 'INVALID_ARGUMENT',
+                message: 'Developer instruction is not enabled for models/gemma-3-27b-it.',
+              },
+            })
+          );
+          return;
+        }
+        if (url.includes(':streamGenerateContent')) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(
+            `data: ${JSON.stringify({
+              candidates: [{ content: { parts: [{ text: 'Hello from Gemma 3!' }] } }],
+            })}\n\n`
+          );
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'Gemma probe OK' }] } }],
+          })
+        );
+        return;
+      }
+
+      if (url.includes('/gemini/models/gemini-nonexistent-99:')) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 404,
+              status: 'NOT_FOUND',
+              message: 'models/gemini-nonexistent-99 is not found.',
+            },
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Unknown endpoint' } }));
+    });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = mockServer.address() as { port: number };
+  process.env.GEMINI_API_BASE = `http://127.0.0.1:${port}/gemini`;
+  process.env.OPENROUTER_API_BASE = `http://127.0.0.1:${port}/openrouter`;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Sujal',
+        email: 'sujal@marco.test',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const cookie = extractCookieValue(bootRes, 'marco_session')!;
+
+    // 1. Invalid Gemini API key -> HTTP 401 PROVIDER_AUTH_FAILED
+    const badKeyRes = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'gemini', apiKey: 'AIzaInvalidKey123456' }),
+    });
+    assert.equal(badKeyRes.status, 401);
+    const badKeyJson = (await badKeyRes.json()) as { code: string; error: string };
+    assert.equal(badKeyJson.code, 'PROVIDER_AUTH_FAILED');
+
+    // 2. Restricted Gemini API key -> HTTP 403 API_KEY_RESTRICTED
+    const restrictedRes = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'gemini', apiKey: 'AIzaRestrictedKey12345' }),
+    });
+    assert.equal(restrictedRes.status, 403);
+    const restrictedJson = (await restrictedRes.json()) as { code: string };
+    assert.equal(restrictedJson.code, 'API_KEY_RESTRICTED');
+
+    // 3. Valid Gemini key -> pagination + live generateContent probes exclude broken/404/embedding/image models from chat
+    const connectRes = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({ providerId: 'gemini', apiKey: 'AIzaValidLiveKey123456' }),
+    });
+    assert.equal(connectRes.status, 200);
+    const connectJson = (await connectRes.json()) as {
+      models: Array<{ rawModelId: string; category: string; isDefault: boolean }>;
+    };
+    const chatIds = connectJson.models.filter((m) => m.category === 'chat').map((m) => m.rawModelId);
+    assert.deepEqual(chatIds.sort(), ['gemini-2.5-flash', 'gemma-3-27b-it']);
+    assert.equal(
+      connectJson.models.find((m) => m.isDefault && m.category === 'chat')?.rawModelId,
+      'gemini-2.5-flash'
+    );
+
+    // Ensure Gemini API key was never sent to OpenRouter
+    assert.equal(
+      capturedRequests.some((r) => r.url.includes('/openrouter/')),
+      false
+    );
+
+    // 4. Send "Hello" to Gemini 2.5 Flash (with maxTokens 32768 -> clamped to model outputTokenLimit 8192)
+    capturedRequests.length = 0;
+    const helloSseRes = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'gemini',
+        modelId: 'gemini-2.5-flash',
+        messages: [{ role: 'user', content: 'Hello' }],
+        temperature: 0.7,
+        maxTokens: 32768,
+        topP: 1,
+      }),
+    });
+    assert.equal(helloSseRes.status, 200);
+    const helloSseText = await helloSseRes.text();
+    assert.match(helloSseText, /Hello from Gemini 2\.5 Flash!/);
+
+    const flashReq = capturedRequests.find((r) =>
+      r.url.includes('/gemini/models/gemini-2.5-flash:streamGenerateContent')
+    );
+    assert.ok(flashReq);
+    assert.equal(flashReq?.apiKeyHeader, 'AIzaValidLiveKey123456');
+    const genCfg = flashReq?.body?.generationConfig as { maxOutputTokens?: number };
+    assert.equal(genCfg?.maxOutputTokens, 8192);
+
+    // 5. Gemma 3 27B IT receives system prompt folded into user content (no systemInstruction HTTP 400!)
+    const gemmaRes = await fetch(`${baseUrl}/api/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'gemini',
+        modelId: 'gemma-3-27b-it',
+        messages: [{ role: 'user', content: 'Hello' }],
+        systemPrompt: 'Be concise.',
+        temperature: 0.7,
+        maxTokens: 1024,
+        topP: 1,
+      }),
+    });
+    assert.equal(gemmaRes.status, 200);
+    const gemmaJson = (await gemmaRes.json()) as { content: string };
+    assert.match(gemmaJson.content, /Hello from Gemma 3!/);
+
+    // 6. Cross-provider guard rejects OpenRouter slash ID sent to direct Gemini with HTTP 400 INVALID_MODEL_ID
+    const crossRes = await fetch(`${baseUrl}/api/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'gemini',
+        modelId: 'google/gemini-2.5-flash',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    });
+    assert.equal(crossRes.status, 400);
+    const crossJson = (await crossRes.json()) as { code: string };
+    assert.equal(crossJson.code, 'INVALID_MODEL_ID');
+
+    // 7. Invalid/nonexistent Gemini model returns HTTP 404 MODEL_NOT_FOUND in SSE error payload (statusCode: 404)
+    const missingModelSse = await fetch(`${baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai', Cookie: cookie },
+      body: JSON.stringify({
+        providerId: 'gemini',
+        modelId: 'gemini-nonexistent-99',
+        messages: [{ role: 'user', content: 'Hello' }],
+      }),
+    });
+    assert.equal(missingModelSse.status, 200);
+    const missingBody = await missingModelSse.text();
+    assert.match(missingBody, /"statusCode":404/);
+    assert.match(missingBody, /"code":"MODEL_NOT_FOUND"/);
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.MARCO_ENC_KEY;
+    delete process.env.MARCO_RETRY_BASE_MS;
+    delete process.env.GEMINI_API_BASE;
+    delete process.env.OPENROUTER_API_BASE;
+    apiServer.close();
+    mockServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+
 
 

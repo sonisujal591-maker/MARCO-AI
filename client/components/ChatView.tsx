@@ -169,7 +169,19 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [hasFirstToken, setHasFirstToken] = useState(false);
   const [thinkingElapsedMs, setThinkingElapsedMs] = useState(0);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [modalError, setModalError] = useState<{ title: string; message: string } | null>(null);
+  const [modalError, setModalError] = useState<{
+    title: string;
+    message: string;
+    providerMessage?: string;
+    meta?: string;
+  } | null>(null);
+  const [retryingNotice, setRetryingNotice] = useState<{
+    attempt: number;
+    maxRetries: number;
+    waitMs: number;
+    retryAfterSeconds?: number;
+    message: string;
+  } | null>(null);
   const [modelSwitchNotice, setModelSwitchNotice] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState(false);
   const [compareTarget, setCompareTarget] = useState<{
@@ -295,28 +307,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [centralAi, isCentralReady, providers, conversation.providerId, conversation.modelId]);
 
-  // Auto-switch away from non-chat-capable models within the same connected provider only
-  useEffect(() => {
-    const selectedProv = providers.find((p) => p.id === conversation.providerId);
-    if (!selectedProv?.connected || !conversation.modelId) return;
-    const chatModels = selectedProv.models.filter(isChatCapableModel);
-    if (chatModels.some((m) => m.id === conversation.modelId)) return;
-
-    const isNonChatModel =
-      selectedProv.models.some((m) => m.id === conversation.modelId && !isChatCapableModel(m)) ||
-      selectedProv.hiddenModels.some((m) => m.id === conversation.modelId) ||
-      !isChatCapableModel(classifyModel(conversation.providerId, conversation.modelId));
-
-    if (!isNonChatModel) return;
-
-    const fallback = chatModels[0];
-    if (fallback && fallback.id !== conversation.modelId) {
-      onModelChange(fallback.providerId, fallback.id);
-      setModelSwitchNotice(
-        `Switched to ${fallback.label} — "${conversation.modelId}" is not a chat-capable model.`
-      );
-    }
-  }, [providers, conversation.providerId, conversation.modelId, onModelChange]);
+  // Never auto-switch models without explicit user permission.
 
   // Live "Thinking... (Xs)" elapsed timer until first token
   useEffect(() => {
@@ -479,7 +470,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
       systemPrompt: buildEffectiveSystemPrompt(),
       useWebSearch: webSearchActive && hasSearchKey,
       signal: opts.signal,
+      onRetry: (info) => {
+        setRetryingNotice(info);
+      },
       onReasoning: (chunk) => {
+        setRetryingNotice(null);
         if (!receivedFirst) {
           receivedFirst = true;
           setHasFirstToken(true);
@@ -493,6 +488,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         }));
       },
       onChunk: (chunk) => {
+        setRetryingNotice(null);
         if (!receivedFirst) {
           receivedFirst = true;
           setHasFirstToken(true);
@@ -549,9 +545,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setErrorBanner(null);
     setModalError(null);
 
-    const raiseChatError = (title: string, message: string) => {
-      setErrorBanner(message);
-      setModalError({ title, message });
+    const raiseChatError = (
+      title: string,
+      message: string,
+      extra?: { providerMessage?: string; meta?: string }
+    ) => {
+      setErrorBanner(
+        extra?.providerMessage ? `${message} (${extra.providerMessage})` : message
+      );
+      setModalError({
+        title,
+        message,
+        ...(extra?.providerMessage ? { providerMessage: extra.providerMessage } : {}),
+        ...(extra?.meta ? { meta: extra.meta } : {}),
+      });
     };
 
     // Image generation mode
@@ -655,8 +662,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       return;
     }
 
-    let activeProviderId = conversation.providerId;
-    let activeModelId = conversation.modelId;
+    const activeProviderId = conversation.providerId;
+    const activeModelId = conversation.modelId;
 
     const activeProvObj = providers.find((p) => p.id === activeProviderId);
     const canRouteCentral = isCentralReady && activeProviderId === 'openrouter';
@@ -672,16 +679,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
       findModelMeta(activeProviderId, activeModelId) ||
       classifyModel(activeProviderId, activeModelId);
     if (!isChatCapableModel(currentClassified) && activeProvObj?.connected) {
-      const sameProvChat = activeProvObj.models.filter(isChatCapableModel);
-      const fallback = sameProvChat[0];
-      if (fallback) {
-        activeProviderId = fallback.providerId;
-        activeModelId = fallback.id;
-        onModelChange(fallback.providerId, fallback.id);
-        setModelSwitchNotice(
-          `Switched to ${fallback.label} — "${conversation.modelId}" is not a chat-capable model.`
-        );
-      }
+      raiseChatError(
+        'Non-Chat Model Selected',
+        `Selected model "${activeModelId}" does not support text chat. Please select another chat-capable model from the model dropdown or Settings.`
+      );
+      return;
     }
 
     if (compareMode && (!compareTarget.modelId || !anyConnectedProvider)) {
@@ -813,7 +815,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
           err instanceof Error
             ? err.message
             : 'Something went wrong generating a response. Please retry.';
-        raiseChatError('API Request Failed', errMsg);
+        let title = 'API Request Failed';
+        let meta: string | undefined;
+        let providerMessage: string | undefined;
+        if (err instanceof ApiClientError) {
+          providerMessage = err.providerMessage;
+          if (err.rateLimitCause === 'credits_exhausted') title = 'Credits Exhausted';
+          else if (err.rateLimitCause === 'quota_exhausted') title = 'Quota Exhausted';
+          else if (err.rateLimitCause === 'provider_restriction') title = 'Provider Restricted';
+          else if (err.rateLimitCause === 'rate_limit' || err.status === 429) {
+            title = 'Rate Limit Reached';
+          }
+          const parts: string[] = [];
+          if (err.status) parts.push(`HTTP ${err.status}`);
+          if (typeof err.retryAttempts === 'number' && err.retryAttempts > 0) {
+            parts.push(`Retries attempted: ${err.retryAttempts}`);
+          }
+          if (typeof err.retryAfterSeconds === 'number') {
+            parts.push(`Retry-After: ${err.retryAfterSeconds}s`);
+          }
+          if (parts.length > 0) meta = parts.join(' • ');
+        }
+        raiseChatError(title, errMsg, { providerMessage, meta });
         applyUpdate((c) => ({
           ...c,
           messages: c.messages.filter(
@@ -824,6 +847,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         }));
       }
     } finally {
+      setRetryingNotice(null);
       setIsGenerating(false);
       abortRef.current = null;
       if (currentUser) {
@@ -983,11 +1007,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
 
         {isEmptyStreaming && (
-          <div className="flex items-center gap-2 text-xs text-[#E8805A] py-1 font-mono-code tabular-nums">
-            <span className="w-2 h-2 rounded-full bg-[#E8805A] animate-pulse" />
-            <span>
-              {strings.thinking}... ({(thinkingElapsedMs / 1000).toFixed(1)}s)
-            </span>
+          <div className="space-y-1 py-1">
+            <div className="flex items-center gap-2 text-xs text-[#E8805A] font-mono-code tabular-nums">
+              <span className="w-2 h-2 rounded-full bg-[#E8805A] animate-pulse" />
+              <span>
+                {strings.thinking}... ({(thinkingElapsedMs / 1000).toFixed(1)}s)
+              </span>
+            </div>
+            {retryingNotice && (
+              <div className="text-[11px] text-amber-600 dark:text-amber-300 font-medium">
+                {retryingNotice.message}
+              </div>
+            )}
           </div>
         )}
 
@@ -1920,7 +1951,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           aria-modal="true"
         >
           <div
-            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0D0F16] p-6 shadow-2xl space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-base font-bold text-slate-900 dark:text-[#F5F6FA]">
@@ -1929,6 +1960,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <p className="text-xs text-slate-600 dark:text-[#909BB3] leading-relaxed">
               {modalError.message}
             </p>
+            {modalError.providerMessage && (
+              <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-[#07080C] px-3 py-2 text-[11px] font-mono-code text-slate-700 dark:text-slate-300 break-words">
+                {modalError.providerMessage}
+              </div>
+            )}
+            {modalError.meta && (
+              <div className="text-[11px] font-mono-code text-slate-500 dark:text-[#909BB3]">
+                {modalError.meta}
+              </div>
+            )}
             <div className="flex justify-end gap-2">
               {currentUser && (
                 <button

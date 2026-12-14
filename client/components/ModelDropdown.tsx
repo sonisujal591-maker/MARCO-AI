@@ -321,7 +321,14 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                           <span className="inline-flex items-center justify-center rounded-md bg-slate-200/80 dark:bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:text-slate-300 shrink-0">
                             {slot.providerTag}
                           </span>
-                          <span className="truncate">{customLabel}</span>
+                          <div className="min-w-0 text-left">
+                            <div className="truncate">{customLabel}</div>
+                            {customLabel !== slot.id && (
+                              <div className="truncate font-mono-code text-[10px] opacity-65">
+                                {slot.id}
+                              </div>
+                            )}
+                          </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {renderCapabilityBadge(slot.capability)}
@@ -392,7 +399,14 @@ export const ModelDropdown: React.FC<ModelDropdownProps> = ({
                               : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/[0.05]'
                           }`}
                         >
-                          <span className="truncate">{customName}</span>
+                          <div className="min-w-0 text-left">
+                            <div className="truncate">{customName}</div>
+                            {customName !== model.id && (
+                              <div className="truncate font-mono-code text-[10px] opacity-65">
+                                {model.id}
+                              </div>
+                            )}
+                          </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             {renderCapabilityBadge(model.capability)}
                             {isSelected && <Check className="w-3.5 h-3.5 text-[#E8805A]" />}

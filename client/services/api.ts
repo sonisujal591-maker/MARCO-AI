@@ -19,6 +19,7 @@ import type {
   PromptTemplate,
   ProviderConnectionTestResult,
   ProviderSummary,
+  RateLimitCause,
   SearchSource,
   UniversalProviderOption,
   UploadedFilePayload,
@@ -39,10 +40,23 @@ export class ApiClientError extends Error {
   readonly code?: string;
   readonly providerId?: LlmProviderId;
   readonly modelHidden?: boolean;
+  readonly rateLimitCause?: RateLimitCause;
+  readonly retryAfterSeconds?: number;
+  readonly retryAttempts?: number;
+  readonly providerMessage?: string;
 
   constructor(
     message: string,
-    opts: { status: number; code?: string; providerId?: LlmProviderId; modelHidden?: boolean }
+    opts: {
+      status: number;
+      code?: string;
+      providerId?: LlmProviderId;
+      modelHidden?: boolean;
+      rateLimitCause?: RateLimitCause;
+      retryAfterSeconds?: number;
+      retryAttempts?: number;
+      providerMessage?: string;
+    }
   ) {
     super(message);
     this.name = 'ApiClientError';
@@ -50,6 +64,10 @@ export class ApiClientError extends Error {
     this.code = opts.code;
     this.providerId = opts.providerId;
     this.modelHidden = opts.modelHidden;
+    this.rateLimitCause = opts.rateLimitCause;
+    this.retryAfterSeconds = opts.retryAfterSeconds;
+    this.retryAttempts = opts.retryAttempts;
+    this.providerMessage = opts.providerMessage;
   }
 }
 
@@ -92,6 +110,15 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
         code,
         providerId:
           typeof json.providerId === 'string' ? (json.providerId as LlmProviderId) : undefined,
+        rateLimitCause:
+          typeof json.rateLimitCause === 'string'
+            ? (json.rateLimitCause as RateLimitCause)
+            : undefined,
+        retryAfterSeconds:
+          typeof json.retryAfterSeconds === 'number' ? json.retryAfterSeconds : undefined,
+        retryAttempts: typeof json.retryAttempts === 'number' ? json.retryAttempts : undefined,
+        providerMessage:
+          typeof json.providerMessage === 'string' ? json.providerMessage : undefined,
       }
     );
   }
@@ -647,6 +674,13 @@ export interface StreamChatParams {
   onChunk: (text: string) => void;
   onReasoning?: (text: string) => void;
   onSources?: (sources: SearchSource[]) => void;
+  onRetry?: (info: {
+    attempt: number;
+    maxRetries: number;
+    waitMs: number;
+    retryAfterSeconds?: number;
+    message: string;
+  }) => void;
 }
 
 export interface StreamChatCompletion {
@@ -677,7 +711,7 @@ export async function streamChatCompletion(
   const timeoutTimer = window.setTimeout(() => {
     timedOut = true;
     timeoutController.abort();
-  }, 60_000);
+  }, 75_000);
 
   try {
     let res: Response;
@@ -727,6 +761,10 @@ export async function streamChatCompletion(
         message?: string;
         error?: string;
         code?: string;
+        rateLimitCause?: RateLimitCause;
+        retryAfterSeconds?: number;
+        retryAttempts?: number;
+        providerMessage?: string;
       };
       if (res.status === 401 && errJson.code === 'AUTH_REQUIRED') {
         sessionExpiredHandler?.();
@@ -737,6 +775,10 @@ export async function streamChatCompletion(
           status: res.status,
           code: errJson.code,
           providerId: params.providerId,
+          rateLimitCause: errJson.rateLimitCause,
+          retryAfterSeconds: errJson.retryAfterSeconds,
+          retryAttempts: errJson.retryAttempts,
+          providerMessage: errJson.providerMessage,
         }
       );
     }
@@ -768,6 +810,18 @@ export async function streamChatCompletion(
         } else if (eventName === 'reasoning' && typeof payload.text === 'string') {
           receivedTokens = true;
           params.onReasoning?.(payload.text);
+        } else if (eventName === 'retry') {
+          params.onRetry?.({
+            attempt: typeof payload.attempt === 'number' ? payload.attempt : 1,
+            maxRetries: typeof payload.maxRetries === 'number' ? payload.maxRetries : 2,
+            waitMs: typeof payload.waitMs === 'number' ? payload.waitMs : 1000,
+            retryAfterSeconds:
+              typeof payload.retryAfterSeconds === 'number' ? payload.retryAfterSeconds : undefined,
+            message:
+              typeof payload.message === 'string'
+                ? payload.message
+                : 'Rate limit reached — retrying shortly...',
+          });
         } else if (eventName === 'sources' && Array.isArray(payload.sources)) {
           const sources = payload.sources as SearchSource[];
           completion.sources = sources;
@@ -811,13 +865,30 @@ export async function streamChatCompletion(
               ? payload.error
               : 'Could not reach the provider. Retry in a moment.';
           streamError = new ApiClientError(msg, {
-            status: 400,
+            status:
+              typeof payload.statusCode === 'number'
+                ? payload.statusCode
+                : typeof payload.status === 'number'
+                ? payload.status
+                : 400,
             code: typeof payload.code === 'string' ? payload.code : 'CHAT_ERROR',
             providerId:
               typeof payload.providerId === 'string'
                 ? (payload.providerId as LlmProviderId)
                 : params.providerId,
             modelHidden: Boolean(payload.modelHidden),
+            rateLimitCause:
+              typeof payload.rateLimitCause === 'string'
+                ? (payload.rateLimitCause as RateLimitCause)
+                : undefined,
+            retryAfterSeconds:
+              typeof payload.retryAfterSeconds === 'number'
+                ? payload.retryAfterSeconds
+                : undefined,
+            retryAttempts:
+              typeof payload.retryAttempts === 'number' ? payload.retryAttempts : undefined,
+            providerMessage:
+              typeof payload.providerMessage === 'string' ? payload.providerMessage : undefined,
           });
         }
       } catch {

@@ -557,34 +557,50 @@ export function createWorkspaceRouter(): Router {
         const code = err instanceof ProviderFriendlyError ? err.code : 'VERIFY_FAILED';
         const error =
           err instanceof Error ? err.message : 'Failed to verify and connect provider.';
-        return res.status(statusCode).json({ error, code, providerId });
-      }
-    }
-  );
-
-  router.post(
-    '/providers/test',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const parsed = providerTestSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({
-          error: parsed.error.issues[0]?.message || 'Invalid provider test payload.',
-          code: 'VALIDATION_ERROR',
+        if (err instanceof ProviderFriendlyError && err.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        }
+        return res.status(statusCode).json({
+          error,
+          code,
+          providerId,
+          ...(err instanceof ProviderFriendlyError
+            ? {
+                rateLimitCause: err.rateLimitCause,
+                retryAfterSeconds: err.retryAfterSeconds,
+                providerMessage: err.providerMessage,
+              }
+            : {}),
         });
       }
-
-      const userId = req.authUser!.id;
-      const result = await testProviderEndToEnd(userId, parsed.data);
-      logInfo('provider_e2e_test', {
-        statusCode: result.statusCode,
-        provider: result.providerId,
-        latencyMs: result.latencyMs,
-        status: result.status,
-      });
-      return res.status(result.ok ? 200 : result.statusCode).json(result);
     }
   );
+
+  const handleProviderVerifyOrTest = async (req: AuthenticatedRequest, res: Response) => {
+    const parsed = providerTestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid provider test payload.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const userId = req.authUser!.id;
+    const result = await testProviderEndToEnd(userId, parsed.data);
+    if (!result.ok && result.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
+    }
+    logInfo('provider_e2e_test', {
+      statusCode: result.statusCode,
+      provider: result.providerId,
+      latencyMs: result.latencyMs,
+      status: result.status,
+    });
+    return res.status(result.ok ? 200 : result.statusCode).json(result);
+  };
+
+  router.post('/providers/test', requireAuth, handleProviderVerifyOrTest);
+  router.post('/providers/verify', requireAuth, handleProviderVerifyOrTest);
 
   router.post(
     '/providers/:providerId/reverify',
@@ -755,7 +771,21 @@ export function createWorkspaceRouter(): Router {
         const code = err instanceof ProviderFriendlyError ? err.code : 'VERIFY_FAILED';
         const error =
           err instanceof Error ? err.message : 'Failed to verify and connect provider.';
-        return res.status(statusCode).json({ error, code, providerId });
+        if (err instanceof ProviderFriendlyError && err.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        }
+        return res.status(statusCode).json({
+          error,
+          code,
+          providerId,
+          ...(err instanceof ProviderFriendlyError
+            ? {
+                rateLimitCause: err.rateLimitCause,
+                retryAfterSeconds: err.retryAfterSeconds,
+                providerMessage: err.providerMessage,
+              }
+            : {}),
+        });
       }
     }
   );

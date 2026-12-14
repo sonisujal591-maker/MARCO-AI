@@ -69,7 +69,11 @@ interface SettingsViewProps {
   onOpenPricing: () => void;
   onUserUpdated?: (next: UserPublic) => void;
   onLogout?: () => void;
-  onSyncModels: (preferred?: { providerId?: IntegrationKeyId; modelId?: string }) => Promise<void>;
+  onSyncModels: (preferred?: {
+    providerId?: IntegrationKeyId;
+    modelId?: string;
+    forceSwitch?: boolean;
+  }) => Promise<void>;
   onWorkspaceDataChanged: () => Promise<void>;
   onDataCleared: () => Promise<void>;
 }
@@ -197,13 +201,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     [connectedProviders, selectedProviderId]
   );
 
-  const modelSuggestionsForSelected = useMemo(() => {
-    const saved = catalogModels
-      .filter((m) => m.providerId === selectedProviderId && m.category === 'chat')
-      .map((m) => m.rawModelId);
-    const defaults = SUGGESTED_MODELS_BY_PROVIDER[selectedProviderId] || [];
-    return Array.from(new Set([...saved, ...defaults]));
-  }, [catalogModels, selectedProviderId]);
+  const accessibleChatModelsForSelected = useMemo(() => {
+    const map = new Map<string, { rawModelId: string; displayName: string }>();
+    for (const m of catalogModels) {
+      if (m.providerId === selectedProviderId && m.category === 'chat') {
+        map.set(m.rawModelId, { rawModelId: m.rawModelId, displayName: m.displayName });
+      }
+    }
+    if (testResult?.providerId === selectedProviderId && testResult.accessibleModels) {
+      for (const m of testResult.accessibleModels) {
+        if (!map.has(m.rawModelId)) {
+          map.set(m.rawModelId, { rawModelId: m.rawModelId, displayName: m.displayName });
+        }
+      }
+    }
+    if (map.size === 0) {
+      for (const id of SUGGESTED_MODELS_BY_PROVIDER[selectedProviderId] || []) {
+        map.set(id, { rawModelId: id, displayName: id });
+      }
+    }
+    return Array.from(map.values());
+  }, [catalogModels, selectedProviderId, testResult]);
+
+  const modelSuggestionsForSelected = useMemo(
+    () => accessibleChatModelsForSelected.map((m) => m.rawModelId),
+    [accessibleChatModelsForSelected]
+  );
 
   const loadProviderRegistry = useCallback(async () => {
     if (!currentUser) return;
@@ -265,6 +288,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       );
       const preferredModelId =
         testModelInput.trim() ||
+        res.models.find((m) => m.category === 'chat' && m.enabled && m.isDefault)?.rawModelId ||
         res.models.find((m) => m.category === 'chat' && m.enabled)?.rawModelId;
       await Promise.all([
         loadProviderRegistry(),
@@ -354,6 +378,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         }
       } else {
         setConnectErrorMsg(result.error || result.status);
+        if (!trimmedKey) {
+          await loadProviderRegistry();
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to test provider connection.';
@@ -465,7 +492,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await updateCatalogModel(model.id, { isDefault: true, enabled: true });
       await Promise.all([
         loadProviderRegistry(),
-        onSyncModels({ providerId: model.providerId, modelId: model.rawModelId }),
+        onSyncModels({ providerId: model.providerId, modelId: model.rawModelId, forceSwitch: true }),
       ]);
     } catch (err) {
       setModalAlert({
@@ -787,21 +814,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                 <div className="md:col-span-3 space-y-1.5">
                   <label
-                    htmlFor="marco-universal-modelid"
+                    htmlFor="marco-universal-modelselect"
                     className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    Model ID (for test)
+                    Model ({accessibleChatModelsForSelected.length} accessible)
                   </label>
+                  {accessibleChatModelsForSelected.length > 0 ? (
+                    <select
+                      id="marco-universal-modelselect"
+                      value={
+                        accessibleChatModelsForSelected.some((m) => m.rawModelId === testModelInput)
+                          ? testModelInput
+                          : '__custom__'
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val !== '__custom__') {
+                          setTestModelInput(val);
+                        }
+                      }}
+                      className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs font-mono-code text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
+                    >
+                      <option value="__custom__">
+                        {testModelInput ? `Custom: ${testModelInput}` : 'Auto / default or type below'}
+                      </option>
+                      {accessibleChatModelsForSelected.map((m) => (
+                        <option key={m.rawModelId} value={m.rawModelId}>
+                          {m.displayName !== m.rawModelId
+                            ? `${m.displayName} (${m.rawModelId})`
+                            : m.rawModelId}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
                   <input
                     id="marco-universal-modelid"
                     type="text"
                     list="marco-provider-model-suggestions"
                     value={testModelInput}
                     onChange={(e) => setTestModelInput(e.target.value)}
-                    placeholder={modelSuggestionsForSelected[0] || 'Auto / default model'}
+                    placeholder={modelSuggestionsForSelected[0] || 'Auto / custom model ID'}
                     autoComplete="off"
                     spellCheck={false}
-                    className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2.5 text-xs font-mono-code text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
+                    className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-3 py-2 text-xs font-mono-code text-slate-900 dark:text-[#F5F6FA] placeholder:text-slate-400 focus:outline-none focus:border-[#E8805A]"
                   />
                   <datalist id="marco-provider-model-suggestions">
                     {modelSuggestionsForSelected.map((id) => (
@@ -878,6 +933,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   className={`rounded-2xl border p-4 space-y-3 ${
                     testResult.ok
                       ? 'border-emerald-500/35 bg-emerald-500/[0.06]'
+                      : testResult.statusCode === 429 || testResult.statusCode === 402
+                      ? 'border-amber-500/40 bg-amber-500/[0.07]'
                       : 'border-red-500/35 bg-red-500/[0.06]'
                   }`}
                 >
@@ -885,6 +942,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="flex items-center gap-2">
                       {testResult.ok ? (
                         <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                      ) : testResult.statusCode === 429 || testResult.statusCode === 402 ? (
+                        <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
                       ) : (
                         <XCircle className="w-4 h-4 text-red-500 shrink-0" />
                       )}
@@ -896,8 +955,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       {testResult.modelTested && <span>{testResult.modelTested}</span>}
                       <span>HTTP {testResult.statusCode}</span>
                       <span>{testResult.latencyMs}ms</span>
+                      {typeof testResult.retryAttempts === 'number' && testResult.retryAttempts > 0 && (
+                        <span>Retries: {testResult.retryAttempts}</span>
+                      )}
+                      {typeof testResult.retryAfterSeconds === 'number' && (
+                        <span>Retry-After: {testResult.retryAfterSeconds}s</span>
+                      )}
                     </div>
                   </div>
+
+                  {!testResult.ok && (testResult.rateLimitCause || testResult.providerMessage) && (
+                    <div className="rounded-xl border border-amber-500/30 bg-white/75 dark:bg-[#07080C]/85 px-3 py-2 space-y-1 text-[11px]">
+                      {testResult.rateLimitCause && (
+                        <div className="font-semibold text-amber-700 dark:text-amber-300">
+                          Cause: {testResult.rateLimitCause.replace(/_/g, ' ')}
+                          {(testResult.statusCode === 429 || testResult.statusCode === 402) &&
+                            ' — Your API key remains saved and connected.'}
+                        </div>
+                      )}
+                      {testResult.providerMessage && (
+                        <div className="text-slate-600 dark:text-slate-300 break-words">
+                          Provider message: <span className="font-mono-code">{testResult.providerMessage}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                     {testResult.steps.map((s) => (
@@ -928,6 +1010,75 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-white/80 dark:bg-[#07080C] px-3 py-2 text-[11px] text-slate-700 dark:text-slate-300">
                       <span className="font-semibold text-slate-900 dark:text-white">Preview: </span>
                       <span className="font-mono-code">{testResult.responsePreview}</span>
+                    </div>
+                  )}
+
+                  {testResult.accessibleModels && testResult.accessibleModels.length > 0 && (
+                    <div className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] bg-white/80 dark:bg-[#07080C] px-3 py-2.5 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200 shrink-0">
+                        Account models ({testResult.accessibleModels.length}):
+                      </span>
+                      <select
+                        value={
+                          testModelInput ||
+                          testResult.modelTested ||
+                          testResult.accessibleModels[0].rawModelId
+                        }
+                        onChange={(e) => {
+                          setSelectedOptionValue(
+                            `${selectedOptionValue.split('::')[0] || 'chat'}::${testResult.providerId}`
+                          );
+                          setTestModelInput(e.target.value);
+                        }}
+                        className="flex-1 min-w-[200px] rounded-lg border border-slate-300 dark:border-white/10 bg-slate-50 dark:bg-[#050507] px-2.5 py-1 text-[11px] font-mono-code text-slate-900 dark:text-[#F5F6FA] focus:outline-none focus:border-[#E8805A]"
+                      >
+                        {testResult.accessibleModels.map((m) => (
+                          <option key={m.rawModelId} value={m.rawModelId}>
+                            {m.displayName !== m.rawModelId
+                              ? `${m.displayName} (${m.rawModelId})`
+                              : m.rawModelId}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={testingConnection}
+                        onClick={() =>
+                          handleTestConnection(
+                            testResult.providerId,
+                            testModelInput ||
+                              testResult.modelTested ||
+                              testResult.accessibleModels![0].rawModelId
+                          )
+                        }
+                        className="rounded-lg border border-slate-300 dark:border-white/15 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-[#E8805A] cursor-pointer disabled:opacity-50"
+                      >
+                        Test Selected
+                      </button>
+                      {connectedProviders.some(
+                        (p) => p.providerId === testResult.providerId && p.status === 'connected'
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const chosen =
+                              testModelInput ||
+                              testResult.modelTested ||
+                              testResult.accessibleModels![0].rawModelId;
+                            await onSyncModels({
+                              providerId: testResult.providerId,
+                              modelId: chosen,
+                              forceSwitch: true,
+                            });
+                            setConnectStatusMsg(
+                              `Selected ${chosen} (${testResult.providerName}) for chat.`
+                            );
+                          }}
+                          className="rounded-lg marco-cta-gradient px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                        >
+                          Use in Chat
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1036,7 +1187,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           </div>
 
                           {prov.lastError && (
-                            <p className="text-[11px] text-red-600 dark:text-red-400">
+                            <p
+                              className={`text-[11px] ${
+                                isHealthy
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-red-600 dark:text-red-400'
+                              }`}
+                            >
                               {prov.lastError}
                             </p>
                           )}

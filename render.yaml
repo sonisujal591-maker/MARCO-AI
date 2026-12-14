@@ -37,3 +37,9 @@ services:
         sync: false
       - key: MARCO_ENC_KEY
         sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: MARCO_DB_PATH
+        sync: false

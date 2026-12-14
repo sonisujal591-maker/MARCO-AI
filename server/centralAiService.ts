@@ -11,11 +11,15 @@ import {
   type ProviderChatInputMessage,
   ProviderFriendlyError,
   type ProviderStreamOptions,
+  analyzeHttp429Response,
   buildAttachmentTextContext,
   createUpstreamTimeoutSignal,
+  fetchOnceWithControlledRetry,
+  inferSseErrorStatus,
   isNonStreamingErrorMessage,
   iterateSseStream,
   sanitizeSecretText,
+  streamWithControlledRetry,
   toFriendlyNetworkError,
 } from './adapters/types';
 import { getMarcoDb } from './db';
@@ -321,7 +325,12 @@ function buildOpenAiCompatibleMessages(
   return formatted;
 }
 
-function mapGatewayHttpError(status: number, rawBody: string, apiKeyToRedact?: string): ProviderFriendlyError {
+function mapGatewayHttpError(
+  status: number,
+  rawBody: string,
+  apiKeyToRedact?: string,
+  headers?: Headers
+): ProviderFriendlyError {
   const sanitized = sanitizeSecretText(rawBody, apiKeyToRedact);
   const lower = sanitized.toLowerCase();
   if (status === 401) {
@@ -330,11 +339,15 @@ function mapGatewayHttpError(status: number, rawBody: string, apiKeyToRedact?: s
       { code: 'GATEWAY_AUTH_FAILED', providerId: 'openrouter', statusCode: 401 }
     );
   }
-  if (status === 402 || lower.includes('insufficient') || lower.includes('credits') || lower.includes('quota')) {
-    return new ProviderFriendlyError(
-      'AI gateway credits are exhausted. Try another model or add credit to your OpenRouter account.',
-      { code: 'INSUFFICIENT_CREDITS', providerId: 'openrouter', statusCode: 402 }
-    );
+  if (status === 402 || status === 429) {
+    return analyzeHttp429Response({
+      providerId: 'openrouter',
+      providerName: 'OpenRouter',
+      status,
+      headers,
+      rawBody,
+      apiKeyToRedact,
+    }).error;
   }
   if (status === 403) {
     return new ProviderFriendlyError(
@@ -348,41 +361,22 @@ function mapGatewayHttpError(status: number, rawBody: string, apiKeyToRedact?: s
       { code: 'MODEL_UNAVAILABLE', providerId: 'openrouter', statusCode: 404 }
     );
   }
-  if (status === 429) {
-    return new ProviderFriendlyError(
-      'AI gateway rate limit reached. Please wait a moment or switch to another model.',
-      { code: 'PROVIDER_RATE_LIMITED', providerId: 'openrouter', statusCode: 429 }
-    );
-  }
   if (status === 400) {
     return new ProviderFriendlyError(
       'This model could not process that request. Try shortening your prompt or switching models.',
       { code: 'PROVIDER_BAD_REQUEST', providerId: 'openrouter', statusCode: 400 }
     );
   }
+  if (status === 503 || status === 529) {
+    return new ProviderFriendlyError(
+      `OpenRouter gateway is temporarily overloaded (HTTP ${status}). Retry in a moment or select another model.`,
+      { code: 'PROVIDER_OVERLOADED', providerId: 'openrouter', statusCode: status }
+    );
+  }
   return new ProviderFriendlyError(
     'The AI gateway is temporarily unavailable. Please retry in a moment.',
     { code: 'PROVIDER_UNAVAILABLE', providerId: 'openrouter', statusCode: 502 }
   );
-}
-
-function isRetryableStatus(status: number): boolean {
-  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
-}
-
-async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) throw new Error('ABORTED');
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error('ABORTED'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 export async function* streamCentralAiChat(opts: {
@@ -433,7 +427,7 @@ export async function* streamCentralAiChat(opts: {
   const endpoint = `${gw.baseUrl}/chat/completions`;
   const headers = buildGatewayHeaders(effectiveApiKey, gw.gateway);
   const messages = buildOpenAiCompatibleMessages(opts.messages, opts.streamOptions.systemPrompt);
-  const upstream = createUpstreamTimeoutSignal(opts.streamOptions.signal, 55_000);
+  const upstream = createUpstreamTimeoutSignal(opts.streamOptions.signal, 70_000);
 
   const attemptFetch = async (stream: boolean): Promise<Response> => {
     return fetch(endpoint, {
@@ -453,51 +447,64 @@ export async function* streamCentralAiChat(opts: {
 
   try {
     let res: Response | null = null;
-    let lastNetworkErr: unknown = null;
-    const maxAttempts = 3;
+    let rawError: { status: number; rawBody: string; headers: Headers } | null = null;
 
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        res = await attemptFetch(true);
-        if (res.ok) break;
-        if (isRetryableStatus(res.status) && attempt < maxAttempts) {
-          await res.text().catch(() => '');
-          await waitWithAbort(350 * attempt, upstream.signal);
-          continue;
-        }
-        break;
-      } catch (err) {
-        lastNetworkErr = err;
-        if (opts.streamOptions.signal?.aborted && !upstream.didTimeout()) {
-          throw err;
-        }
-        if (attempt < maxAttempts && !upstream.didTimeout()) {
-          await waitWithAbort(350 * attempt, upstream.signal).catch(() => undefined);
-          continue;
-        }
-        throw toFriendlyNetworkError('openrouter');
+    for await (const step of streamWithControlledRetry({
+      providerId: 'openrouter',
+      providerName: 'OpenRouter',
+      apiKey: effectiveApiKey,
+      doFetch: () => attemptFetch(true),
+      signal: upstream.signal,
+      didTimeout: upstream.didTimeout,
+    })) {
+      if (step.type === 'retry') {
+        yield {
+          type: 'retry',
+          attempt: step.attempt,
+          maxRetries: step.maxRetries,
+          waitMs: step.waitMs,
+          retryAfterSeconds: step.retryAfterSeconds,
+          message: step.message,
+        };
+      } else if (step.type === 'response') {
+        res = step.response;
+      } else if (step.type === 'raw_error') {
+        rawError = { status: step.status, rawBody: step.rawBody, headers: step.headers };
       }
-    }
-
-    if (!res) {
-      throw lastNetworkErr instanceof ProviderFriendlyError
-        ? lastNetworkErr
-        : toFriendlyNetworkError('openrouter');
     }
 
     let usedNonStreamingFallback = false;
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (isNonStreamingErrorMessage(errText)) {
+    if (!res) {
+      if (rawError && isNonStreamingErrorMessage(rawError.rawBody)) {
         usedNonStreamingFallback = true;
-        res = await attemptFetch(false);
-        if (!res.ok) {
-          const retryErrText = await res.text().catch(() => '');
-          throw mapGatewayHttpError(res.status, retryErrText, effectiveApiKey);
+        const fallbackOutcome = await fetchOnceWithControlledRetry({
+          providerId: 'openrouter',
+          providerName: 'OpenRouter',
+          apiKey: effectiveApiKey,
+          maxRetries: 1,
+          doFetch: () => attemptFetch(false),
+          signal: upstream.signal,
+          didTimeout: upstream.didTimeout,
+        });
+        if ('status' in fallbackOutcome) {
+          throw mapGatewayHttpError(
+            fallbackOutcome.status,
+            fallbackOutcome.rawBody,
+            effectiveApiKey,
+            fallbackOutcome.headers
+          );
         }
+        res = fallbackOutcome.response;
+      } else if (rawError) {
+        throw mapGatewayHttpError(
+          rawError.status,
+          rawError.rawBody,
+          effectiveApiKey,
+          rawError.headers
+        );
       } else {
-        throw mapGatewayHttpError(res.status, errText, effectiveApiKey);
+        throw toFriendlyNetworkError('openrouter');
       }
     }
 
@@ -580,7 +587,7 @@ export async function* streamCentralAiChat(opts: {
     for await (const { data } of iterateSseStream(res.body)) {
       if (data === '[DONE]') continue;
       let parsed: {
-        error?: { message?: string; code?: number | string };
+        error?: Record<string, unknown> & { message?: string; code?: number | string };
         choices?: Array<{ delta?: { content?: string; reasoning?: string } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
         x_groq?: { usage?: { prompt_tokens?: number; completion_tokens?: number } };
@@ -592,8 +599,8 @@ export async function* streamCentralAiChat(opts: {
       }
 
       if (parsed.error?.message) {
-        const statusNum = typeof parsed.error.code === 'number' ? parsed.error.code : 400;
-        throw mapGatewayHttpError(statusNum, parsed.error.message, effectiveApiKey);
+        const statusNum = inferSseErrorStatus(parsed.error);
+        throw mapGatewayHttpError(statusNum, JSON.stringify(parsed), effectiveApiKey);
       }
 
       const delta = parsed.choices?.[0]?.delta;
@@ -720,7 +727,7 @@ export async function testCentralGatewayModels(userId: string): Promise<{
           };
         }
         const errText = await res.text().catch(() => '');
-        const friendly = mapGatewayHttpError(res.status, errText, gw.apiKey || undefined);
+        const friendly = mapGatewayHttpError(res.status, errText, gw.apiKey || undefined, res.headers);
         return {
           slot: slot.slot,
           modelId: slot.id,

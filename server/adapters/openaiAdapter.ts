@@ -5,6 +5,8 @@ import {
   type AdapterStreamResult,
   buildAttachmentTextContext,
   createUpstreamTimeoutSignal,
+  fetchOnceWithControlledRetry,
+  inferSseErrorStatus,
   isNonStreamingErrorMessage,
   iterateSseStream,
   type ModelDiscoveryResult,
@@ -13,6 +15,7 @@ import {
   type ProviderStreamOptions,
   runStreamWithCallbacks,
   type StreamChatOptions,
+  streamWithControlledRetry,
   toFriendlyNetworkError,
   toFriendlyProviderError,
 } from './types';
@@ -25,21 +28,22 @@ export async function discoverOpenAiModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined
 ): Promise<ModelDiscoveryResult> {
-  let res: Response;
-  try {
-    res = await fetch(`${getOpenAiBaseUrl()}/models`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch {
-    throw toFriendlyNetworkError('openai');
-  }
+  const outcome = await fetchOnceWithControlledRetry({
+    providerId: 'openai',
+    providerName: 'OpenAI',
+    apiKey,
+    maxRetries: 1,
+    doFetch: () =>
+      fetch(`${getOpenAiBaseUrl()}/models`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(15_000),
+      }),
+  });
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw toFriendlyProviderError('openai', 'OpenAI', res.status, body);
+  if ('status' in outcome) {
+    throw toFriendlyProviderError('openai', 'OpenAI', outcome.status, outcome.rawBody, outcome.headers, apiKey);
   }
-  const payload = (await res.json()) as { data?: Array<{ id: string }> };
+  const payload = (await outcome.response.json()) as { data?: Array<{ id: string }> };
   const rawList = Array.isArray(payload.data) ? payload.data : [];
 
   const models: ClassifiedModel[] = [];
@@ -100,7 +104,7 @@ export async function* streamOpenAiEvents(
   const endpoint = `${getOpenAiBaseUrl()}/chat/completions`;
   const messages = buildOpenAiMessages(messagesInput, options.systemPrompt);
   const isOSeriesOrGpt5 = /^(o\d+|gpt-5)/i.test(model);
-  const upstream = createUpstreamTimeoutSignal(options.signal, 55_000);
+  const upstream = createUpstreamTimeoutSignal(options.signal, 70_000);
 
   const attemptRequest = async (stream: boolean) => {
     const body: Record<string, unknown> = {
@@ -131,32 +135,69 @@ export async function* streamOpenAiEvents(
   };
 
   try {
-    let res: Response;
-    try {
-      res = await attemptRequest(true);
-    } catch (err) {
-      if (options.signal?.aborted && !upstream.didTimeout()) throw err;
-      throw toFriendlyNetworkError('openai');
+    let res: Response | null = null;
+    let rawError: { status: number; rawBody: string; headers: Headers } | null = null;
+
+    for await (const step of streamWithControlledRetry({
+      providerId: 'openai',
+      providerName: 'OpenAI',
+      apiKey: options.apiKey,
+      doFetch: () => attemptRequest(true),
+      signal: upstream.signal,
+      didTimeout: upstream.didTimeout,
+    })) {
+      if (step.type === 'retry') {
+        yield {
+          type: 'retry',
+          attempt: step.attempt,
+          maxRetries: step.maxRetries,
+          waitMs: step.waitMs,
+          retryAfterSeconds: step.retryAfterSeconds,
+          message: step.message,
+        };
+      } else if (step.type === 'response') {
+        res = step.response;
+      } else if (step.type === 'raw_error') {
+        rawError = { status: step.status, rawBody: step.rawBody, headers: step.headers };
+      }
     }
 
     let usedNonStreamingFallback = false;
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (isNonStreamingErrorMessage(errText)) {
+    if (!res) {
+      if (rawError && isNonStreamingErrorMessage(rawError.rawBody)) {
         usedNonStreamingFallback = true;
-        try {
-          res = await attemptRequest(false);
-        } catch (err) {
-          if (options.signal?.aborted && !upstream.didTimeout()) throw err;
-          throw toFriendlyNetworkError('openai');
+        const fallbackOutcome = await fetchOnceWithControlledRetry({
+          providerId: 'openai',
+          providerName: 'OpenAI',
+          apiKey: options.apiKey,
+          maxRetries: 1,
+          doFetch: () => attemptRequest(false),
+          signal: upstream.signal,
+          didTimeout: upstream.didTimeout,
+        });
+        if ('status' in fallbackOutcome) {
+          throw toFriendlyProviderError(
+            'openai',
+            'OpenAI',
+            fallbackOutcome.status,
+            fallbackOutcome.rawBody,
+            fallbackOutcome.headers,
+            options.apiKey
+          );
         }
-        if (!res.ok) {
-          const retryErr = await res.text().catch(() => '');
-          throw toFriendlyProviderError('openai', 'OpenAI', res.status, retryErr);
-        }
+        res = fallbackOutcome.response;
+      } else if (rawError) {
+        throw toFriendlyProviderError(
+          'openai',
+          'OpenAI',
+          rawError.status,
+          rawError.rawBody,
+          rawError.headers,
+          options.apiKey
+        );
       } else {
-        throw toFriendlyProviderError('openai', 'OpenAI', res.status, errText);
+        throw toFriendlyNetworkError('openai');
       }
     }
 
@@ -192,7 +233,7 @@ export async function* streamOpenAiEvents(
     for await (const { data } of iterateSseStream(res.body)) {
       if (data === '[DONE]') continue;
       let parsed: {
-        error?: { message?: string };
+        error?: Record<string, unknown> & { message?: string };
         choices?: Array<{
           delta?: { content?: string; reasoning_content?: string; reasoning?: string };
         }>;
@@ -205,9 +246,13 @@ export async function* streamOpenAiEvents(
       }
 
       if (parsed.error?.message) {
-        throw new ProviderFriendlyError(
-          'This model is not available for your key. Pick another model.',
-          { code: 'OPENAI_STREAM_ERROR', providerId: 'openai', statusCode: 400 }
+        throw toFriendlyProviderError(
+          'openai',
+          'OpenAI',
+          inferSseErrorStatus(parsed.error),
+          JSON.stringify(parsed),
+          undefined,
+          options.apiKey
         );
       }
 
@@ -267,27 +312,35 @@ export async function generateOpenAiImage(opts: {
     body.response_format = 'b64_json';
   }
 
-  let res: Response;
-  try {
-    res = await fetch(`${getOpenAiBaseUrl()}/images/generations`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${opts.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(90_000),
-    });
-  } catch {
-    throw toFriendlyNetworkError('openai');
+  const outcome = await fetchOnceWithControlledRetry({
+    providerId: 'openai',
+    providerName: 'OpenAI',
+    apiKey: opts.apiKey,
+    maxRetries: 1,
+    doFetch: () =>
+      fetch(`${getOpenAiBaseUrl()}/images/generations`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${opts.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(90_000),
+      }),
+  });
+
+  if ('status' in outcome) {
+    throw toFriendlyProviderError(
+      'openai',
+      'OpenAI',
+      outcome.status,
+      outcome.rawBody,
+      outcome.headers,
+      opts.apiKey
+    );
   }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw toFriendlyProviderError('openai', 'OpenAI', res.status, errText);
-  }
-
-  const json = (await res.json()) as {
+  const json = (await outcome.response.json()) as {
     data?: Array<{ b64_json?: string; url?: string }>;
   };
   const first = json.data?.[0];

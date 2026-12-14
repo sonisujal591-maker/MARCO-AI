@@ -8,7 +8,13 @@ import type {
   ProviderSummary,
 } from '../../shared/types';
 import { discoverAnthropicModels, streamAnthropicChat, streamAnthropicEvents } from './anthropicAdapter';
-import { discoverGeminiModels, generateGeminiImage, streamGeminiChat, streamGeminiEvents } from './geminiAdapter';
+import {
+  discoverAndProbeGeminiModels,
+  discoverGeminiModels,
+  generateGeminiImage,
+  streamGeminiChat,
+  streamGeminiEvents,
+} from './geminiAdapter';
 import { discoverGroqModels, streamGroqChat, streamGroqEvents } from './groqAdapter';
 import { discoverOpenAiModels, generateOpenAiImage, streamOpenAiChat, streamOpenAiEvents } from './openaiAdapter';
 import { generateFalImage, generateReplicateImage, generateStabilityImage } from './imageAdapters';
@@ -259,7 +265,10 @@ export async function discoverIntegrationTransient(
 
   if (isLlmProviderId(providerId)) {
     const adapter = PROVIDER_ADAPTERS[providerId];
-    const discovered = await runStatelessModelDiscovery(providerId, apiKey);
+    const discovered =
+      providerId === 'gemini'
+        ? await discoverAndProbeGeminiModels(apiKey)
+        : await runStatelessModelDiscovery(providerId, apiKey);
     providerSummary = {
       id: providerId,
       name: adapter.name,
@@ -352,20 +361,45 @@ export async function* streamStatelessProviderChat(opts: {
     }
   }
 
+  // Reject OpenRouter-style slash model IDs (e.g. google/gemini-2.5-flash, openai/gpt-4o) on direct single-vendor providers
+  if (
+    (opts.providerId === 'gemini' || opts.providerId === 'openai' || opts.providerId === 'anthropic') &&
+    opts.modelId.replace(/^models\//, '').trim().includes('/')
+  ) {
+    throw new ProviderFriendlyError(
+      `Model "${opts.modelId}" belongs to a multi-provider gateway (OpenRouter) and cannot be sent directly to ${PROVIDER_ADAPTERS[opts.providerId].name}. Select a verified ${PROVIDER_ADAPTERS[opts.providerId].name} model instead.`,
+      {
+        code: 'INVALID_MODEL_ID',
+        providerId: opts.providerId,
+        statusCode: 400,
+      }
+    );
+  }
+
   if (opts.userId) {
     try {
       const db = getMarcoDb();
+      const cleanModelId =
+        opts.providerId === 'gemini'
+          ? opts.modelId.replace(/^models\//, '').trim()
+          : opts.modelId.trim();
       const dbModel = db
         .prepare(
-          'SELECT display_name, enabled FROM provider_models WHERE user_id = ? AND provider_id = ? AND raw_model_id = ?'
+          'SELECT display_name, category, enabled FROM provider_models WHERE user_id = ? AND provider_id = ? AND raw_model_id = ?'
         )
-        .get(opts.userId, opts.providerId, opts.modelId) as
-        | { display_name: string; enabled: number }
+        .get(opts.userId, opts.providerId, cleanModelId) as
+        | { display_name: string; category: string; enabled: number }
         | undefined;
       if (dbModel && !dbModel.enabled) {
         throw new ProviderFriendlyError(
           `${dbModel.display_name} is currently disabled. Please select another model.`,
           { code: 'MODEL_DISABLED', providerId: opts.providerId, statusCode: 400 }
+        );
+      }
+      if (dbModel && dbModel.category !== 'chat') {
+        throw new ProviderFriendlyError(
+          `${dbModel.display_name} (${cleanModelId}) is a ${dbModel.category} model and cannot be used for text chat.`,
+          { code: 'MODEL_UNSUPPORTED', providerId: opts.providerId, statusCode: 400 }
         );
       }
     } catch (err) {

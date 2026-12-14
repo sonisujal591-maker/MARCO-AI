@@ -136,6 +136,7 @@ export interface ClassifiedModel {
   supportsReasoning: boolean;
   hiddenReason?: string;
   contextWindow?: number;
+  outputTokenLimit?: number;
   inputCostPer1M?: number;
   outputCostPer1M?: number;
   rawModelId?: string;
@@ -201,11 +202,21 @@ export interface UniversalProviderOption {
   keyPlaceholder: string;
 }
 
+export type RateLimitCause =
+  | 'rate_limit'
+  | 'credits_exhausted'
+  | 'quota_exhausted'
+  | 'provider_restriction';
+
 export type ProviderConnectionTestStatus =
   | 'Connected Successfully'
   | 'Authentication Failed'
   | 'Invalid API Key'
   | 'Model Not Found'
+  | 'Rate Limit Reached'
+  | 'Credits Exhausted'
+  | 'Quota Exhausted'
+  | 'Provider Restricted'
   | 'API Request Failed'
   | 'Chat Response Failed';
 
@@ -226,6 +237,15 @@ export interface ProviderConnectionTestResult {
   latencyMs: number;
   responsePreview?: string;
   error?: string;
+  rateLimitCause?: RateLimitCause;
+  retryAfterSeconds?: number;
+  retryAttempts?: number;
+  providerMessage?: string;
+  accessibleModels?: Array<{
+    rawModelId: string;
+    displayName: string;
+    capability: ModelCapability;
+  }>;
   steps: ProviderConnectionTestStep[];
 }
 

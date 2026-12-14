@@ -5,6 +5,8 @@ import {
   type AdapterStreamResult,
   buildAttachmentTextContext,
   createUpstreamTimeoutSignal,
+  fetchOnceWithControlledRetry,
+  inferSseErrorStatus,
   isNonStreamingErrorMessage,
   iterateSseStream,
   type ModelDiscoveryResult,
@@ -14,6 +16,7 @@ import {
   type ProviderStreamOptions,
   runStreamWithCallbacks,
   type StreamChatOptions,
+  streamWithControlledRetry,
   toFriendlyNetworkError,
   toFriendlyProviderError,
 } from './types';
@@ -28,25 +31,33 @@ export async function discoverAnthropicModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined
 ): Promise<ModelDiscoveryResult> {
-  let res: Response;
-  try {
-    res = await fetch(`${getAnthropicBaseUrl()}/models?limit=100`, {
-      headers: {
-        'x-api-key': apiKey,
-        'anthropic-version': ANTHROPIC_VERSION,
-      },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch {
-    throw toFriendlyNetworkError('anthropic');
+  const outcome = await fetchOnceWithControlledRetry({
+    providerId: 'anthropic',
+    providerName: 'Anthropic',
+    apiKey,
+    maxRetries: 1,
+    doFetch: () =>
+      fetch(`${getAnthropicBaseUrl()}/models?limit=100`, {
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+        signal: AbortSignal.timeout(15_000),
+      }),
+  });
+
+  if ('status' in outcome) {
+    throw toFriendlyProviderError(
+      'anthropic',
+      'Anthropic',
+      outcome.status,
+      outcome.rawBody,
+      outcome.headers,
+      apiKey
+    );
   }
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, body);
-  }
-
-  const payload = (await res.json()) as { data?: Array<{ id: string }> };
+  const payload = (await outcome.response.json()) as { data?: Array<{ id: string }> };
   const rawList = Array.isArray(payload.data) ? payload.data : [];
 
   const models: ClassifiedModel[] = [];
@@ -102,7 +113,7 @@ export async function* streamAnthropicEvents(
   const endpoint = `${getAnthropicBaseUrl()}/messages`;
   const messages = buildAnthropicMessages(messagesInput);
   const supportsThinking = /(claude-3-7|claude-sonnet-4|claude-opus-4)/i.test(model);
-  const upstream = createUpstreamTimeoutSignal(options.signal, 55_000);
+  const upstream = createUpstreamTimeoutSignal(options.signal, 70_000);
 
   const attemptRequest = async (stream: boolean) => {
     const body: Record<string, unknown> = {
@@ -137,32 +148,69 @@ export async function* streamAnthropicEvents(
   };
 
   try {
-    let res: Response;
-    try {
-      res = await attemptRequest(true);
-    } catch (err) {
-      if (options.signal?.aborted && !upstream.didTimeout()) throw err;
-      throw toFriendlyNetworkError('anthropic');
+    let res: Response | null = null;
+    let rawError: { status: number; rawBody: string; headers: Headers } | null = null;
+
+    for await (const step of streamWithControlledRetry({
+      providerId: 'anthropic',
+      providerName: 'Anthropic',
+      apiKey: options.apiKey,
+      doFetch: () => attemptRequest(true),
+      signal: upstream.signal,
+      didTimeout: upstream.didTimeout,
+    })) {
+      if (step.type === 'retry') {
+        yield {
+          type: 'retry',
+          attempt: step.attempt,
+          maxRetries: step.maxRetries,
+          waitMs: step.waitMs,
+          retryAfterSeconds: step.retryAfterSeconds,
+          message: step.message,
+        };
+      } else if (step.type === 'response') {
+        res = step.response;
+      } else if (step.type === 'raw_error') {
+        rawError = { status: step.status, rawBody: step.rawBody, headers: step.headers };
+      }
     }
 
     let usedNonStreamingFallback = false;
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (isNonStreamingErrorMessage(errText)) {
+    if (!res) {
+      if (rawError && isNonStreamingErrorMessage(rawError.rawBody)) {
         usedNonStreamingFallback = true;
-        try {
-          res = await attemptRequest(false);
-        } catch (err) {
-          if (options.signal?.aborted && !upstream.didTimeout()) throw err;
-          throw toFriendlyNetworkError('anthropic');
+        const fallbackOutcome = await fetchOnceWithControlledRetry({
+          providerId: 'anthropic',
+          providerName: 'Anthropic',
+          apiKey: options.apiKey,
+          maxRetries: 1,
+          doFetch: () => attemptRequest(false),
+          signal: upstream.signal,
+          didTimeout: upstream.didTimeout,
+        });
+        if ('status' in fallbackOutcome) {
+          throw toFriendlyProviderError(
+            'anthropic',
+            'Anthropic',
+            fallbackOutcome.status,
+            fallbackOutcome.rawBody,
+            fallbackOutcome.headers,
+            options.apiKey
+          );
         }
-        if (!res.ok) {
-          const retryErr = await res.text().catch(() => '');
-          throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, retryErr);
-        }
+        res = fallbackOutcome.response;
+      } else if (rawError) {
+        throw toFriendlyProviderError(
+          'anthropic',
+          'Anthropic',
+          rawError.status,
+          rawError.rawBody,
+          rawError.headers,
+          options.apiKey
+        );
       } else {
-        throw toFriendlyProviderError('anthropic', 'Anthropic', res.status, errText);
+        throw toFriendlyNetworkError('anthropic');
       }
     }
 
@@ -205,7 +253,7 @@ export async function* streamAnthropicEvents(
       if (data === '[DONE]') continue;
       let parsed: {
         type?: string;
-        error?: { message?: string };
+        error?: Record<string, unknown> & { message?: string };
         message?: { usage?: { input_tokens?: number } };
         usage?: { output_tokens?: number };
         delta?: { type?: string; text?: string; thinking?: string };
@@ -216,10 +264,14 @@ export async function* streamAnthropicEvents(
         continue;
       }
 
-      if (parsed.type === 'error') {
-        throw new ProviderFriendlyError(
-          'This model could not process that request. Try switching models or shortening your prompt.',
-          { code: 'ANTHROPIC_STREAM_ERROR', providerId: 'anthropic', statusCode: 400 }
+      if (parsed.type === 'error' || parsed.error?.message) {
+        throw toFriendlyProviderError(
+          'anthropic',
+          'Anthropic',
+          inferSseErrorStatus(parsed.error),
+          JSON.stringify(parsed),
+          undefined,
+          options.apiKey
         );
       }
       if (parsed.message?.usage?.input_tokens) {

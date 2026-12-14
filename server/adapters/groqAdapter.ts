@@ -5,6 +5,8 @@ import {
   type AdapterStreamResult,
   buildAttachmentTextContext,
   createUpstreamTimeoutSignal,
+  fetchOnceWithControlledRetry,
+  inferSseErrorStatus,
   isNonStreamingErrorMessage,
   iterateSseStream,
   type ModelDiscoveryResult,
@@ -13,6 +15,7 @@ import {
   type ProviderStreamOptions,
   runStreamWithCallbacks,
   type StreamChatOptions,
+  streamWithControlledRetry,
   toFriendlyNetworkError,
   toFriendlyProviderError,
 } from './types';
@@ -31,21 +34,22 @@ export async function discoverGroqModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined
 ): Promise<ModelDiscoveryResult> {
-  let res: Response;
-  try {
-    res = await fetch(`${getGroqBaseUrl()}/models`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch {
-    throw toFriendlyNetworkError('groq');
-  }
+  const outcome = await fetchOnceWithControlledRetry({
+    providerId: 'groq',
+    providerName: 'Groq',
+    apiKey,
+    maxRetries: 1,
+    doFetch: () =>
+      fetch(`${getGroqBaseUrl()}/models`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(15_000),
+      }),
+  });
 
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw toFriendlyProviderError('groq', 'Groq', res.status, body);
+  if ('status' in outcome) {
+    throw toFriendlyProviderError('groq', 'Groq', outcome.status, outcome.rawBody, outcome.headers, apiKey);
   }
-  const payload = (await res.json()) as { data?: OpenAICompatibleModelItem[] };
+  const payload = (await outcome.response.json()) as { data?: OpenAICompatibleModelItem[] };
   const rawList = Array.isArray(payload.data) ? payload.data : [];
 
   const models: ClassifiedModel[] = [];
@@ -93,7 +97,7 @@ export async function* streamGroqEvents(
 ): AsyncGenerator<AdapterStreamEvent> {
   const endpoint = `${getGroqBaseUrl()}/chat/completions`;
   const messages = buildGroqMessages(messagesInput, options.systemPrompt);
-  const upstream = createUpstreamTimeoutSignal(options.signal, 55_000);
+  const upstream = createUpstreamTimeoutSignal(options.signal, 70_000);
 
   const attemptRequest = async (stream: boolean) => {
     return fetch(endpoint, {
@@ -115,32 +119,69 @@ export async function* streamGroqEvents(
   };
 
   try {
-    let res: Response;
-    try {
-      res = await attemptRequest(true);
-    } catch (err) {
-      if (options.signal?.aborted && !upstream.didTimeout()) throw err;
-      throw toFriendlyNetworkError('groq');
+    let res: Response | null = null;
+    let rawError: { status: number; rawBody: string; headers: Headers } | null = null;
+
+    for await (const step of streamWithControlledRetry({
+      providerId: 'groq',
+      providerName: 'Groq',
+      apiKey: options.apiKey,
+      doFetch: () => attemptRequest(true),
+      signal: upstream.signal,
+      didTimeout: upstream.didTimeout,
+    })) {
+      if (step.type === 'retry') {
+        yield {
+          type: 'retry',
+          attempt: step.attempt,
+          maxRetries: step.maxRetries,
+          waitMs: step.waitMs,
+          retryAfterSeconds: step.retryAfterSeconds,
+          message: step.message,
+        };
+      } else if (step.type === 'response') {
+        res = step.response;
+      } else if (step.type === 'raw_error') {
+        rawError = { status: step.status, rawBody: step.rawBody, headers: step.headers };
+      }
     }
 
     let usedNonStreamingFallback = false;
 
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (isNonStreamingErrorMessage(errText)) {
+    if (!res) {
+      if (rawError && isNonStreamingErrorMessage(rawError.rawBody)) {
         usedNonStreamingFallback = true;
-        try {
-          res = await attemptRequest(false);
-        } catch (err) {
-          if (options.signal?.aborted && !upstream.didTimeout()) throw err;
-          throw toFriendlyNetworkError('groq');
+        const fallbackOutcome = await fetchOnceWithControlledRetry({
+          providerId: 'groq',
+          providerName: 'Groq',
+          apiKey: options.apiKey,
+          maxRetries: 1,
+          doFetch: () => attemptRequest(false),
+          signal: upstream.signal,
+          didTimeout: upstream.didTimeout,
+        });
+        if ('status' in fallbackOutcome) {
+          throw toFriendlyProviderError(
+            'groq',
+            'Groq',
+            fallbackOutcome.status,
+            fallbackOutcome.rawBody,
+            fallbackOutcome.headers,
+            options.apiKey
+          );
         }
-        if (!res.ok) {
-          const retryErr = await res.text().catch(() => '');
-          throw toFriendlyProviderError('groq', 'Groq', res.status, retryErr);
-        }
+        res = fallbackOutcome.response;
+      } else if (rawError) {
+        throw toFriendlyProviderError(
+          'groq',
+          'Groq',
+          rawError.status,
+          rawError.rawBody,
+          rawError.headers,
+          options.apiKey
+        );
       } else {
-        throw toFriendlyProviderError('groq', 'Groq', res.status, errText);
+        throw toFriendlyNetworkError('groq');
       }
     }
 
@@ -223,7 +264,7 @@ export async function* streamGroqEvents(
     for await (const { data } of iterateSseStream(res.body)) {
       if (data === '[DONE]') continue;
       let parsed: {
-        error?: { message?: string };
+        error?: Record<string, unknown> & { message?: string };
         choices?: Array<{ delta?: { content?: string; reasoning?: string } }>;
         x_groq?: { usage?: { prompt_tokens?: number; completion_tokens?: number } };
         usage?: { prompt_tokens?: number; completion_tokens?: number };
@@ -235,9 +276,13 @@ export async function* streamGroqEvents(
       }
 
       if (parsed.error?.message) {
-        throw new ProviderFriendlyError(
-          'This model is not available for chat. Pick another model.',
-          { code: 'GROQ_STREAM_ERROR', providerId: 'groq', statusCode: 400 }
+        throw toFriendlyProviderError(
+          'groq',
+          'Groq',
+          inferSseErrorStatus(parsed.error),
+          JSON.stringify(parsed),
+          undefined,
+          options.apiKey
         );
       }
 

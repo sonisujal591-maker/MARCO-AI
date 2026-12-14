@@ -19,13 +19,18 @@ import type {
   ProviderSummary,
 } from '../shared/types';
 import { discoverAnthropicModels, streamAnthropicEvents } from './adapters/anthropicAdapter';
-import { discoverGeminiModels, streamGeminiEvents } from './adapters/geminiAdapter';
+import {
+  discoverAndProbeGeminiModels,
+  discoverGeminiModels,
+  streamGeminiEvents,
+} from './adapters/geminiAdapter';
 import { discoverGroqModels, streamGroqEvents } from './adapters/groqAdapter';
 import { discoverOpenAiModels, streamOpenAiEvents } from './adapters/openaiAdapter';
 import {
   ProviderFriendlyError,
   sanitizeSecretText,
   toFriendlyNetworkError,
+  toFriendlyProviderError,
 } from './adapters/types';
 import { streamCentralAiChat } from './centralAiService';
 import { getMarcoDb } from './db';
@@ -297,7 +302,8 @@ function getProviderEndpoints() {
 
 export async function verifyAndDiscoverProvider(
   providerId: IntegrationKeyId,
-  apiKey: string
+  apiKey: string,
+  opts?: { skipModelProbes?: boolean }
 ): Promise<{
   capabilities: string[];
   models: DiscoveredCatalogEntry[];
@@ -356,10 +362,8 @@ export async function verifyAndDiscoverProvider(
     }
 
     if (!res.ok) {
-      throw new ProviderFriendlyError(
-        `OpenRouter verification failed with HTTP ${res.status}.`,
-        { code: 'VERIFY_FAILED', providerId: 'openrouter', statusCode: 400 }
-      );
+      const errBody = await res.text().catch(() => '');
+      throw toFriendlyProviderError('openrouter', 'OpenRouter', res.status, errBody, res.headers, trimmedKey);
     }
 
     const payload = (await res.json().catch(() => ({}))) as {
@@ -388,7 +392,7 @@ export async function verifyAndDiscoverProvider(
           'streaming',
         ],
       });
-      if (discovered.length >= 20) break;
+      if (discovered.length >= 100) break;
     }
 
     if (discovered.length === 0) {
@@ -420,7 +424,9 @@ export async function verifyAndDiscoverProvider(
       providerId === 'openai'
         ? await discoverOpenAiModels(trimmedKey)
         : providerId === 'gemini'
-        ? await discoverGeminiModels(trimmedKey)
+        ? opts?.skipModelProbes
+          ? await discoverGeminiModels(trimmedKey)
+          : await discoverAndProbeGeminiModels(trimmedKey)
         : providerId === 'anthropic'
         ? await discoverAnthropicModels(trimmedKey)
         : await discoverGroqModels(trimmedKey);
@@ -462,7 +468,7 @@ export async function verifyAndDiscoverProvider(
           ],
         });
       }
-      if (catalog.length >= 24) break;
+      if (catalog.length >= 100) break;
     }
 
     if (providerId === 'openai' || providerId === 'gemini') {
@@ -812,12 +818,32 @@ function upsertVerifiedProviderInDb(
 
     const hasAnyDefault = Boolean(
       db
-        .prepare('SELECT id FROM provider_models WHERE user_id = ? AND is_default = 1 AND enabled = 1 LIMIT 1')
+        .prepare(
+          `SELECT m.id
+           FROM provider_models m
+           JOIN provider_credentials c
+             ON c.user_id = m.user_id AND c.provider_id = m.provider_id
+           WHERE m.user_id = ? AND m.is_default = 1 AND m.enabled = 1 AND c.status = 'connected'
+           LIMIT 1`
+        )
         .get(userId)
     );
 
+    const chatEntries = models.filter((m) => m.category === 'chat');
+    const preferredInitialChat =
+      chatEntries.find(
+        (m) =>
+          !/^gemma-/i.test(m.rawModelId) &&
+          /(gemini-2\.5-flash|gemini-2\.0-flash|flash|mini|haiku|llama-3\.3-70b|gpt-4o-mini|claude-3-5-sonnet)/i.test(
+            m.rawModelId
+          ) &&
+          !/-exp\b|-preview\b/i.test(m.rawModelId)
+      ) ||
+      chatEntries.find((m) => !/^gemma-/i.test(m.rawModelId) && !/-exp\b|-preview\b/i.test(m.rawModelId)) ||
+      chatEntries[0];
+
     const nextIds: string[] = [];
-    models.forEach((m, idx) => {
+    models.forEach((m) => {
       const id = `${userId}:${providerId}:${m.rawModelId}`;
       nextIds.push(id);
       const prev = existingMap.get(id);
@@ -825,7 +851,7 @@ function upsertVerifiedProviderInDb(
       const enabled = prev ? prev.enabled : 1;
       const isDefault = prev
         ? prev.is_default
-        : !hasAnyDefault && m.category === 'chat' && idx === 0
+        : !hasAnyDefault && preferredInitialChat && m.rawModelId === preferredInitialChat.rawModelId
         ? 1
         : 0;
 
@@ -926,12 +952,19 @@ export async function reverifyConnectedProvider(
       err instanceof Error ? err.message : 'Verification failed.',
       plainKey
     );
+    const isAuthFailure =
+      err instanceof ProviderFriendlyError &&
+      (err.statusCode === 401 ||
+        err.statusCode === 403 ||
+        err.code === 'KEY_REJECTED' ||
+        err.code === 'PROVIDER_AUTH_FAILED' ||
+        err.code === 'INVALID_API_KEY');
     if (row) {
       db.prepare(
         `UPDATE provider_credentials
-         SET status = 'error', last_error = ?, updated_at = ?
+         SET status = ?, last_error = ?, updated_at = ?
          WHERE user_id = ? AND provider_id = ?`
-      ).run(errMsg, new Date().toISOString(), userId, providerId);
+      ).run(isAuthFailure ? 'error' : row.status === 'disconnected' ? 'disconnected' : 'connected', errMsg, new Date().toISOString(), userId, providerId);
     }
     const updated =
       listConnectedProvidersForUser(userId).find((p) => p.providerId === providerId) || null;
@@ -995,7 +1028,9 @@ export async function testProviderEndToEnd(
   // Step 2: Authentication & Model Discovery
   let discoveredModels: DiscoveredCatalogEntry[] = [];
   try {
-    const discovered = await verifyAndDiscoverProvider(opts.providerId, effectiveKey);
+    const discovered = await verifyAndDiscoverProvider(opts.providerId, effectiveKey, {
+      skipModelProbes: true,
+    });
     discoveredModels = discovered.models;
     steps.push({
       step: 'auth',
@@ -1021,14 +1056,22 @@ export async function testProviderEndToEnd(
       /invalid api key|too short|malformed|key.*not valid/i.test(cleanMsg);
     const isAuthFailure =
       friendly.statusCode === 401 ||
-      friendly.statusCode === 403 ||
+      (friendly.statusCode === 403 && friendly.rateLimitCause !== 'provider_restriction') ||
       friendly.code === 'KEY_REJECTED' ||
       friendly.code === 'PROVIDER_AUTH_FAILED';
 
-    const status = isKeyInvalid
+    const status: ProviderConnectionTestResult['status'] = isKeyInvalid
       ? 'Invalid API Key'
       : isAuthFailure
       ? 'Authentication Failed'
+      : friendly.rateLimitCause === 'credits_exhausted' || friendly.statusCode === 402
+      ? 'Credits Exhausted'
+      : friendly.rateLimitCause === 'quota_exhausted'
+      ? 'Quota Exhausted'
+      : friendly.rateLimitCause === 'provider_restriction'
+      ? 'Provider Restricted'
+      : friendly.rateLimitCause === 'rate_limit' || friendly.statusCode === 429
+      ? 'Rate Limit Reached'
       : 'API Request Failed';
 
     steps.push({ step: 'auth', label: 'Authentication', ok: false, detail: cleanMsg });
@@ -1040,6 +1083,10 @@ export async function testProviderEndToEnd(
       statusCode: friendly.statusCode || 400,
       latencyMs: Date.now() - start,
       error: cleanMsg,
+      rateLimitCause: friendly.rateLimitCause,
+      retryAfterSeconds: friendly.retryAfterSeconds,
+      retryAttempts: friendly.retryAttempts,
+      providerMessage: friendly.providerMessage,
       steps,
     };
   }
@@ -1092,6 +1139,11 @@ export async function testProviderEndToEnd(
     (m) => m.providerId === opts.providerId && m.category === 'chat' && m.enabled
   );
   const discoveredChat = discoveredModels.filter((m) => m.category === 'chat');
+  const accessibleModels = discoveredChat.map((m) => ({
+    rawModelId: m.rawModelId,
+    displayName: m.displayName,
+    capability: m.capability,
+  }));
   const preferredSaved = chatCatalog.find((m) => m.isDefault) || chatCatalog[0];
   const targetModel =
     opts.modelId?.trim() || preferredSaved?.rawModelId || discoveredChat[0]?.rawModelId || '';
@@ -1107,6 +1159,7 @@ export async function testProviderEndToEnd(
       statusCode: 404,
       latencyMs: Date.now() - start,
       error: err,
+      accessibleModels,
       steps,
     };
   }
@@ -1115,6 +1168,7 @@ export async function testProviderEndToEnd(
   let fullText = '';
   let fullReasoning = '';
   let sawDone = false;
+  let retryAttempts = 0;
 
   try {
     const stream =
@@ -1155,7 +1209,8 @@ export async function testProviderEndToEnd(
           });
 
     for await (const ev of stream) {
-      if (ev.type === 'token') fullText += ev.text;
+      if (ev.type === 'retry') retryAttempts = Math.max(retryAttempts, ev.attempt);
+      else if (ev.type === 'token') fullText += ev.text;
       else if (ev.type === 'reasoning') fullReasoning += ev.text;
       else if (ev.type === 'done') sawDone = true;
     }
@@ -1164,7 +1219,9 @@ export async function testProviderEndToEnd(
       step: 'api_request',
       label: 'API Request',
       ok: true,
-      detail: `Model ${targetModel} accepted chat completion request`,
+      detail: `Model ${targetModel} accepted chat completion request${
+        retryAttempts > 0 ? ` (after ${retryAttempts} controlled ${retryAttempts === 1 ? 'retry' : 'retries'})` : ''
+      }`,
     });
   } catch (err) {
     const friendly =
@@ -1176,6 +1233,7 @@ export async function testProviderEndToEnd(
             statusCode: 502,
           });
     const cleanMsg = sanitizeSecretText(friendly.message, effectiveKey);
+    const effectiveRetries = friendly.retryAttempts ?? retryAttempts;
 
     if (friendly.code === 'EMPTY_RESPONSE') {
       steps.push({
@@ -1199,21 +1257,52 @@ export async function testProviderEndToEnd(
         modelTested: targetModel,
         latencyMs: Date.now() - start,
         error: cleanMsg,
+        retryAttempts: effectiveRetries || undefined,
+        accessibleModels,
         steps,
       };
     }
 
-    const status =
-      friendly.statusCode === 401 ||
-      friendly.statusCode === 403 ||
-      friendly.code === 'PROVIDER_AUTH_FAILED' ||
-      friendly.code === 'GATEWAY_AUTH_FAILED'
+    const status: ProviderConnectionTestResult['status'] =
+      friendly.rateLimitCause === 'credits_exhausted' || friendly.statusCode === 402
+        ? 'Credits Exhausted'
+        : friendly.rateLimitCause === 'quota_exhausted'
+        ? 'Quota Exhausted'
+        : friendly.rateLimitCause === 'provider_restriction'
+        ? 'Provider Restricted'
+        : friendly.rateLimitCause === 'rate_limit' || friendly.statusCode === 429
+        ? 'Rate Limit Reached'
+        : friendly.statusCode === 401 ||
+          (friendly.statusCode === 403 && friendly.rateLimitCause !== 'provider_restriction') ||
+          friendly.code === 'PROVIDER_AUTH_FAILED' ||
+          friendly.code === 'GATEWAY_AUTH_FAILED'
         ? 'Authentication Failed'
         : friendly.statusCode === 404 ||
           friendly.code === 'MODEL_NOT_FOUND' ||
           friendly.code === 'MODEL_UNAVAILABLE'
         ? 'Model Not Found'
         : 'API Request Failed';
+
+    // Never mark a valid saved provider as disconnected on rate limit / quota / credits / model error
+    if (!suppliedKey && savedRow) {
+      const keepConnected =
+        status === 'Rate Limit Reached' ||
+        status === 'Credits Exhausted' ||
+        status === 'Quota Exhausted' ||
+        status === 'Provider Restricted' ||
+        status === 'Model Not Found';
+      if (keepConnected) {
+        try {
+          getMarcoDb()
+            .prepare(
+              "UPDATE provider_credentials SET status = 'connected', last_error = ?, last_verified_at = ? WHERE user_id = ? AND provider_id = ?"
+            )
+            .run(cleanMsg, new Date().toISOString(), userId, opts.providerId);
+        } catch {
+          // Ignore DB error
+        }
+      }
+    }
 
     steps.push({
       step: 'api_request',
@@ -1230,6 +1319,11 @@ export async function testProviderEndToEnd(
       modelTested: targetModel,
       latencyMs: Date.now() - start,
       error: cleanMsg,
+      rateLimitCause: friendly.rateLimitCause,
+      retryAfterSeconds: friendly.retryAfterSeconds,
+      retryAttempts: effectiveRetries || undefined,
+      providerMessage: friendly.providerMessage,
+      accessibleModels,
       steps,
     };
   }
@@ -1248,6 +1342,8 @@ export async function testProviderEndToEnd(
       modelTested: targetModel,
       latencyMs: Date.now() - start,
       error: err,
+      retryAttempts: retryAttempts || undefined,
+      accessibleModels,
       steps,
     };
   }
@@ -1271,6 +1367,8 @@ export async function testProviderEndToEnd(
       modelTested: targetModel,
       latencyMs: Date.now() - start,
       error: err,
+      retryAttempts: retryAttempts || undefined,
+      accessibleModels,
       steps,
     };
   }
@@ -1301,6 +1399,8 @@ export async function testProviderEndToEnd(
     modelTested: targetModel,
     latencyMs: Date.now() - start,
     responsePreview: sanitizeSecretText(effectiveOutput, effectiveKey).slice(0, 120),
+    retryAttempts: retryAttempts || undefined,
+    accessibleModels,
     steps,
   };
 }

@@ -1022,47 +1022,99 @@ export default function App() {
                 latest.centralAi?.configured && latest.centralAi.models.some((m) => m.enabled)
               );
 
-              if (activeConversation.messages.length === 0) {
-                if (preferred?.providerId) {
-                  const targetProv = merged.find((p) => p.id === preferred.providerId);
-                  if (targetProv?.connected) {
-                    const chatModels = targetProv.models.filter(isChatCapableModel);
-                    const matched =
-                      (preferred.modelId &&
-                        chatModels.find((m) => m.id === preferred.modelId)) ||
-                      chatModels[0];
-                    if (matched) {
-                      handleUpdateConversation({
-                        ...activeConversation,
-                        providerId: targetProv.id,
-                        modelId: matched.id,
-                      });
-                      return;
-                    }
+              const currentProvObj = merged.find((p) => p.id === activeConversation.providerId);
+              const currentProvConnected =
+                (activeConversation.providerId === 'openrouter' && isCentralOk) ||
+                Boolean(currentProvObj?.connected && currentProvObj.models.some(isChatCapableModel));
+
+              const currentModelValid =
+                Boolean(activeConversation.modelId) &&
+                (activeConversation.providerId === 'openrouter'
+                  ? Boolean(
+                      isCentralOk &&
+                        latest.centralAi?.models.some(
+                          (m) => m.enabled && m.id === activeConversation.modelId
+                        )
+                    )
+                  : Boolean(
+                      currentProvObj?.connected &&
+                        currentProvObj.models.some(
+                          (m) => isChatCapableModel(m) && m.id === activeConversation.modelId
+                        )
+                    ));
+
+              if (
+                preferred?.providerId &&
+                (preferred.forceSwitch ||
+                  !currentProvConnected ||
+                  !currentModelValid ||
+                  !activeConversation.modelId)
+              ) {
+                const targetProv = merged.find((p) => p.id === preferred.providerId);
+                if (targetProv?.connected) {
+                  const chatModels = targetProv.models.filter(isChatCapableModel);
+                  const matched =
+                    (preferred.modelId &&
+                      chatModels.find((m) => m.id === preferred.modelId)) ||
+                    chatModels.find((m) =>
+                      latest.catalogModels.some(
+                        (c) =>
+                          c.providerId === targetProv.id &&
+                          c.rawModelId === m.id &&
+                          c.isDefault &&
+                          c.enabled
+                      )
+                    ) ||
+                    chatModels[0];
+                  if (matched) {
+                    handleUpdateConversation({
+                      ...activeConversation,
+                      providerId: targetProv.id,
+                      modelId: matched.id,
+                    });
+                    return;
                   }
                 }
+              }
 
-                const currentProvConnected =
-                  (activeConversation.providerId === 'openrouter' && isCentralOk) ||
-                  merged.some(
-                    (p) =>
-                      p.id === activeConversation.providerId &&
-                      p.connected &&
-                      p.models.some(isChatCapableModel)
-                  );
-                if (!currentProvConnected || !activeConversation.modelId) {
-                  const picked = pickDefaultChatModel(
-                    settings,
-                    merged,
-                    latest.centralAi,
-                    latest.catalogModels
-                  );
+              // If active provider (e.g. Gemini) is connected but current model was removed/invalid, stay on that same provider
+              if (currentProvConnected && !currentModelValid && currentProvObj) {
+                const sameProvChat = currentProvObj.models.filter(isChatCapableModel);
+                const sameProvDefault =
+                  sameProvChat.find((m) =>
+                    latest.catalogModels.some(
+                      (c) =>
+                        c.providerId === currentProvObj.id &&
+                        c.rawModelId === m.id &&
+                        c.isDefault &&
+                        c.enabled
+                    )
+                  ) || sameProvChat[0];
+                if (sameProvDefault) {
                   handleUpdateConversation({
                     ...activeConversation,
-                    providerId: picked.providerId,
-                    modelId: picked.modelId,
+                    providerId: currentProvObj.id,
+                    modelId: sameProvDefault.id,
                   });
+                  return;
                 }
+              }
+
+              if (
+                activeConversation.messages.length === 0 &&
+                (!currentProvConnected || !currentModelValid || !activeConversation.modelId)
+              ) {
+                const picked = pickDefaultChatModel(
+                  settings,
+                  merged,
+                  latest.centralAi,
+                  latest.catalogModels
+                );
+                handleUpdateConversation({
+                  ...activeConversation,
+                  providerId: picked.providerId,
+                  modelId: picked.modelId,
+                });
               }
             }}
             onWorkspaceDataChanged={async () => {
@@ -1105,16 +1157,50 @@ export default function App() {
             const isCentralOk = Boolean(
               latest.centralAi?.configured && latest.centralAi.models.some((m) => m.enabled)
             );
+            const currentProvObj = merged.find((p) => p.id === activeConversation.providerId);
             const currentProvConnected =
               (activeConversation.providerId === 'openrouter' && isCentralOk) ||
-              merged.some(
-                (p) =>
-                  p.id === activeConversation.providerId &&
-                  p.connected &&
-                  p.models.some(isChatCapableModel)
-              );
+              Boolean(currentProvObj?.connected && currentProvObj.models.some(isChatCapableModel));
+            const currentModelValid =
+              Boolean(activeConversation.modelId) &&
+              (activeConversation.providerId === 'openrouter'
+                ? Boolean(
+                    isCentralOk &&
+                      latest.centralAi?.models.some(
+                        (m) => m.enabled && m.id === activeConversation.modelId
+                      )
+                  )
+                : Boolean(
+                    currentProvObj?.connected &&
+                      currentProvObj.models.some(
+                        (m) => isChatCapableModel(m) && m.id === activeConversation.modelId
+                      )
+                  ));
+
+            if (currentProvConnected && !currentModelValid && currentProvObj && activeConversation.messages.length === 0) {
+              const sameProvChat = currentProvObj.models.filter(isChatCapableModel);
+              const sameProvDefault =
+                sameProvChat.find((m) =>
+                  latest.catalogModels.some(
+                    (c) =>
+                      c.providerId === currentProvObj.id &&
+                      c.rawModelId === m.id &&
+                      c.isDefault &&
+                      c.enabled
+                  )
+                ) || sameProvChat[0];
+              if (sameProvDefault) {
+                handleUpdateConversation({
+                  ...activeConversation,
+                  providerId: currentProvObj.id,
+                  modelId: sameProvDefault.id,
+                });
+                return;
+              }
+            }
+
             if (
-              (!currentProvConnected || !activeConversation.modelId) &&
+              (!currentProvConnected || !currentModelValid || !activeConversation.modelId) &&
               activeConversation.messages.length === 0
             ) {
               const picked = pickDefaultChatModel(

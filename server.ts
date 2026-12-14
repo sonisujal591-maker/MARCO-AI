@@ -162,7 +162,12 @@ export async function createMarcoApp(options?: {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, centralAiConfigured: false });
+    try {
+      getMarcoDb().prepare('SELECT 1').get();
+      res.json({ ok: true, db: 'ok', centralAiConfigured: false });
+    } catch {
+      res.status(503).json({ ok: false, db: 'error', centralAiConfigured: false });
+    }
   });
 
   /* --------------------- Authentication & Workspace API -------------------- */
@@ -268,19 +273,33 @@ export async function createMarcoApp(options?: {
         err instanceof ProviderFriendlyError
           ? err.message
           : 'Could not verify that API key.';
+      if (err instanceof ProviderFriendlyError && err.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      }
       logInfo('proxy_discover', {
         statusCode,
         provider: providerId,
         latencyMs: Date.now() - start,
         errorType,
       });
-      return res.status(statusCode).json({ error: msg, code: errorType });
+      return res.status(statusCode).json({
+        error: msg,
+        code: errorType,
+        ...(err instanceof ProviderFriendlyError
+          ? {
+              rateLimitCause: err.rateLimitCause,
+              retryAfterSeconds: err.retryAfterSeconds,
+              retryAttempts: err.retryAttempts,
+              providerMessage: err.providerMessage,
+            }
+          : {}),
+      });
     }
   });
 
   /* ------------------------ Protected SSE Chat Proxy ----------------------- */
 
-  app.post('/api/chat', requireAuth, ipRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+  const handleChatStream = async (req: AuthenticatedRequest, res: Response) => {
     const start = Date.now();
     const parsed = chatRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -360,7 +379,15 @@ export async function createMarcoApp(options?: {
         },
       })) {
         if (controller.signal.aborted) break;
-        if (ev.type === 'reasoning') {
+        if (ev.type === 'retry') {
+          writeSse('retry', {
+            attempt: ev.attempt,
+            maxRetries: ev.maxRetries,
+            waitMs: ev.waitMs,
+            retryAfterSeconds: ev.retryAfterSeconds,
+            message: ev.message,
+          });
+        } else if (ev.type === 'reasoning') {
           writeSse('reasoning', { text: ev.text });
         } else if (ev.type === 'token') {
           writeSse('token', { text: ev.text });
@@ -387,28 +414,189 @@ export async function createMarcoApp(options?: {
       });
     } catch (err) {
       const errorCode = err instanceof ProviderFriendlyError ? err.code : 'CHAT_ERROR';
+      const statusCode = err instanceof ProviderFriendlyError ? err.statusCode : 500;
       const errorMsg =
         err instanceof ProviderFriendlyError
           ? err.message
           : 'Could not complete chat response. Please try again.';
       logError('proxy_chat_stream_error', {
-        statusCode: err instanceof ProviderFriendlyError ? err.statusCode : 500,
+        statusCode,
         provider: providerId,
+        model: modelId,
         latencyMs: Date.now() - start,
         errorType: errorCode,
+        ...(err instanceof ProviderFriendlyError && err.providerMessage
+          ? { providerMessage: err.providerMessage }
+          : {}),
       });
       writeSse('error', {
         message: errorMsg,
         code: errorCode,
+        statusCode,
         providerId,
         modelHidden: err instanceof ProviderFriendlyError ? Boolean(err.runtimeHideReason) : false,
+        rateLimitCause: err instanceof ProviderFriendlyError ? err.rateLimitCause : undefined,
+        retryAfterSeconds: err instanceof ProviderFriendlyError ? err.retryAfterSeconds : undefined,
+        retryAttempts: err instanceof ProviderFriendlyError ? err.retryAttempts : undefined,
+        providerMessage: err instanceof ProviderFriendlyError ? err.providerMessage : undefined,
       });
     } finally {
       if (!res.writableEnded) {
         res.end();
       }
     }
-  });
+  };
+
+  app.post('/api/chat', requireAuth, ipRateLimiter, handleChatStream);
+  app.post('/api/chat/stream', requireAuth, ipRateLimiter, handleChatStream);
+
+  app.post(
+    '/api/chat/completions',
+    requireAuth,
+    ipRateLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const start = Date.now();
+      const parsed = chatRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Invalid chat payload.',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+
+      const {
+        providerId,
+        modelId,
+        messages,
+        temperature,
+        maxTokens,
+        topP,
+        systemPrompt,
+        useWebSearch,
+        byokKey,
+        searchKey,
+        searchProvider,
+      } = parsed.data;
+
+      const controller = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          controller.abort();
+        }
+      });
+
+      const userId = req.authUser!.id;
+      let effectiveSystemPrompt = withMarcoCreatorIdentity(systemPrompt);
+      let sources: SearchSource[] = [];
+      let content = '';
+      let reasoning = '';
+      let promptTokens: number | undefined;
+      let completionTokens: number | undefined;
+
+      try {
+        if (useWebSearch) {
+          const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
+          if (lastUserMsg?.content) {
+            const searchResult = await runWebSearchStateless({
+              userId,
+              query: lastUserMsg.content,
+              searchKey,
+              searchProvider,
+            }).catch(() => null);
+            if (searchResult && searchResult.sources.length > 0) {
+              sources = searchResult.sources;
+              effectiveSystemPrompt = `${effectiveSystemPrompt}\n\n${searchResult.contextText}`;
+            }
+          }
+        }
+
+        for await (const ev of streamStatelessProviderChat({
+          userId,
+          providerId,
+          modelId,
+          messages,
+          byokKey,
+          streamOptions: {
+            temperature,
+            maxTokens,
+            topP,
+            systemPrompt: effectiveSystemPrompt,
+            signal: controller.signal,
+          },
+        })) {
+          if (controller.signal.aborted) break;
+          if (ev.type === 'reasoning') reasoning += ev.text;
+          else if (ev.type === 'token') content += ev.text;
+          else if (ev.type === 'done') {
+            promptTokens = ev.promptTokens;
+            completionTokens = ev.completionTokens;
+          }
+        }
+
+        if (!content.trim()) {
+          return res.status(502).json({
+            error: 'Provider returned an empty completion response.',
+            code: 'EMPTY_RESPONSE',
+            providerId,
+          });
+        }
+
+        incrementUserDailyUsage(userId);
+        logInfo('proxy_chat_completion', {
+          statusCode: 200,
+          provider: providerId,
+          latencyMs: Date.now() - start,
+        });
+
+        return res.json({
+          ok: true,
+          providerId,
+          modelId,
+          content,
+          ...(reasoning ? { reasoning } : {}),
+          sources,
+          usage: {
+            promptTokens,
+            completionTokens,
+          },
+          ms: Date.now() - start,
+        });
+      } catch (err) {
+        const statusCode = err instanceof ProviderFriendlyError ? err.statusCode : 500;
+        const code = err instanceof ProviderFriendlyError ? err.code : 'CHAT_ERROR';
+        const error =
+          err instanceof ProviderFriendlyError
+            ? err.message
+            : 'Could not complete chat response. Please try again.';
+        if (err instanceof ProviderFriendlyError && err.retryAfterSeconds) {
+          res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        }
+        logError('proxy_chat_completion_error', {
+          statusCode,
+          provider: providerId,
+          model: modelId,
+          latencyMs: Date.now() - start,
+          errorType: code,
+          ...(err instanceof ProviderFriendlyError && err.providerMessage
+            ? { providerMessage: err.providerMessage }
+            : {}),
+        });
+        return res.status(statusCode).json({
+          error,
+          code,
+          providerId,
+          ...(err instanceof ProviderFriendlyError
+            ? {
+                rateLimitCause: err.rateLimitCause,
+                retryAfterSeconds: err.retryAfterSeconds,
+                retryAttempts: err.retryAttempts,
+                providerMessage: err.providerMessage,
+              }
+            : {}),
+        });
+      }
+    }
+  );
 
   /* ------------------------ Protected Image & Utilities -------------------- */
 
@@ -451,13 +639,26 @@ export async function createMarcoApp(options?: {
         err instanceof ProviderFriendlyError
           ? err.message
           : 'Could not generate an image right now.';
+      if (err instanceof ProviderFriendlyError && err.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(err.retryAfterSeconds));
+      }
       logInfo('proxy_image', {
         statusCode,
         provider: parsed.data.providerId || 'image',
         latencyMs: Date.now() - start,
         errorType,
       });
-      return res.status(statusCode).json({ error: msg, code: errorType });
+      return res.status(statusCode).json({
+        error: msg,
+        code: errorType,
+        ...(err instanceof ProviderFriendlyError
+          ? {
+              rateLimitCause: err.rateLimitCause,
+              retryAfterSeconds: err.retryAfterSeconds,
+              providerMessage: err.providerMessage,
+            }
+          : {}),
+      });
     }
   });
 
@@ -533,6 +734,18 @@ export async function createMarcoApp(options?: {
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.', code: 'NOT_FOUND' });
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    logError('api_unhandled_error', {
+      statusCode: 500,
+      provider: 'server',
+      latencyMs: 0,
+      errorType: err instanceof Error ? err.name : 'INTERNAL_ERROR',
+    });
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
   });
 
   /* --------------------- Static Production / Vite Dev ----------------------- */
