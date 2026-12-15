@@ -13,7 +13,7 @@ import {
   verifyRazorpayPaymentSchema,
 } from '../shared/schemas';
 import { ProviderFriendlyError } from './adapters/types';
-import { type AuthenticatedRequest, getUserBillingStatus, recordAudit, requireAuth } from './auth';
+import { type AuthenticatedRequest, getUserBillingStatus, isVerifiedOwnerUser, recordAudit, requireAuth } from './auth';
 import {
   cancelUserSubscription,
   createRazorpayCheckoutOrder,
@@ -46,9 +46,9 @@ import {
 } from './razorpayService';
 
 function requireAdminRole(req: AuthenticatedRequest, res: Response): boolean {
-  if (!req.authUser || req.authUser.role !== 'admin') {
+  if (!req.authUser || !isVerifiedOwnerUser(req.authUser)) {
     res.status(403).json({
-      error: 'Administrator access required.',
+      error: 'Owner Admin access required. Only the verified owner account can access this area.',
       code: 'ADMIN_REQUIRED',
     });
     return false;
@@ -224,7 +224,7 @@ export function createBillingRouter(): Router {
     if (!pdf) {
       return res.status(404).json({ error: 'Invoice not found.', code: 'NOT_FOUND' });
     }
-    if (pdf.userId !== req.authUser!.id && req.authUser!.role !== 'admin') {
+    if (pdf.userId !== req.authUser!.id && !isVerifiedOwnerUser(req.authUser)) {
       return res.status(403).json({ error: 'Access denied to this invoice.', code: 'FORBIDDEN' });
     }
     res.setHeader('Content-Type', 'application/pdf');

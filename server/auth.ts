@@ -206,6 +206,7 @@ export function dbRowToUserPublic(row: DbUserRow): UserPublic {
     emailVerified: Boolean(row.email_verified),
     authProvider: (row.auth_provider as AuthProviderKind) || 'password',
     role: row.role,
+    isOwnerAdmin: isVerifiedOwnerUser(row),
     hasPassword: Boolean(row.password_hash),
     disabled: Boolean(row.disabled),
     createdAt: row.created_at,
@@ -521,23 +522,71 @@ export function getUserRowById(id: string): DbUserRow | undefined {
   return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as DbUserRow | undefined;
 }
 
-export function determineUserRole(email: string, _forceAdmin = false): UserRole {
-  const targetEmail = (email || '').trim().toLowerCase();
-  if (targetEmail === 'sonisujal591@gmail.com') {
-    return 'admin';
+export function getConfiguredOwnerUserId(): string | null {
+  const envId = process.env.MARCO_OWNER_USER_ID?.trim();
+  return envId ? envId : null;
+}
+
+export function getConfiguredOwnerEmail(): string {
+  const envEmail = process.env.MARCO_OWNER_EMAIL?.trim() || process.env.ADMIN_EMAIL?.trim();
+  return (envEmail || 'sonisujal591@gmail.com').toLowerCase();
+}
+
+export function getSystemOwnerConfig(): { owner_user_id: string | null; owner_email: string | null } {
+  const db = getMarcoDb();
+  try {
+    const row = db.prepare('SELECT owner_user_id, owner_email FROM system_owner_config WHERE id = ?').get('default') as
+      | { owner_user_id: string | null; owner_email: string | null }
+      | undefined;
+    return row || { owner_user_id: null, owner_email: null };
+  } catch {
+    return { owner_user_id: null, owner_email: null };
   }
+}
+
+export function bindSystemOwner(userId: string, email: string): void {
+  const db = getMarcoDb();
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO system_owner_config (id, owner_user_id, owner_email, bound_at)
+     VALUES ('default', ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET owner_user_id = ?, owner_email = ?, bound_at = ?`
+  ).run(userId, email.toLowerCase(), nowIso, userId, email.toLowerCase(), nowIso);
+}
+
+export function isVerifiedOwnerUser(userOrRow: { id: string; email: string; role: string; disabled?: number | boolean } | null | undefined): boolean {
+  if (!userOrRow || userOrRow.disabled || userOrRow.role !== 'admin') {
+    return false;
+  }
+  const configuredId = getConfiguredOwnerUserId();
+  if (configuredId) {
+    return userOrRow.id === configuredId;
+  }
+  const config = getSystemOwnerConfig();
+  if (config.owner_user_id) {
+    return userOrRow.id === config.owner_user_id;
+  }
+  const configuredEmail = getConfiguredOwnerEmail();
+  if (userOrRow.email.toLowerCase() === configuredEmail) {
+    bindSystemOwner(userOrRow.id, userOrRow.email);
+    return true;
+  }
+  if (needsAdminBootstrap()) {
+    bindSystemOwner(userOrRow.id, userOrRow.email);
+    return true;
+  }
+  return false;
+}
+
+export function determineUserRole(_email: string, _forceAdmin = false): UserRole {
   return 'user';
 }
 
 export function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   requireAuth(req, res, () => {
-    if (
-      !req.authUser ||
-      req.authUser.email.toLowerCase() !== 'sonisujal591@gmail.com' ||
-      req.authUser.role !== 'admin'
-    ) {
+    if (!req.authUser || !isVerifiedOwnerUser(req.authUser)) {
       return res.status(403).json({
-        error: 'Super Admin access required.',
+        error: 'Owner Admin access required. Only the verified owner account can access this area.',
         code: 'ADMIN_REQUIRED',
       });
     }

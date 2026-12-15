@@ -501,7 +501,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span className="truncate">{strings.settings}</span>
         </button>
 
-        {currentUser?.role === 'admin' && (
+        {currentUser?.isOwnerAdmin && (
           <button
             type="button"
             onClick={() => {

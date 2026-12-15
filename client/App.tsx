@@ -243,17 +243,20 @@ export default function App() {
   const [guestConfig, setGuestConfig] = useState<GuestConfig>(DEFAULT_GUEST_CONFIG);
   const [focusComposerSignal, setFocusComposerSignal] = useState(0);
 
+  const [errorModalMessage, setErrorModalMessage] = useState<string | null>(null);
+
   const initialRequestedView = useMemo<AppView>(() => {
     const pathname = window.location.pathname;
+    if (pathname.startsWith('/admin')) {
+      return pathname === '/admin/pricing' ? 'admin_pricing' : 'admin';
+    }
     if (pathname === '/login' || pathname === '/signup') return 'auth';
     if (pathname === '/billing/success') return 'billing_success';
     if (pathname === '/dashboard/billing') return 'billing_dashboard';
-    if (pathname === '/admin/pricing') return 'admin_pricing';
     if (pathname === '/pricing') return 'pricing';
     if (pathname === '/games') return 'games';
     if (pathname === '/video') return 'video';
     if (pathname === '/settings') return 'settings';
-    if (pathname === '/admin') return 'admin';
     if (pathname === '/chat') return 'chat';
     return 'hero';
   }, []);
@@ -569,7 +572,12 @@ export default function App() {
         setBilling(status.billing ?? null);
         await hydrateAuthenticatedWorkspace(status.user);
         if (!active) return;
-        const nextView = initialRequestedView === 'auth' ? 'chat' : initialRequestedView;
+        let nextView = initialRequestedView === 'auth' ? 'chat' : initialRequestedView;
+        if ((nextView === 'admin' || nextView === 'admin_pricing') && !status.user.isOwnerAdmin) {
+          setErrorModalMessage('Access Denied: Owner Admin privileges are required to access the admin panel.');
+          nextView = 'chat';
+          window.history.replaceState({}, '', '/chat');
+        }
         navigateView(nextView);
       } else {
         setCurrentUser(null);
@@ -991,11 +999,25 @@ export default function App() {
             onOpenSettings={() => navigateView('settings')}
           />
         </Suspense>
-      ) : view === 'admin_pricing' && currentUser?.role === 'admin' ? (
+      ) : (view === 'admin' || view === 'admin_pricing') && !currentUser?.isOwnerAdmin ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 bg-[#050507] text-white">
+          <div className="max-w-md w-full bg-[#12131A] border border-red-500/30 rounded-2xl p-6 text-center space-y-4 shadow-2xl">
+            <div className="w-12 h-12 rounded-full bg-red-500/10 text-red-400 flex items-center justify-center mx-auto text-xl">⚠️</div>
+            <h2 className="text-lg font-semibold">Access Denied (403)</h2>
+            <p className="text-sm text-slate-400">Owner Admin privileges are required to view this panel.</p>
+            <button
+              onClick={() => { setView('chat'); window.history.replaceState({}, '', '/chat'); }}
+              className="w-full py-2.5 bg-gradient-to-r from-orange-500 to-amber-500 text-white font-medium rounded-xl hover:opacity-90 transition-all cursor-pointer"
+            >
+              Return to Chat
+            </button>
+          </div>
+        </div>
+      ) : view === 'admin_pricing' && currentUser?.isOwnerAdmin ? (
         <Suspense fallback={<LazyFallback />}>
           <AdminPricingView onClose={() => navigateView('chat')} />
         </Suspense>
-      ) : view === 'admin' && currentUser?.role === 'admin' ? (
+      ) : view === 'admin' && currentUser?.isOwnerAdmin ? (
         <Suspense fallback={<LazyFallback />}>
           <AdminPanelView
             currentUser={{
@@ -1316,6 +1338,24 @@ export default function App() {
             }}
           />
         </Suspense>
+      )}
+
+      {errorModalMessage && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="bg-[#12131A] border border-slate-800 rounded-2xl max-w-md w-full p-6 text-white space-y-4 shadow-2xl animate-in fade-in zoom-in-95">
+            <div className="w-10 h-10 rounded-full bg-red-500/10 text-red-400 flex items-center justify-center text-lg">⚠️</div>
+            <h3 className="text-base font-semibold">Access Notice</h3>
+            <p className="text-sm text-slate-300">{errorModalMessage}</p>
+            <div className="flex justify-end pt-2">
+              <button
+                onClick={() => setErrorModalMessage(null)}
+                className="px-4 py-2 bg-orange-500 hover:bg-orange-600 text-white text-sm font-medium rounded-xl transition-all cursor-pointer"
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

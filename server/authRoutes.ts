@@ -15,11 +15,14 @@ import {
 import { getStatelessWorkspaceConfig } from './adapters';
 import {
   type AuthenticatedRequest,
+  bindSystemOwner,
   clearLoginLockout,
   createSessionForUser,
   createUserAccount,
   dbRowToUserPublic,
   determineUserRole,
+  getConfiguredOwnerEmail,
+  getConfiguredOwnerUserId,
   getUserBillingStatus,
   getUserRowByEmail,
   getUserRowByGoogleSub,
@@ -27,6 +30,7 @@ import {
   getUserRowByPhone,
   hashPassword,
   isLoginLockedOut,
+  isVerifiedOwnerUser,
   needsAdminBootstrap,
   normalizeE164Phone,
   recordAudit,
@@ -95,7 +99,23 @@ export function createAuthRouter(): Router {
     return res.json(buildAuthEnvelope(req));
   });
 
+  function checkPrivilegeEscalationAttempt(req: Request, res: Response): boolean {
+    if (!req.body || typeof req.body !== 'object') return false;
+    const forbidden = ['role', 'isAdmin', 'isOwner', 'isOwnerAdmin', 'owner', 'ownerUserId', 'disabled', 'plan'];
+    for (const key of forbidden) {
+      if (Object.prototype.hasOwnProperty.call(req.body, key)) {
+        res.status(403).json({
+          error: `Privilege escalation attempt detected. Field '${key}' cannot be submitted by clients.`,
+          code: 'PRIVILEGE_ESCALATION_FORBIDDEN',
+        });
+        return true;
+      }
+    }
+    return false;
+  }
+
   router.post('/bootstrap', authRateLimiter, async (req: Request, res: Response) => {
+    if (checkPrivilegeEscalationAttempt(req, res)) return;
     if (!needsAdminBootstrap()) {
       return res.status(409).json({
         error: 'Administrator account already exists. Please sign in.',
@@ -112,6 +132,14 @@ export function createAuthRouter(): Router {
     }
 
     const { name, email, password, countryCode, phoneNumber } = parsed.data;
+    const configuredOwnerEmail = getConfiguredOwnerEmail();
+    if (configuredOwnerEmail && email.trim().toLowerCase() !== configuredOwnerEmail) {
+      return res.status(403).json({
+        error: `Bootstrap email must match configured owner email (${configuredOwnerEmail}).`,
+        code: 'OWNER_EMAIL_MISMATCH',
+      });
+    }
+
     const phoneE164 =
       countryCode && phoneNumber ? normalizeE164Phone(countryCode, phoneNumber) : null;
     const passwordHash = await hashPassword(password);
@@ -126,6 +154,8 @@ export function createAuthRouter(): Router {
       emailVerified: true,
       authProvider: 'password',
     });
+
+    bindSystemOwner(user.id, user.email);
 
     recordAudit({
       actorUserId: user.id,
@@ -146,6 +176,7 @@ export function createAuthRouter(): Router {
   });
 
   router.post('/signup/email', authRateLimiter, async (req: Request, res: Response) => {
+    if (checkPrivilegeEscalationAttempt(req, res)) return;
     const parsed = emailSignupSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
@@ -184,7 +215,7 @@ export function createAuthRouter(): Router {
     }
 
     const passwordHash = await hashPassword(password);
-    const role = needsAdminBootstrap() ? 'admin' : determineUserRole(email);
+    const role = 'user';
     const user = createUserAccount({
       email,
       name,
@@ -389,6 +420,7 @@ export function createAuthRouter(): Router {
   });
 
   router.post('/signup/phone', authRateLimiter, async (req: Request, res: Response) => {
+    if (checkPrivilegeEscalationAttempt(req, res)) return;
     const parsed = phoneSignupCompleteSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
@@ -433,7 +465,7 @@ export function createAuthRouter(): Router {
     }
 
     const passwordHash = password ? await hashPassword(password) : null;
-    const role = needsAdminBootstrap() ? 'admin' : determineUserRole(effectiveEmail);
+    const role = 'user';
     const user = createUserAccount({
       email: effectiveEmail,
       name,
@@ -608,7 +640,8 @@ export function createAuthRouter(): Router {
         ).run(info.sub, info.emailVerified ? 1 : 0, info.name, row.id);
         row = getUserRowById(row.id)!;
       } else {
-        const role = needsAdminBootstrap() ? 'admin' : determineUserRole(info.email);
+        const isBootstrapOwner = needsAdminBootstrap() && (!getConfiguredOwnerEmail() || info.email.toLowerCase() === getConfiguredOwnerEmail());
+        const role = isBootstrapOwner ? 'admin' : 'user';
         const created = createUserAccount({
           email: info.email,
           name: info.name,
@@ -618,6 +651,9 @@ export function createAuthRouter(): Router {
           authProvider: 'google',
           googleSub: info.sub,
         });
+        if (isBootstrapOwner) {
+          bindSystemOwner(created.id, created.email);
+        }
         recordAudit({
           actorUserId: created.id,
           actorEmail: created.email,
@@ -759,6 +795,7 @@ export function createAuthRouter(): Router {
   );
 
   router.post('/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (checkPrivilegeEscalationAttempt(req, res)) return;
     const parsed = profileUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({

@@ -24,8 +24,12 @@ import type {
 import { ProviderFriendlyError } from './adapters/types';
 import {
   type AuthenticatedRequest,
+  getConfiguredOwnerUserId,
+  getSystemOwnerConfig,
   getUserBillingStatus,
+  isVerifiedOwnerUser,
   recordAudit,
+  requireAdmin,
   requireAuth,
 } from './auth';
 import {
@@ -675,17 +679,11 @@ export function createWorkspaceRouter(): Router {
 
   /* --------------------- Admin Centralized AI Configuration ---------------- */
 
-  router.get('/admin/ai-config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.authUser!.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-    }
+  router.get('/admin/ai-config', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     return res.json({ config: getCentralAiAdminConfig(req.authUser!.id) });
   });
 
-  router.put('/admin/ai-config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.authUser!.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-    }
+  router.put('/admin/ai-config', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const parsed = adminCentralAiConfigSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
@@ -705,13 +703,8 @@ export function createWorkspaceRouter(): Router {
 
   router.post(
     '/admin/ai-config/test',
-    requireAuth,
+    requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.authUser!.role !== 'admin') {
-        return res
-          .status(403)
-          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-      }
       const report = await testCentralGatewayModels(req.authUser!.id);
       return res.json(report);
     }
@@ -719,10 +712,7 @@ export function createWorkspaceRouter(): Router {
 
   /* ---------------- Admin Universal API Provider Registry ------------------ */
 
-  router.get('/admin/providers', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.authUser!.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-    }
+  router.get('/admin/providers', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.authUser!.id;
     return res.json({
       supportedProviders: UNIVERSAL_PROVIDERS,
@@ -733,14 +723,8 @@ export function createWorkspaceRouter(): Router {
 
   router.post(
     '/admin/providers/connect',
-    requireAuth,
+    requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.authUser!.role !== 'admin') {
-        return res
-          .status(403)
-          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-      }
-
       const parsed = adminConnectProviderSchema.safeParse(req.body);
       if (!parsed.success) {
         return res.status(400).json({
@@ -792,13 +776,8 @@ export function createWorkspaceRouter(): Router {
 
   router.post(
     '/admin/providers/:providerId/reverify',
-    requireAuth,
+    requireAdmin,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (req.authUser!.role !== 'admin') {
-        return res
-          .status(403)
-          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-      }
       const parsedId = integrationKeySchema.safeParse(req.params.providerId);
       if (!parsedId.success) {
         return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
@@ -810,13 +789,8 @@ export function createWorkspaceRouter(): Router {
 
   router.post(
     '/admin/providers/:providerId/disconnect',
-    requireAuth,
+    requireAdmin,
     (req: AuthenticatedRequest, res: Response) => {
-      if (req.authUser!.role !== 'admin') {
-        return res
-          .status(403)
-          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-      }
       const parsedId = integrationKeySchema.safeParse(req.params.providerId);
       if (!parsedId.success) {
         return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
@@ -838,13 +812,8 @@ export function createWorkspaceRouter(): Router {
 
   router.delete(
     '/admin/providers/:providerId',
-    requireAuth,
+    requireAdmin,
     (req: AuthenticatedRequest, res: Response) => {
-      if (req.authUser!.role !== 'admin') {
-        return res
-          .status(403)
-          .json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-      }
       const parsedId = integrationKeySchema.safeParse(req.params.providerId);
       if (!parsedId.success) {
         return res.status(400).json({ error: 'Invalid provider ID.', code: 'VALIDATION_ERROR' });
@@ -861,17 +830,11 @@ export function createWorkspaceRouter(): Router {
     }
   );
 
-  router.get('/admin/models', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.authUser!.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-    }
+  router.get('/admin/models', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     return res.json({ models: listCatalogModelsForUser(req.authUser!.id) });
   });
 
-  router.patch('/admin/models/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.authUser!.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator access required.', code: 'ADMIN_REQUIRED' });
-    }
+  router.patch('/admin/models/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
     const parsed = adminModelUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({
@@ -884,6 +847,70 @@ export function createWorkspaceRouter(): Router {
       return res.status(404).json({ error: 'Catalog model not found.', code: 'NOT_FOUND' });
     }
     return res.json({ ok: true, model: updated });
+  });
+
+  router.get('/admin/users', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const rows = db.prepare('SELECT id, email, name, role, disabled, created_at, last_login_at FROM users ORDER BY created_at DESC').all() as Array<any>;
+    const users = rows.map((r) => ({
+      id: r.id,
+      email: r.email,
+      name: r.name,
+      role: r.role,
+      disabled: Boolean(r.disabled),
+      createdAt: r.created_at,
+      lastLoginAt: r.last_login_at,
+      isOwnerAdmin: isVerifiedOwnerUser(r),
+    }));
+    const ownerConfig = getSystemOwnerConfig();
+    return res.json({
+      users,
+      ownerUserId: getConfiguredOwnerUserId() || ownerConfig.owner_user_id || null,
+    });
+  });
+
+  router.patch('/admin/users/:userId/status', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.params.userId;
+    const { disabled } = req.body;
+    if (typeof disabled !== 'boolean') {
+      return res.status(400).json({ error: 'Invalid disabled status.', code: 'VALIDATION_ERROR' });
+    }
+    const db = getMarcoDb();
+    const targetUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+    if (!targetUser) {
+      return res.status(404).json({ error: 'User not found.', code: 'NOT_FOUND' });
+    }
+    if (isVerifiedOwnerUser(targetUser) && disabled) {
+      return res.status(403).json({ error: 'Cannot disable the verified system owner account.', code: 'OWNER_PROTECTED' });
+    }
+    db.prepare('UPDATE users SET disabled = ? WHERE id = ?').run(disabled ? 1 : 0, userId);
+    if (disabled) {
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+    }
+    recordAudit({
+      actorUserId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      action: 'admin_update_user_status',
+      targetEmail: targetUser.email,
+      details: `Set user ${targetUser.email} disabled=${disabled}.`,
+    });
+    return res.json({ ok: true, userId, disabled });
+  });
+
+  router.get('/admin/analytics', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const db = getMarcoDb();
+    const totalUsers = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    const totalConversations = (db.prepare('SELECT COUNT(*) as c FROM conversations').get() as { c: number }).c;
+    const totalPayments = (db.prepare('SELECT COUNT(*) as c FROM payments WHERE status = "captured"').get() as { c: number }).c;
+    const totalRevenuePaise = (db.prepare('SELECT SUM(amount_paise) as s FROM payments WHERE status = "captured"').get() as { s: number | null }).s || 0;
+    const auditLogs = db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50').all();
+    return res.json({
+      totalUsers,
+      totalConversations,
+      totalPayments,
+      totalRevenuePaise,
+      auditLogs,
+    });
   });
 
   return router;

@@ -212,6 +212,13 @@ function runAdditiveMigrations(db: Database.Database): void {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS system_owner_config (
+      id TEXT PRIMARY KEY DEFAULT 'default',
+      owner_user_id TEXT,
+      owner_email TEXT,
+      bound_at TEXT
+    );
   `);
 
   // Migrate subscriptions table if it still has the old CHECK(plan IN ('free', 'pro')) constraint

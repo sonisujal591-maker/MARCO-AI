@@ -385,28 +385,7 @@ export function accountToBillingStatus(acc: LocalAccountRecord): BillingStatusRe
 }
 
 export async function ensureSeededAdminAccount(): Promise<void> {
-  const db = await getDb();
-  const existing = await db.getFromIndex('accounts', 'byEmail', 'sonisujal591@gmail.com');
-  if (!existing) {
-    const salt = 'marco-local-admin-seed';
-    const passwordHash = await hashPasswordSha256('21453151', salt);
-    await db.put('accounts', {
-      id: 'local-admin-sujal',
-      email: 'sonisujal591@gmail.com',
-      name: 'Sujal',
-      role: 'admin',
-      salt,
-      passwordHash,
-      plan: 'pro',
-      billingCycle: 'yearly',
-      status: 'active',
-      currentPeriodEnd: null,
-      usageDayKey: todayUtcKey(),
-      usageToday: 0,
-      createdAt: '2026-01-01T00:00:00.000Z',
-      lastLoginAt: null,
-    });
-  }
+  // Safe no-op: server handles authentication securely.
 }
 
 export async function getActiveLocalAccount(): Promise<UserPublic | null> {

@@ -369,6 +369,7 @@ export interface UserPublic {
   emailVerified?: boolean;
   authProvider?: AuthProviderKind;
   role: UserRole;
+  isOwnerAdmin?: boolean;
   hasPassword: boolean;
   disabled: boolean;
   createdAt: string;

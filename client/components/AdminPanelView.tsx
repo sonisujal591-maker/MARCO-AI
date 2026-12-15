@@ -31,10 +31,12 @@ import { MarcoLogo } from './MarcoLogo';
 
 interface UserItem {
   id: string;
-  name: string;
+  name?: string;
   email: string;
   role: 'admin' | 'user';
-  joinedDate: string;
+  disabled?: boolean;
+  joinedDate?: string;
+  isOwnerAdmin?: boolean;
 }
 
 interface SuggestionChip {
@@ -169,34 +171,52 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   const [confirmDeleteEmail, setConfirmDeleteEmail] = useState<string | null>(null);
 
   // Users state
-  const [usersList, setUsersList] = useState<UserItem[]>(() => {
-    try {
-      const saved = localStorage.getItem('marco_users');
-      if (saved) {
-        const parsed: UserItem[] = JSON.parse(saved);
-        // Ensure admin sonisujal591@gmail.com is always present
-        if (!parsed.some((u) => u.email === 'sonisujal591@gmail.com')) {
-          parsed.unshift({
-            id: 'admin-seed',
-            name: 'Sujal',
-            email: 'sonisujal591@gmail.com',
-            role: 'admin',
-            joinedDate: '2026-01-01',
-          });
+  const [usersList, setUsersList] = useState<UserItem[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+
+  useEffect(() => {
+    if (activeSubTab !== 'users') return;
+    setUsersLoading(true);
+    fetch('/api/admin/users', { credentials: 'include' })
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.users) {
+          setUsersList(
+            data.users.map((u: any) => ({
+              id: u.id,
+              name: u.name || u.email.split('@')[0],
+              email: u.email,
+              role: u.role,
+              disabled: Boolean(u.disabled),
+              joinedDate: (u.createdAt || '').slice(0, 10) || '2026-01-01',
+              isOwnerAdmin: Boolean(u.isOwnerAdmin),
+            }))
+          );
         }
-        return parsed;
+      })
+      .catch(() => {})
+      .finally(() => setUsersLoading(false));
+  }, [activeSubTab]);
+
+  const handleToggleUserStatus = async (userId: string, disabled: boolean) => {
+    try {
+      const res = await fetch(`/api/admin/users/${userId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ disabled }),
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setModalAlert(data.error || 'Failed to update user status.');
+        return;
       }
-    } catch {}
-    return [
-      {
-        id: 'admin-seed',
-        name: 'Sujal',
-        email: 'sonisujal591@gmail.com',
-        role: 'admin',
-        joinedDate: '2026-01-01',
-      },
-    ];
-  });
+      setUsersList((prev) => prev.map((u) => (u.id === userId ? { ...u, disabled } : u)));
+      showToast('User status updated.');
+    } catch {
+      setModalAlert('Network error updating user status.');
+    }
+  };
 
   // Save chips
   useEffect(() => {
@@ -207,11 +227,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   useEffect(() => {
     localStorage.setItem('marco_site_settings', JSON.stringify(settings));
   }, [settings]);
-
-  // Save users
-  useEffect(() => {
-    localStorage.setItem('marco_users', JSON.stringify(usersList));
-  }, [usersList]);
 
   useEffect(() => {
     if (activeSubTab !== 'ai_gateway') return;
@@ -1066,44 +1081,48 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
-                      {usersList.map((u) => {
-                        const isMainAdmin = u.email === 'sonisujal591@gmail.com';
-                        return (
-                          <tr key={u.email} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.03]">
-                            <td className="py-3 px-4 font-medium">{u.name}</td>
-                            <td className="py-3 px-4 text-[#647087] dark:text-[#909BB3]">{u.email}</td>
-                            <td className="py-3 px-4">
-                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] uppercase font-semibold ${u.role === 'admin' ? 'bg-[#E8805A] text-white' : 'bg-black/[0.05] dark:bg-white/[0.08] text-[#647087] dark:text-[#909BB3]'}`}>
-                                {u.role}
-                              </span>
-                            </td>
-                            <td className="py-3 px-4 text-[#647087] dark:text-[#909BB3]">{u.joinedDate || '2026-01-01'}</td>
-                            <td className="py-3 px-4 text-right space-x-2">
-                              {!isMainAdmin && (
-                                <>
+                      {usersLoading ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-[#647087] dark:text-[#909BB3]">Loading users...</td>
+                        </tr>
+                      ) : usersList.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-[#647087] dark:text-[#909BB3]">No registered users found.</td>
+                        </tr>
+                      ) : (
+                        usersList.map((u) => {
+                          const isOwner = Boolean(u.isOwnerAdmin);
+                          return (
+                            <tr key={u.id} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.03]">
+                              <td className="py-3 px-4 font-medium">{u.name}</td>
+                              <td className="py-3 px-4 text-[#647087] dark:text-[#909BB3]">{u.email}</td>
+                              <td className="py-3 px-4">
+                                <span className={`px-2.5 py-0.5 rounded-full text-[10px] uppercase font-semibold ${u.role === 'admin' ? 'bg-[#E8805A] text-white' : 'bg-black/[0.05] dark:bg-white/[0.08] text-[#647087] dark:text-[#909BB3]'}`}>
+                                  {u.role}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${u.disabled ? 'bg-red-500/10 text-red-500' : 'bg-emerald-500/10 text-emerald-500'}`}>
+                                  {u.disabled ? 'Disabled' : 'Active'}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right space-x-2">
+                                {!isOwner ? (
                                   <button
                                     type="button"
-                                    onClick={() => handleToggleRole(u.email)}
-                                    className="px-2.5 py-1 rounded-full border border-black/[0.1] dark:border-white/[0.12] hover:border-[#E8805A] cursor-pointer"
+                                    onClick={() => handleToggleUserStatus(u.id, !u.disabled)}
+                                    className={`px-2.5 py-1 rounded-full border text-xs cursor-pointer transition-colors ${u.disabled ? 'border-emerald-500/40 text-emerald-500 hover:bg-emerald-500/10' : 'border-red-500/40 text-red-500 hover:bg-red-500/10'}`}
                                   >
-                                    Make {u.role === 'admin' ? 'User' : 'Admin'}
+                                    {u.disabled ? 'Enable' : 'Disable'}
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteUser(u.email)}
-                                    className="px-2.5 py-1 rounded-full border border-red-500/40 text-red-500 hover:bg-red-500/10 cursor-pointer"
-                                  >
-                                    Delete
-                                  </button>
-                                </>
-                              )}
-                              {isMainAdmin && (
-                                <span className="text-[11px] text-[#647087] dark:text-[#909BB3] italic">Primary Admin (Locked)</span>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
+                                ) : (
+                                  <span className="text-[11px] text-[#647087] dark:text-[#909BB3] italic">System Owner (Protected)</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
                     </tbody>
                   </table>
                 </div>
