@@ -1,5 +1,6 @@
-import type { BillingCycle, PlanId } from '../../shared/plans';
+import type { BillingCycle, PaidPlanId, PlanId } from '../../shared/plans';
 import type {
+  AdminBillingOverview,
   AuthStatus,
   BillingStatusResponse,
   CentralAiAdminConfig,
@@ -7,19 +8,31 @@ import type {
   CentralModelSlot,
   ConnectedProviderRecord,
   Conversation,
+  CouponRecord,
+  CouponValidationResult,
+  CreditTransactionRecord,
+  CreditWalletSummary,
+  DynamicPlanConfig,
+  GstSettingsRecord,
   GuestConfig,
   IntegrationKeyId,
   IntegrationKeyStatus,
+  InvoiceRecord,
   LlmProviderId,
   MarcoCatalogModel,
   MarcoSettings,
+  ModelCreditRateRecord,
+  PaymentHistoryRecord,
   PaymentMethodType,
+  PaymentSettingsAdminView,
   PaymentTransactionRecord,
   Project,
   PromptTemplate,
   ProviderConnectionTestResult,
   ProviderSummary,
+  PublicPricingResponse,
   RateLimitCause,
+  RazorpayCheckoutOrderPayload,
   SearchSource,
   UniversalProviderOption,
   UploadedFilePayload,
@@ -365,6 +378,265 @@ export function upgradeServerBillingPlan(payload: {
 export function cancelServerBillingPlan(): Promise<{ ok: boolean; billing: BillingStatusResponse }> {
   return requestJson('/api/billing/cancel', {
     method: 'POST',
+  });
+}
+
+/* ---------------- Public Pricing, Credits & Razorpay Checkout -------------- */
+
+export function fetchPublicPricing(): Promise<{ ok: boolean } & PublicPricingResponse> {
+  return requestJson('/api/pricing/public');
+}
+
+export function validateBillingCoupon(payload: {
+  code: string;
+  planId: PaidPlanId;
+  billingCycle: BillingCycle;
+}): Promise<{ ok: boolean } & CouponValidationResult> {
+  return requestJson('/api/billing/validate-coupon', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createRazorpayOrder(payload: {
+  planId: PaidPlanId;
+  billingCycle: BillingCycle;
+  couponCode?: string;
+  recurringConsent?: boolean;
+  customerGstin?: string;
+  customerState?: string;
+}): Promise<{ ok: boolean; checkout: RazorpayCheckoutOrderPayload }> {
+  return requestJson('/api/billing/razorpay/order', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function verifyRazorpayPayment(payload: {
+  orderId: string;
+  razorpay_order_id?: string;
+  razorpay_subscription_id?: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+  customerGstin?: string;
+  customerState?: string;
+}): Promise<{
+  ok: boolean;
+  alreadyProcessed: boolean;
+  billing: BillingStatusResponse;
+  payment: PaymentHistoryRecord;
+  invoice: InvoiceRecord;
+}> {
+  return requestJson('/api/billing/razorpay/verify', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function reportRazorpayPaymentFailure(payload: {
+  orderId: string;
+  razorpay_payment_id?: string;
+  reason: string;
+}): Promise<{ ok: boolean; billing: BillingStatusResponse }> {
+  return requestJson('/api/billing/razorpay/fail', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function cancelBillingSubscription(
+  immediate = false
+): Promise<{ ok: boolean; billing: BillingStatusResponse }> {
+  return requestJson('/api/billing/subscription/cancel', {
+    method: 'POST',
+    body: JSON.stringify({ immediate }),
+  });
+}
+
+export function fetchBillingDashboard(): Promise<{
+  ok: boolean;
+  billing: BillingStatusResponse;
+  wallet: CreditWalletSummary;
+  creditTransactions: CreditTransactionRecord[];
+  payments: PaymentHistoryRecord[];
+  invoices: InvoiceRecord[];
+}> {
+  return requestJson('/api/billing/dashboard');
+}
+
+export async function downloadInvoicePdfBlob(invoiceId: string, invoiceNumber?: string): Promise<void> {
+  const res = await fetch(`/api/billing/invoices/${encodeURIComponent(invoiceId)}/pdf`, {
+    method: 'GET',
+    credentials: 'include',
+    headers: { 'X-Requested-With': 'marco-ai' },
+  });
+  if (!res.ok) {
+    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new ApiClientError(errJson.error || `Could not download invoice (${res.status})`, {
+      status: res.status,
+    });
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${invoiceNumber || 'MARCO-INVOICE'}.pdf`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* --------------------------- Admin Billing & Pricing ----------------------- */
+
+export function fetchAdminBillingOverview(): Promise<{
+  ok: boolean;
+  plans: DynamicPlanConfig[];
+  creditRates: ModelCreditRateRecord[];
+  coupons: CouponRecord[];
+  paymentSettings: PaymentSettingsAdminView;
+  gstSettings: GstSettingsRecord;
+  overview: AdminBillingOverview;
+}> {
+  return requestJson('/api/admin/billing/overview');
+}
+
+export function saveAdminPlan(payload: {
+  id: PlanId;
+  name: string;
+  nameGu?: string;
+  tagline: string;
+  monthlyPriceInrPaise: number;
+  yearlyPriceInrPaise: number;
+  monthlyDiscountPct: number;
+  yearlyDiscountPct: number;
+  monthlyCredits: number;
+  dailyMessageLimit: number;
+  maxUploadBytes: number;
+  imageLimitMonthly: number;
+  videoLimitMonthly: number;
+  modelCategories: string[];
+  maxImageResolution: string;
+  maxVideoDurationSec: number;
+  storageLimitMb: number;
+  priorityQueue: boolean;
+  commercialRights: boolean;
+  supportLevel: string;
+  razorpayMonthlyPlanId?: string | null;
+  razorpayYearlyPlanId?: string | null;
+  isRecommended: boolean;
+  enabled: boolean;
+  sortOrder: number;
+  features?: Array<{
+    id?: string;
+    label: string;
+    comparisonKey?: string | null;
+    comparisonValue?: string | null;
+    included: boolean;
+  }>;
+}): Promise<{ ok: boolean; plan: DynamicPlanConfig }> {
+  return requestJson('/api/admin/billing/plans', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveAdminCreditRate(payload: {
+  id: string;
+  category: 'basic_chat' | 'advanced_chat' | 'image' | 'video';
+  modelPattern: string;
+  displayName: string;
+  creditsPerUnit: number;
+  durationMultipliers?: Record<string, number>;
+  enabled?: boolean;
+}): Promise<{ ok: boolean; creditRates: ModelCreditRateRecord[] }> {
+  return requestJson('/api/admin/billing/credit-rates', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveAdminCoupon(payload: {
+  id?: string;
+  code: string;
+  discountType: 'percentage' | 'fixed_inr';
+  discountValue: number;
+  applicablePlans: string[];
+  firstPurchaseOnly: boolean;
+  maxRedemptions?: number | null;
+  expiresAt?: string | null;
+  enabled: boolean;
+}): Promise<{ ok: boolean; coupon: CouponRecord }> {
+  return requestJson('/api/admin/billing/coupons', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteAdminCoupon(id: string): Promise<{ ok: boolean; removed: boolean }> {
+  return requestJson(`/api/admin/billing/coupons/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function saveAdminPaymentSettings(payload: {
+  mode: 'test' | 'live';
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  razorpayWebhookSecret?: string;
+  recurringEnabled: boolean;
+  promoBadgeEnabled: boolean;
+  promoBadgeText: string;
+}): Promise<{ ok: boolean; paymentSettings: PaymentSettingsAdminView }> {
+  return requestJson('/api/admin/billing/payment-settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testAdminRazorpayConnection(): Promise<{
+  ok: boolean;
+  mode: 'test' | 'live';
+  message: string;
+  checkedAt?: string;
+}> {
+  return requestJson('/api/admin/billing/razorpay/test', {
+    method: 'POST',
+  });
+}
+
+export function saveAdminGstSettings(payload: {
+  businessName: string;
+  businessAddress: string;
+  gstin: string;
+  stateCode: string;
+  gstRatePct: number;
+  invoicePrefix: string;
+}): Promise<{ ok: boolean; gstSettings: GstSettingsRecord }> {
+  return requestJson('/api/admin/billing/gst-settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function issueAdminRefund(
+  paymentId: string,
+  payload: { reason: string; revokePlan: boolean }
+): Promise<{ ok: boolean; payment: PaymentHistoryRecord; refundId: string }> {
+  return requestJson(`/api/admin/billing/payments/${encodeURIComponent(paymentId)}/refund`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function adjustAdminUserCredits(payload: {
+  userId: string;
+  delta: number;
+  reason: string;
+}): Promise<{ ok: boolean; wallet: CreditWalletSummary }> {
+  return requestJson('/api/admin/billing/credits/adjust', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

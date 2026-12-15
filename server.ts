@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,13 +23,18 @@ import {
   streamStatelessProviderChat,
 } from './server/adapters';
 import { ProviderFriendlyError } from './server/adapters/types';
-import { type AuthenticatedRequest, getUserBillingStatus, incrementUserDailyUsage, requireAuth } from './server/auth';
+import { type AuthenticatedRequest, incrementUserDailyUsage, requireAuth } from './server/auth';
 import { createAuthRouter } from './server/authRoutes';
+import { createBillingRouter } from './server/billingRoutes';
 import {
   getCentralAiPublicConfig,
   getCentralProviderSummary,
-  resolveCentralGateway,
 } from './server/centralAiService';
+import {
+  assertHasCredits,
+  deductCreditsIdempotent,
+  resolveCreditsRequired,
+} from './server/creditService';
 import { getMarcoDb } from './server/db';
 import { logError, logInfo } from './server/logger';
 import { createRateLimiter, getClientIp } from './server/rateLimit';
@@ -111,7 +117,10 @@ export async function createMarcoApp(options?: {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Requested-With, Authorization');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, X-Requested-With, Authorization, X-Razorpay-Signature, X-Idempotency-Key'
+      );
       res.setHeader('Vary', 'Origin');
     } else if (origin && req.path.startsWith('/api/')) {
       return res.status(403).json({ error: 'Origin not allowed.', code: 'CORS_FORBIDDEN' });
@@ -122,8 +131,15 @@ export async function createMarcoApp(options?: {
     return next();
   });
 
-  // Strict 10 MB body limit; zero request body logging
-  app.use(express.json({ limit: '10mb' }));
+  // Strict 10 MB body limit + rawBody capture for HMAC webhook signature verification
+  app.use(
+    express.json({
+      limit: '10mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     const bodyErr = err as { type?: string; status?: number };
@@ -173,6 +189,7 @@ export async function createMarcoApp(options?: {
   /* --------------------- Authentication & Workspace API -------------------- */
 
   app.use('/api/auth', createAuthRouter());
+  app.use('/api', createBillingRouter());
   app.use('/api', createWorkspaceRouter());
   app.use('/api/video', createVideoRouter());
 
@@ -321,7 +338,25 @@ export async function createMarcoApp(options?: {
       byokKey,
       searchKey,
       searchProvider,
+      requestId,
     } = parsed.data;
+
+    const userId = req.authUser!.id;
+    const creditsNeeded = resolveCreditsRequired({ featureType: 'chat', modelId });
+    try {
+      assertHasCredits(userId, creditsNeeded);
+    } catch (creditErr) {
+      const code = creditErr instanceof ProviderFriendlyError ? creditErr.code : 'INSUFFICIENT_CREDITS';
+      return res.status(402).json({
+        error: creditErr instanceof Error ? creditErr.message : 'Insufficient AI credits.',
+        code,
+      });
+    }
+
+    const idempotencyKey =
+      requestId?.trim() ||
+      (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+      `chat-stream:${crypto.randomUUID()}`;
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -342,9 +377,9 @@ export async function createMarcoApp(options?: {
       }
     });
 
-    const userId = req.authUser!.id;
     let effectiveSystemPrompt = withMarcoCreatorIdentity(systemPrompt);
     let sources: SearchSource[] = [];
+    let receivedOutputChars = 0;
 
     try {
       if (useWebSearch) {
@@ -388,12 +423,28 @@ export async function createMarcoApp(options?: {
             message: ev.message,
           });
         } else if (ev.type === 'reasoning') {
+          receivedOutputChars += ev.text.length;
           writeSse('reasoning', { text: ev.text });
         } else if (ev.type === 'token') {
+          receivedOutputChars += ev.text.length;
           writeSse('token', { text: ev.text });
         } else if (ev.type === 'done') {
           if (req.authUser?.id) {
             incrementUserDailyUsage(req.authUser.id);
+            if (receivedOutputChars > 0) {
+              try {
+                deductCreditsIdempotent({
+                  userId: req.authUser.id,
+                  amount: creditsNeeded,
+                  featureType: 'chat',
+                  modelId,
+                  idempotencyKey,
+                  description: `Chat (${providerId}:${modelId}) — ${creditsNeeded} credits`,
+                });
+              } catch {
+                // Ignore if concurrent check exhausted remaining credits on final chunk
+              }
+            }
           }
           writeSse('done', {
             usedNonStreamingFallback: Boolean(ev.usedNonStreamingFallback),
@@ -476,7 +527,23 @@ export async function createMarcoApp(options?: {
         byokKey,
         searchKey,
         searchProvider,
+        requestId,
       } = parsed.data;
+
+      const userId = req.authUser!.id;
+      const creditsNeeded = resolveCreditsRequired({ featureType: 'chat', modelId });
+      try {
+        assertHasCredits(userId, creditsNeeded);
+      } catch (creditErr) {
+        return res.status(402).json({
+          error: creditErr instanceof Error ? creditErr.message : 'Insufficient AI credits.',
+          code: 'INSUFFICIENT_CREDITS',
+        });
+      }
+      const idempotencyKey =
+        requestId?.trim() ||
+        (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+        `chat-comp:${crypto.randomUUID()}`;
 
       const controller = new AbortController();
       res.on('close', () => {
@@ -485,7 +552,6 @@ export async function createMarcoApp(options?: {
         }
       });
 
-      const userId = req.authUser!.id;
       let effectiveSystemPrompt = withMarcoCreatorIdentity(systemPrompt);
       let sources: SearchSource[] = [];
       let content = '';
@@ -542,6 +608,14 @@ export async function createMarcoApp(options?: {
         }
 
         incrementUserDailyUsage(userId);
+        deductCreditsIdempotent({
+          userId,
+          amount: creditsNeeded,
+          featureType: 'chat',
+          modelId,
+          idempotencyKey,
+          description: `Chat completion (${providerId}:${modelId}) — ${creditsNeeded} credits`,
+        });
         logInfo('proxy_chat_completion', {
           statusCode: 200,
           provider: providerId,
@@ -616,10 +690,29 @@ export async function createMarcoApp(options?: {
       });
     }
 
+    const userId = req.authUser!.id;
+    const imgCreditsNeeded = resolveCreditsRequired({
+      featureType: 'image',
+      modelId: parsed.data.modelId,
+    });
+    const imgIdempotencyKey =
+      parsed.data.requestId?.trim() ||
+      (typeof req.headers['x-idempotency-key'] === 'string' && req.headers['x-idempotency-key'].trim()) ||
+      `img:${crypto.randomUUID()}`;
+
     try {
+      assertHasCredits(userId, imgCreditsNeeded);
       const generated = await generateStatelessImage({
         ...parsed.data,
-        userId: req.authUser!.id,
+        userId,
+      });
+      deductCreditsIdempotent({
+        userId,
+        amount: imgCreditsNeeded,
+        featureType: 'image',
+        modelId: generated.modelId,
+        idempotencyKey: imgIdempotencyKey,
+        description: `Image generated (${generated.providerId}:${generated.modelId}) — ${imgCreditsNeeded} credits`,
       });
       logInfo('proxy_image', {
         statusCode: 200,

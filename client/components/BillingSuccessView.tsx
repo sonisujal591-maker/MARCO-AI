@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, CheckCircle2, RefreshCw, Settings } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Receipt, RefreshCw } from 'lucide-react';
 import { UI_STRINGS } from '../../shared/i18n';
 import type { BillingStatusResponse, UiLanguage, UserPublic } from '../../shared/types';
 import { MarcoLogo } from './MarcoLogo';
@@ -12,6 +12,7 @@ interface BillingSuccessViewProps {
   onOpenSignIn: () => void;
   onGoChat: () => void;
   onGoSettings: () => void;
+  onGoBillingDashboard?: () => void;
 }
 
 export const BillingSuccessView: React.FC<BillingSuccessViewProps> = ({
@@ -22,6 +23,7 @@ export const BillingSuccessView: React.FC<BillingSuccessViewProps> = ({
   onOpenSignIn,
   onGoChat,
   onGoSettings,
+  onGoBillingDashboard,
 }) => {
   const strings = UI_STRINGS[language];
   const [refreshing, setRefreshing] = useState(true);
@@ -63,10 +65,12 @@ export const BillingSuccessView: React.FC<BillingSuccessViewProps> = ({
 
           <div className="space-y-2">
             <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F5F6FA]">
-              {strings.billingSuccessTitle}
+              Payment Confirmed — MARCO {effective?.plan ? effective.plan.toUpperCase() : 'AI'} Active
             </h1>
             <p className="text-xs text-slate-500 dark:text-[#909BB3] leading-relaxed">
-              {refreshing ? strings.billingSuccessRefreshing : strings.billingSuccessSubtitle}
+              {refreshing
+                ? strings.billingSuccessRefreshing
+                : 'Your subscription and monthly AI credits have been activated on your account.'}
             </p>
           </div>
 
@@ -79,6 +83,14 @@ export const BillingSuccessView: React.FC<BillingSuccessViewProps> = ({
                     {effective.plan} ({effective.status})
                   </span>
                 </div>
+                {effective.credits && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-[#909BB3]">Available AI Credits</span>
+                    <span className="font-mono-code font-semibold tabular-nums text-[#E8805A]">
+                      {effective.credits.availableCredits.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <span className="text-slate-500 dark:text-[#909BB3]">{strings.usageToday}</span>
                   <span className="font-mono-code tabular-nums text-slate-800 dark:text-slate-200">
@@ -109,11 +121,11 @@ export const BillingSuccessView: React.FC<BillingSuccessViewProps> = ({
             {currentUser && (
               <button
                 type="button"
-                onClick={onGoSettings}
+                onClick={onGoBillingDashboard || onGoSettings}
                 className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 dark:border-white/15 hover:border-[#E8805A] px-4 py-2.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
               >
-                <Settings className="w-3.5 h-3.5" />
-                <span>{strings.viewBillingSettings}</span>
+                <Receipt className="w-3.5 h-3.5" />
+                <span>Billing &amp; Invoices</span>
               </button>
             )}
           </div>

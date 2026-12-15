@@ -375,11 +375,11 @@ export function createWorkspaceRouter(): Router {
       id: string;
       user_id: string;
       order_id: string;
-      plan: 'free' | 'pro';
+      plan: PaymentTransactionRecord['plan'];
       billing_cycle: 'monthly' | 'yearly';
       amount_cents: number;
       currency: string;
-      gateway: 'stripe' | 'marco_pay';
+      gateway: PaymentTransactionRecord['gateway'];
       payment_method: PaymentTransactionRecord['paymentMethod'];
       payment_details_masked: string | null;
       status: PaymentTransactionRecord['status'];

@@ -180,13 +180,19 @@ export function dbRowToUserPublic(row: DbUserRow): UserPublic {
   const db = getMarcoDb();
   const sub = db
     .prepare(
-      'SELECT plan, status, current_period_end, manual_grant_reason FROM subscriptions WHERE user_id = ?'
+      `SELECT plan, status, billing_cycle, current_period_start, current_period_end,
+              cancel_at_period_end, razorpay_subscription_id, manual_grant_reason
+       FROM subscriptions WHERE user_id = ?`
     )
     .get(row.id) as
     | {
         plan: PlanId;
         status: SubscriptionStatus;
+        billing_cycle?: 'monthly' | 'yearly';
+        current_period_start?: string | null;
         current_period_end: string | null;
+        cancel_at_period_end?: number;
+        razorpay_subscription_id?: string | null;
         manual_grant_reason: string | null;
       }
     | undefined;
@@ -208,46 +214,201 @@ export function dbRowToUserPublic(row: DbUserRow): UserPublic {
       ? {
           plan: sub.plan,
           status: sub.status,
+          billingCycle: sub.billing_cycle || 'monthly',
+          currentPeriodStart: sub.current_period_start || null,
           currentPeriodEnd: sub.current_period_end,
+          cancelAtPeriodEnd: Boolean(sub.cancel_at_period_end),
+          razorpaySubscriptionId: sub.razorpay_subscription_id || null,
           manualGrantReason: sub.manual_grant_reason,
         }
       : { plan: 'free', status: 'free', currentPeriodEnd: null },
   };
 }
 
+export function ensureCreditWalletRow(userId: string, initialCredits?: number): {
+  userId: string;
+  availableCredits: number;
+  reservedCredits: number;
+  usedCredits: number;
+  remainingCredits: number;
+  lifetimeGranted: number;
+  cycleStart: string | null;
+  cycleEnd: string | null;
+  updatedAt: string;
+} {
+  const db = getMarcoDb();
+  const existing = db
+    .prepare(
+      `SELECT user_id, available_credits, reserved_credits, used_credits, lifetime_granted,
+              cycle_start, cycle_end, updated_at
+       FROM credit_wallets WHERE user_id = ?`
+    )
+    .get(userId) as
+    | {
+        user_id: string;
+        available_credits: number;
+        reserved_credits: number;
+        used_credits: number;
+        lifetime_granted: number;
+        cycle_start: string | null;
+        cycle_end: string | null;
+        updated_at: string;
+      }
+    | undefined;
+
+  if (existing) {
+    return {
+      userId: existing.user_id,
+      availableCredits: existing.available_credits,
+      reservedCredits: existing.reserved_credits,
+      usedCredits: existing.used_credits,
+      remainingCredits: Math.max(0, existing.available_credits - existing.reserved_credits),
+      lifetimeGranted: existing.lifetime_granted,
+      cycleStart: existing.cycle_start,
+      cycleEnd: existing.cycle_end,
+      updatedAt: existing.updated_at,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const userRow = db.prepare('SELECT role FROM users WHERE id = ?').get(userId) as
+    | { role: string }
+    | undefined;
+  const starterCredits =
+    typeof initialCredits === 'number'
+      ? initialCredits
+      : userRow?.role === 'admin'
+      ? 5000
+      : 100;
+
+  db.transaction(() => {
+    db.prepare(
+      `INSERT OR IGNORE INTO credit_wallets (
+        user_id, available_credits, reserved_credits, used_credits, lifetime_granted,
+        cycle_start, cycle_end, updated_at
+      ) VALUES (?, ?, 0, 0, ?, ?, NULL, ?)`
+    ).run(userId, starterCredits, starterCredits, nowIso, nowIso);
+
+    if (starterCredits > 0) {
+      db.prepare(
+        `INSERT OR IGNORE INTO credit_transactions (
+          id, user_id, kind, amount, balance_after, feature_type, model_id, idempotency_key,
+          reference_id, description, created_at
+        ) VALUES (?, ?, 'grant', ?, ?, 'subscription', NULL, ?, 'starter-credits', ?, ?)`
+      ).run(
+        `ctxn-${crypto.randomUUID()}`,
+        userId,
+        starterCredits,
+        starterCredits,
+        `starter:${userId}`,
+        `Initial starter credits (${starterCredits})`,
+        nowIso
+      );
+    }
+  })();
+
+  return ensureCreditWalletRow(userId, starterCredits);
+}
+
 export function getUserBillingStatus(userId: string): BillingStatusResponse {
   const db = getMarcoDb();
   const sub = db
     .prepare(
-      'SELECT plan, status, current_period_end, manual_grant_reason FROM subscriptions WHERE user_id = ?'
+      `SELECT plan, status, billing_cycle, current_period_start, current_period_end,
+              cancel_at_period_end, razorpay_subscription_id, manual_grant_reason
+       FROM subscriptions WHERE user_id = ?`
     )
     .get(userId) as
     | {
         plan: PlanId;
         status: SubscriptionStatus;
+        billing_cycle?: 'monthly' | 'yearly';
+        current_period_start?: string | null;
         current_period_end: string | null;
+        cancel_at_period_end?: number;
+        razorpay_subscription_id?: string | null;
         manual_grant_reason: string | null;
       }
     | undefined;
 
-  const plan: PlanId = sub?.plan === 'pro' ? 'pro' : 'free';
-  const def = getServerPlanDefinition(plan);
+  // Handle expiry check for active canceled or past-due subscriptions automatically
+  let effectivePlan: PlanId =
+    sub?.plan && ['free', 'basic', 'pro', 'ultra'].includes(sub.plan) ? sub.plan : 'free';
+  let effectiveStatus: SubscriptionStatus = sub?.status || 'free';
+  if (
+    sub &&
+    effectivePlan !== 'free' &&
+    sub.current_period_end &&
+    (effectiveStatus === 'active' || effectiveStatus === 'canceled') &&
+    Date.now() > new Date(sub.current_period_end).getTime() &&
+    (Boolean(sub.cancel_at_period_end) || effectiveStatus === 'canceled')
+  ) {
+    effectivePlan = 'free';
+    effectiveStatus = 'expired';
+    db.prepare(
+      `UPDATE subscriptions SET plan = 'free', status = 'expired', cancel_at_period_end = 0, updated_at = ?
+       WHERE user_id = ?`
+    ).run(new Date().toISOString(), userId);
+  }
+
+  const dbPlan = db
+    .prepare(
+      `SELECT daily_message_limit, max_upload_bytes, image_limit_monthly, video_limit_monthly,
+              priority_queue, commercial_rights
+       FROM plans WHERE id = ?`
+    )
+    .get(effectivePlan) as
+    | {
+        daily_message_limit: number;
+        max_upload_bytes: number;
+        image_limit_monthly: number;
+        video_limit_monthly: number;
+        priority_queue: number;
+        commercial_rights: number;
+      }
+    | undefined;
+
+  const def = getServerPlanDefinition(effectivePlan);
+  const dailyLimit = dbPlan?.daily_message_limit ?? def.dailyMessageLimit;
+  const maxUploadBytes = dbPlan?.max_upload_bytes ?? def.maxUploadBytes;
+  const isPaidActive = effectivePlan !== 'free' && effectiveStatus === 'active';
+  const features = {
+    ...def.features,
+    byokOnly: effectivePlan === 'free',
+    imageGen: isPaidActive ? (dbPlan ? dbPlan.image_limit_monthly > 0 : def.features.imageGen) : false,
+    webSearch: isPaidActive ? def.features.webSearch : false,
+    videoGen: isPaidActive ? (dbPlan ? dbPlan.video_limit_monthly > 0 : def.features.videoGen) : false,
+    priorityQueue: isPaidActive ? Boolean(dbPlan?.priority_queue ?? def.features.priorityQueue) : false,
+    commercialRights: isPaidActive
+      ? Boolean(dbPlan?.commercial_rights ?? def.features.commercialRights)
+      : false,
+    sharedKeysWhenAdminEnabled: isPaidActive,
+  };
+
   const usageRow = db
     .prepare('SELECT message_count FROM usage WHERE user_id = ? AND date = ?')
     .get(userId, todayUtcDateKey()) as { message_count: number } | undefined;
 
+  const credits = ensureCreditWalletRow(userId);
+
   return {
-    plan,
-    status: sub?.status || 'free',
+    plan: effectivePlan,
+    status: effectiveStatus,
+    billingCycle: sub?.billing_cycle || 'monthly',
+    currentPeriodStart: sub?.current_period_start || null,
     currentPeriodEnd: sub?.current_period_end || null,
+    cancelAtPeriodEnd: Boolean(sub?.cancel_at_period_end),
+    razorpaySubscriptionId: sub?.razorpay_subscription_id || null,
     manualGrantReason: sub?.manual_grant_reason || null,
     usageToday: usageRow?.message_count ?? 0,
-    dailyLimit: def.dailyMessageLimit,
-    maxUploadBytes: def.maxUploadBytes,
-    canUseImageGen: def.features.imageGen,
-    canUseWebSearch: def.features.webSearch,
+    dailyLimit,
+    maxUploadBytes,
+    canUseImageGen: features.imageGen,
+    canUseWebSearch: features.webSearch,
+    canUseVideoGen: features.videoGen,
     hasStripeCustomer: false,
-    features: def.features,
+    features,
+    credits,
   };
 }
 

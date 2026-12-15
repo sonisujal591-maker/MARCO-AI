@@ -25,15 +25,278 @@ export type ModelCapability =
 export type ThemeMode = 'dark' | 'light';
 export type UiLanguage = 'en' | 'gu';
 export type UserRole = 'admin' | 'user';
-export type PaymentGatewayKind = 'stripe' | 'marco_pay';
-export type PaymentMethodType = 'card' | 'upi' | 'netbanking' | 'wallet' | 'stripe_checkout';
+export type PaymentGatewayKind = 'razorpay' | 'stripe' | 'marco_pay';
+export type PaymentMethodType = 'card' | 'upi' | 'netbanking' | 'wallet' | 'stripe_checkout' | 'razorpay';
 export type PaymentTransactionStatus = 'pending' | 'succeeded' | 'failed' | 'refunded' | 'canceled';
 
 export interface UserSubscriptionSummary {
   plan: PlanId;
   status: SubscriptionStatus;
+  billingCycle?: BillingCycle;
+  currentPeriodStart?: string | null;
   currentPeriodEnd: string | null;
+  cancelAtPeriodEnd?: boolean;
+  razorpaySubscriptionId?: string | null;
   manualGrantReason?: string | null;
+}
+
+export interface PlanFeatureRow {
+  id: string;
+  planId: string;
+  label: string;
+  labelGu?: string | null;
+  comparisonKey?: string | null;
+  comparisonValue?: string | null;
+  included: boolean;
+  sortOrder: number;
+}
+
+export interface DynamicPlanConfig {
+  id: PlanId;
+  slug: string;
+  name: string;
+  nameGu: string;
+  tagline: string;
+  monthlyPriceInrPaise: number;
+  yearlyPriceInrPaise: number;
+  monthlyDiscountPct: number;
+  yearlyDiscountPct: number;
+  monthlyCredits: number;
+  dailyMessageLimit: number;
+  maxUploadBytes: number;
+  imageLimitMonthly: number;
+  videoLimitMonthly: number;
+  modelCategories: string[];
+  maxImageResolution: string;
+  maxVideoDurationSec: number;
+  storageLimitMb: number;
+  priorityQueue: boolean;
+  commercialRights: boolean;
+  supportLevel: string;
+  razorpayMonthlyPlanId: string | null;
+  razorpayYearlyPlanId: string | null;
+  isRecommended: boolean;
+  enabled: boolean;
+  sortOrder: number;
+  features: PlanFeatureRow[];
+  comparisonMap: Record<string, string>;
+}
+
+export interface ModelCreditRateRecord {
+  id: string;
+  category: 'basic_chat' | 'advanced_chat' | 'image' | 'video';
+  modelPattern: string;
+  displayName: string;
+  creditsPerUnit: number;
+  durationMultipliers: Record<string, number>;
+  enabled: boolean;
+  updatedAt: string;
+}
+
+export interface CreditWalletSummary {
+  userId: string;
+  availableCredits: number;
+  reservedCredits: number;
+  usedCredits: number;
+  remainingCredits: number;
+  lifetimeGranted: number;
+  cycleStart: string | null;
+  cycleEnd: string | null;
+  updatedAt: string;
+}
+
+export interface CreditTransactionRecord {
+  id: string;
+  userId: string;
+  kind: 'grant' | 'renewal' | 'reserve' | 'settle' | 'refund' | 'deduct' | 'admin_adjust' | 'expire';
+  amount: number;
+  balanceAfter: number;
+  featureType: string | null;
+  modelId: string | null;
+  referenceId: string | null;
+  description: string;
+  createdAt: string;
+}
+
+export interface CouponRecord {
+  id: string;
+  code: string;
+  discountType: 'percentage' | 'fixed_inr';
+  discountValue: number;
+  applicablePlans: string[];
+  firstPurchaseOnly: boolean;
+  maxRedemptions: number | null;
+  redeemedCount: number;
+  expiresAt: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CouponValidationResult {
+  valid: boolean;
+  code: string;
+  discountType: 'percentage' | 'fixed_inr';
+  discountValue: number;
+  subtotalPaise: number;
+  discountPaise: number;
+  taxablePaise: number;
+  gstRatePct: number;
+  gstPaise: number;
+  totalPaise: number;
+  reason?: string;
+}
+
+export interface RazorpayCheckoutOrderPayload {
+  orderId: string;
+  razorpayOrderId: string | null;
+  razorpaySubscriptionId: string | null;
+  razorpayKeyId: string;
+  mode: 'test' | 'live';
+  flow: 'order' | 'subscription';
+  planId: PlanId;
+  planName: string;
+  billingCycle: BillingCycle;
+  subtotalPaise: number;
+  discountPaise: number;
+  taxablePaise: number;
+  gstRatePct: number;
+  gstPaise: number;
+  totalPaise: number;
+  currency: 'INR';
+  couponCode: string | null;
+  prefill: {
+    name: string;
+    email: string;
+    contact: string;
+  };
+}
+
+export interface PaymentHistoryRecord {
+  id: string;
+  orderId: string;
+  userId: string;
+  userEmail?: string;
+  userName?: string | null;
+  planId: string;
+  planName?: string;
+  billingCycle: BillingCycle;
+  razorpayPaymentId: string | null;
+  razorpayOrderId: string | null;
+  razorpaySubscriptionId: string | null;
+  method: string | null;
+  methodDetails: string | null;
+  amountPaise: number;
+  currency: string;
+  status: 'captured' | 'authorized' | 'failed' | 'refunded';
+  refundId: string | null;
+  refundAmountPaise: number;
+  refundReason: string | null;
+  refundedAt: string | null;
+  failureReason: string | null;
+  verifiedVia: string | null;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InvoiceRecord {
+  id: string;
+  invoiceNumber: string;
+  paymentId: string;
+  orderId: string;
+  userId: string;
+  customerName: string;
+  customerEmail: string;
+  customerGstin: string | null;
+  customerState: string | null;
+  planName: string;
+  billingCycle: string;
+  subtotalPaise: number;
+  discountPaise: number;
+  taxablePaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+  totalPaise: number;
+  currency: string;
+  issuedAt: string;
+}
+
+export interface PublicPricingResponse {
+  plans: DynamicPlanConfig[];
+  creditRates: ModelCreditRateRecord[];
+  promoBanner: {
+    enabled: boolean;
+    text: string;
+  };
+  gst: {
+    gstRatePct: number;
+    businessName: string;
+  };
+  razorpay: {
+    configured: boolean;
+    mode: 'test' | 'live';
+    recurringEnabled: boolean;
+  };
+}
+
+export interface PaymentSettingsAdminView {
+  gateway: 'razorpay';
+  mode: 'test' | 'live';
+  razorpayKeyId: string;
+  keySecretConfigured: boolean;
+  keySecretHint: string | null;
+  webhookSecretConfigured: boolean;
+  webhookSecretHint: string | null;
+  recurringEnabled: boolean;
+  lastVerifiedAt: string | null;
+  lastError: string | null;
+  promoBadgeEnabled: boolean;
+  promoBadgeText: string;
+  webhookUrlPath: string;
+}
+
+export interface GstSettingsRecord {
+  businessName: string;
+  businessAddress: string;
+  gstin: string;
+  stateCode: string;
+  gstRatePct: number;
+  invoicePrefix: string;
+  nextSequence: number;
+  updatedAt: string;
+}
+
+export interface AdminBillingOverview {
+  totalRevenuePaise: number;
+  monthlyRevenuePaise: number;
+  activeSubscriptionsCount: number;
+  failedPaymentsCount: number;
+  refundedAmountPaise: number;
+  totalCreditsGranted: number;
+  totalCreditsUsed: number;
+  subscriptions: Array<{
+    userId: string;
+    email: string;
+    name: string | null;
+    plan: string;
+    status: string;
+    billingCycle: string;
+    currentPeriodEnd: string | null;
+    cancelAtPeriodEnd: boolean;
+    availableCredits: number;
+    usedCredits: number;
+  }>;
+  payments: PaymentHistoryRecord[];
+  webhookEvents: Array<{
+    id: string;
+    eventId: string;
+    eventType: string;
+    status: string;
+    processedAt: string;
+  }>;
 }
 
 export interface PaymentTransactionRecord {
@@ -71,22 +334,28 @@ export interface BillingPlansResponse {
     stripeConfigured: boolean;
     marcoPayEnabled: boolean;
     supportedMethods: PaymentMethodType[];
-    currency: 'USD';
+    currency: 'INR' | 'USD';
   };
 }
 
 export interface BillingStatusResponse {
   plan: PlanId;
   status: SubscriptionStatus;
+  billingCycle?: BillingCycle;
+  currentPeriodStart?: string | null;
   currentPeriodEnd: string | null;
+  cancelAtPeriodEnd?: boolean;
+  razorpaySubscriptionId?: string | null;
   manualGrantReason?: string | null;
   usageToday: number;
   dailyLimit: number;
   maxUploadBytes: number;
   canUseImageGen: boolean;
   canUseWebSearch: boolean;
+  canUseVideoGen?: boolean;
   hasStripeCustomer: boolean;
   features: PlanFeatures;
+  credits?: CreditWalletSummary;
 }
 
 export type AuthProviderKind = 'password' | 'email_otp' | 'phone_otp' | 'google';

@@ -2829,6 +2829,568 @@ test('Google Gemini HTTP 400 complete fix: dynamic pagination & live probing, Ge
   }
 });
 
+test('end-to-end pricing, coupons, Razorpay payment verification, webhook idempotency, credit deduction, GST PDF invoice, and admin refunds', async () => {
+  const crypto = await import('node:crypto');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb } = await import('./db');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-billing-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
+  process.env.MARCO_ENC_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  process.env.MARCO_RETRY_BASE_MS = '10';
+
+  const rzpKeyId = 'rzp_test_marco12345';
+  const rzpKeySecret = 'rzp_secret_super_hidden_key_999';
+  const rzpWebhookSecret = 'whsec_marco_hidden_webhook_888';
+
+  const capturedOrderCreations: Array<{ amount: number; currency: string; receipt: string }> = [];
+  let lastCreatedRzpOrderId = 'order_rzp_mock_1';
+  let lastCreatedAmount = 0;
+
+  const mockRazorpayAndOpenAi = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const ch of req) chunks.push(ch as Buffer);
+    const bodyText = Buffer.concat(chunks).toString('utf8');
+    const url = req.url || '';
+
+    // Razorpay HTTP endpoints
+    if (url.startsWith('/rzp/')) {
+      const auth = req.headers.authorization || '';
+      const expectedAuth = `Basic ${Buffer.from(`${rzpKeyId}:${rzpKeySecret}`).toString('base64')}`;
+      if (auth !== expectedAuth) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { description: 'Authentication failed' } }));
+        return;
+      }
+
+      if (url.startsWith('/rzp/orders') && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ entity: 'collection', count: 0, items: [] }));
+        return;
+      }
+
+      if (url === '/rzp/orders' && req.method === 'POST') {
+        const parsed = JSON.parse(bodyText) as { amount: number; currency: string; receipt: string };
+        lastCreatedAmount = parsed.amount;
+        lastCreatedRzpOrderId = `order_rzp_${capturedOrderCreations.length + 1}`;
+        capturedOrderCreations.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: lastCreatedRzpOrderId,
+            amount: parsed.amount,
+            currency: parsed.currency,
+            receipt: parsed.receipt,
+            status: 'created',
+          })
+        );
+        return;
+      }
+
+      if (url.startsWith('/rzp/payments/') && url.endsWith('/refund') && req.method === 'POST') {
+        const payId = url.split('/')[3];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'rfnd_mock_1001',
+            payment_id: payId,
+            amount: lastCreatedAmount,
+            status: 'processed',
+          })
+        );
+        return;
+      }
+
+      if (url.startsWith('/rzp/payments/') && req.method === 'GET') {
+        const payId = url.split('/')[3];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: payId,
+            amount: lastCreatedAmount,
+            currency: 'INR',
+            status: 'captured',
+            order_id: lastCreatedRzpOrderId,
+            method: 'upi',
+            vpa: 'creator@okaxis',
+          })
+        );
+        return;
+      }
+    }
+
+    // Mock OpenAI HTTP endpoints for AI credit deduction test
+    if (url === '/openai/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'gpt-4o-mini', active: true }] }));
+      return;
+    }
+
+    if (url === '/openai/chat/completions') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: 'Credit verified response' } }],
+          usage: { prompt_tokens: 5, completion_tokens: 4 },
+        })
+      );
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) =>
+    mockRazorpayAndOpenAi.listen(0, '127.0.0.1', () => resolve())
+  );
+  const { port: mockPort } = mockRazorpayAndOpenAi.address() as { port: number };
+  process.env.RAZORPAY_API_BASE = `http://127.0.0.1:${mockPort}/rzp`;
+  process.env.OPENAI_API_BASE = `http://127.0.0.1:${mockPort}/openai`;
+
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port: apiPort } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${apiPort}`;
+
+  try {
+    // 1. Public /api/pricing/public works without login and returns Basic, Pro, Ultra + credit rates
+    const publicPricingRes = await fetch(`${baseUrl}/api/pricing/public`);
+    assert.equal(publicPricingRes.status, 200);
+    const publicPricing = (await publicPricingRes.json()) as {
+      ok: boolean;
+      plans: Array<{ id: string; monthlyPriceInrPaise: number; monthlyCredits: number; isRecommended: boolean }>;
+      creditRates: Array<{ category: string; creditsPerUnit: number }>;
+    };
+    assert.equal(publicPricing.ok, true);
+    assert.deepEqual(
+      publicPricing.plans.map((p) => p.id),
+      ['basic', 'pro', 'ultra']
+    );
+    assert.equal(publicPricing.plans.find((p) => p.id === 'pro')?.isRecommended, true);
+    assert.ok(publicPricing.creditRates.length >= 4);
+
+    // Bootstrap Admin, User A, and User B
+    const adminBoot = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Sujal Admin',
+        email: 'admin@billing.test',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(adminBoot.status, 201);
+    const adminCookie = extractCookieValue(adminBoot, 'marco_session')!;
+
+    const userASignup = await fetch(`${baseUrl}/api/auth/signup/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Creator A',
+        email: 'creatora@billing.test',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(userASignup.status, 201);
+    const userACookie = extractCookieValue(userASignup, 'marco_session')!;
+
+    const userBSignup = await fetch(`${baseUrl}/api/auth/signup/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Creator B',
+        email: 'creatorb@billing.test',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+      }),
+    });
+    assert.equal(userBSignup.status, 201);
+    const userBCookie = extractCookieValue(userBSignup, 'marco_session')!;
+
+    // 2. Non-admin is blocked from /api/admin/billing/overview (403)
+    const nonAdminOverview = await fetch(`${baseUrl}/api/admin/billing/overview`, {
+      headers: { Cookie: userACookie },
+    });
+    assert.equal(nonAdminOverview.status, 403);
+
+    // 3. Admin configures Razorpay keys (encrypted in DB, secret never leaked back) + tests connection + creates coupon
+    const saveGwRes = await fetch(`${baseUrl}/api/admin/billing/payment-settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        mode: 'test',
+        razorpayKeyId: rzpKeyId,
+        razorpayKeySecret: rzpKeySecret,
+        razorpayWebhookSecret: rzpWebhookSecret,
+        recurringEnabled: false,
+        promoBadgeEnabled: true,
+        promoBadgeText: '20% OFF Launch',
+      }),
+    });
+    assert.equal(saveGwRes.status, 200);
+    const saveGwText = await saveGwRes.text();
+    assert.equal(saveGwText.includes(rzpKeySecret), false);
+    assert.equal(saveGwText.includes(rzpWebhookSecret), false);
+
+    const testRzpRes = await fetch(`${baseUrl}/api/admin/billing/razorpay/test`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'marco-ai', Cookie: adminCookie },
+    });
+    assert.equal(testRzpRes.status, 200);
+
+    const createCouponRes = await fetch(`${baseUrl}/api/admin/billing/coupons`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        code: 'LAUNCH20',
+        discountType: 'percentage',
+        discountValue: 20,
+        applicablePlans: ['pro', 'ultra'],
+        firstPurchaseOnly: true,
+        enabled: true,
+      }),
+    });
+    assert.equal(createCouponRes.status, 200);
+
+    // 4. Coupon validation respects applicablePlans (rejected on 'basic', applied on 'pro')
+    const invalidCouponPlan = await fetch(`${baseUrl}/api/billing/validate-coupon`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ code: 'LAUNCH20', planId: 'basic', billingCycle: 'monthly' }),
+    });
+    const invalidCouponJson = (await invalidCouponPlan.json()) as { valid: boolean };
+    assert.equal(invalidCouponJson.valid, false);
+
+    const validCouponPro = await fetch(`${baseUrl}/api/billing/validate-coupon`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ code: 'LAUNCH20', planId: 'pro', billingCycle: 'monthly' }),
+    });
+    const validCouponJson = (await validCouponPro.json()) as {
+      valid: boolean;
+      subtotalPaise: number;
+      discountPaise: number;
+      gstPaise: number;
+      totalPaise: number;
+    };
+    assert.equal(validCouponJson.valid, true);
+    assert.equal(validCouponJson.subtotalPaise, 149900);
+    assert.equal(validCouponJson.discountPaise, 29980); // 20% off 149900
+    assert.ok(validCouponJson.totalPaise > 100000);
+
+    // 5. Creating Razorpay order calculates price & GST strictly on backend (even if client passes extra/tampered fields)
+    const orderRes = await fetch(`${baseUrl}/api/billing/razorpay/order`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({
+        planId: 'pro',
+        billingCycle: 'monthly',
+        couponCode: 'LAUNCH20',
+        amountPaise: 100, // tampered field should be completely ignored
+        customerGstin: '24ABCDE1234F1Z5',
+        customerState: '24',
+      }),
+    });
+    assert.equal(orderRes.status, 200);
+    const orderJson = (await orderRes.json()) as {
+      checkout: {
+        orderId: string;
+        razorpayOrderId: string;
+        totalPaise: number;
+      };
+    };
+    assert.equal(orderJson.checkout.totalPaise, validCouponJson.totalPaise);
+    assert.equal(capturedOrderCreations[0]?.amount, validCouponJson.totalPaise);
+
+    // 6. Payment failure logging records failed attempt cleanly
+    const failRes = await fetch(`${baseUrl}/api/billing/razorpay/fail`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({
+        orderId: orderJson.checkout.orderId,
+        reason: 'Bank declined transaction',
+      }),
+    });
+    assert.equal(failRes.status, 200);
+
+    // 7. Invalid Razorpay HMAC signature is rejected and does NOT activate plan
+    const badVerify = await fetch(`${baseUrl}/api/billing/razorpay/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({
+        orderId: orderJson.checkout.orderId,
+        razorpay_order_id: orderJson.checkout.razorpayOrderId,
+        razorpay_payment_id: 'pay_mock_12345',
+        razorpay_signature: 'deadbeefdeadbeefdeadbeefdeadbeef',
+      }),
+    });
+    assert.equal(badVerify.status, 400);
+
+    // 8. Valid HMAC-SHA256 verification activates PRO plan, grants 5000 monthly credits, and creates GST invoice
+    const validSig = crypto
+      .createHmac('sha256', rzpKeySecret)
+      .update(`${orderJson.checkout.razorpayOrderId}|pay_mock_12345`)
+      .digest('hex');
+
+    const goodVerify = await fetch(`${baseUrl}/api/billing/razorpay/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({
+        orderId: orderJson.checkout.orderId,
+        razorpay_order_id: orderJson.checkout.razorpayOrderId,
+        razorpay_payment_id: 'pay_mock_12345',
+        razorpay_signature: validSig,
+      }),
+    });
+    assert.equal(goodVerify.status, 200);
+    const verifyJson = (await goodVerify.json()) as {
+      ok: boolean;
+      billing: { plan: string; status: string; credits: { availableCredits: number } };
+      payment: { id: string; status: string };
+      invoice: { id: string; invoiceNumber: string; cgstPaise: number; sgstPaise: number };
+    };
+    assert.equal(verifyJson.ok, true);
+    assert.equal(verifyJson.billing.plan, 'pro');
+    assert.equal(verifyJson.billing.status, 'active');
+    assert.equal(verifyJson.billing.credits.availableCredits, 5100); // 100 starter + 5000 Pro grant
+    assert.ok(verifyJson.invoice.cgstPaise > 0);
+    assert.equal(verifyJson.invoice.cgstPaise, verifyJson.invoice.sgstPaise); // intra-state 24 == 24
+
+    // 9. Duplicate Razorpay webhook (payment.captured) is idempotent & does NOT double-grant credits
+    const webhookBody = JSON.stringify({
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_mock_12345',
+            order_id: orderJson.checkout.razorpayOrderId,
+            amount: validCouponJson.totalPaise,
+            currency: 'INR',
+            status: 'captured',
+            method: 'upi',
+            vpa: 'creator@okaxis',
+          },
+        },
+      },
+    });
+    const webhookSig = crypto
+      .createHmac('sha256', rzpWebhookSecret)
+      .update(webhookBody)
+      .digest('hex');
+
+    // Invalid webhook signature -> 401
+    const badWebhookRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': 'bad_sig_123',
+        'X-Razorpay-Event-Id': 'evt_dup_test_1',
+      },
+      body: webhookBody,
+    });
+    assert.equal(badWebhookRes.status, 401);
+
+    const wh1 = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': webhookSig,
+        'X-Razorpay-Event-Id': 'evt_dup_test_1',
+      },
+      body: webhookBody,
+    });
+    assert.equal(wh1.status, 200);
+
+    const wh2 = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Razorpay-Signature': webhookSig,
+        'X-Razorpay-Event-Id': 'evt_dup_test_1',
+      },
+      body: webhookBody,
+    });
+    assert.equal(wh2.status, 200);
+    const wh2Json = (await wh2.json()) as { duplicate?: boolean };
+    assert.equal(wh2Json.duplicate, true);
+
+    // Credits must remain 5100 (no double grant!)
+    const dashAfterWh = (await (
+      await fetch(`${baseUrl}/api/billing/dashboard`, { headers: { Cookie: userACookie } })
+    ).json()) as { wallet: { availableCredits: number } };
+    assert.equal(dashAfterWh.wallet.availableCredits, 5100);
+
+    // 10. Real PDF Invoice download works for owner and returns 403 for User B
+    const ownerPdfRes = await fetch(
+      `${baseUrl}/api/billing/invoices/${encodeURIComponent(verifyJson.invoice.id)}/pdf`,
+      { headers: { Cookie: userACookie } }
+    );
+    assert.equal(ownerPdfRes.status, 200);
+    assert.equal(ownerPdfRes.headers.get('content-type'), 'application/pdf');
+    const pdfBuf = Buffer.from(await ownerPdfRes.arrayBuffer());
+    assert.ok(pdfBuf.subarray(0, 5).toString('utf8').startsWith('%PDF-'));
+
+    const userBPdfRes = await fetch(
+      `${baseUrl}/api/billing/invoices/${encodeURIComponent(verifyJson.invoice.id)}/pdf`,
+      { headers: { Cookie: userBCookie } }
+    );
+    assert.equal(userBPdfRes.status, 403);
+
+    // 11. Chat deducts credits ONLY on success and blocks with 402 INSUFFICIENT_CREDITS when depleted
+    const connOpenAi = await fetch(`${baseUrl}/api/providers/connect`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({ providerId: 'openai', apiKey: 'sk-test-credits-key' }),
+    });
+    assert.equal(connOpenAi.status, 200);
+
+    const chatOkRes = await fetch(`${baseUrl}/api/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Hello credits' }],
+      }),
+    });
+    assert.equal(chatOkRes.status, 200);
+
+    const dashAfterChat = (await (
+      await fetch(`${baseUrl}/api/billing/dashboard`, { headers: { Cookie: userACookie } })
+    ).json()) as { wallet: { availableCredits: number; usedCredits: number } };
+    assert.equal(dashAfterChat.wallet.availableCredits, 5099);
+    assert.equal(dashAfterChat.wallet.usedCredits, 1);
+
+    // Admin drains User A credits to 0 -> next chat request returns HTTP 402 INSUFFICIENT_CREDITS
+    const adminOverviewRes = (await (
+      await fetch(`${baseUrl}/api/admin/billing/overview`, { headers: { Cookie: adminCookie } })
+    ).json()) as {
+      overview: { subscriptions: Array<{ userId: string; email: string }> };
+    };
+    const userARecord = adminOverviewRes.overview.subscriptions.find(
+      (s) => s.email === 'creatora@billing.test'
+    )!;
+    const drainRes = await fetch(`${baseUrl}/api/admin/billing/credits/adjust`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: adminCookie,
+      },
+      body: JSON.stringify({
+        userId: userARecord.userId,
+        delta: -5099,
+        reason: 'Test credit exhaustion',
+      }),
+    });
+    assert.equal(drainRes.status, 200);
+
+    const blockedChatRes = await fetch(`${baseUrl}/api/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'marco-ai',
+        Cookie: userACookie,
+      },
+      body: JSON.stringify({
+        providerId: 'openai',
+        modelId: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Should fail 402' }],
+      }),
+    });
+    assert.equal(blockedChatRes.status, 402);
+    const blockedJson = (await blockedChatRes.json()) as { code: string };
+    assert.equal(blockedJson.code, 'INSUFFICIENT_CREDITS');
+
+    // 12. Admin issues refund -> payment status becomes 'refunded' and plan reverts to 'free'
+    const refundRes = await fetch(
+      `${baseUrl}/api/admin/billing/payments/${encodeURIComponent(verifyJson.payment.id)}/refund`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'marco-ai',
+          Cookie: adminCookie,
+        },
+        body: JSON.stringify({
+          reason: 'Requested test refund',
+          revokePlan: true,
+        }),
+      }
+    );
+    assert.equal(refundRes.status, 200);
+    const refundJson = (await refundRes.json()) as {
+      ok: boolean;
+      refundId: string;
+      payment: { status: string };
+    };
+    assert.equal(refundJson.ok, true);
+    assert.equal(refundJson.refundId, 'rfnd_mock_1001');
+    assert.equal(refundJson.payment.status, 'refunded');
+
+    const finalBillingRes = (await (
+      await fetch(`${baseUrl}/api/billing/me`, { headers: { Cookie: userACookie } })
+    ).json()) as { billing: { plan: string; status: string } };
+    assert.equal(finalBillingRes.billing.plan, 'free');
+    assert.equal(finalBillingRes.billing.status, 'canceled');
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    delete process.env.MARCO_ENC_KEY;
+    delete process.env.MARCO_RETRY_BASE_MS;
+    delete process.env.RAZORPAY_API_BASE;
+    delete process.env.OPENAI_API_BASE;
+    apiServer.close();
+    mockRazorpayAndOpenAi.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

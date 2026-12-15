@@ -18,6 +18,7 @@ import {
   RefreshCw,
   Server,
   Sparkles,
+  CreditCard,
 } from 'lucide-react';
 import type { CentralAiAdminConfig, CentralModelSlot, ModelCapability } from '../../shared/types';
 import {
@@ -25,6 +26,7 @@ import {
   testAdminCentralAiConfig,
   updateAdminCentralAiConfig,
 } from '../services/api';
+import { AdminPricingView } from './AdminPricingView';
 import { MarcoLogo } from './MarcoLogo';
 
 interface UserItem {
@@ -107,7 +109,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   onCentralAiUpdated,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<
-    'ai_gateway' | 'logo' | 'chips' | 'settings' | 'users'
+    'ai_gateway' | 'pricing' | 'logo' | 'chips' | 'settings' | 'users'
   >('ai_gateway');
 
   // Centralized AI Gateway state
@@ -464,6 +466,19 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setActiveSubTab('pricing')}
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
+              activeSubTab === 'pricing'
+                ? 'bg-[#E8805A]/15 text-[#E8805A] font-semibold'
+                : 'text-[#4B5565] dark:text-[#909BB3] hover:bg-black/[0.04] dark:hover:bg-white/[0.05]'
+            }`}
+          >
+            <CreditCard className="w-4 h-4" />
+            <span>Pricing &amp; Payments</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveSubTab('logo')}
             className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
               activeSubTab === 'logo'
@@ -517,6 +532,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
         {/* Admin Content Pane */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
+          {activeSubTab === 'pricing' && <AdminPricingView embedded />}
           {/* SECTION 0: CENTRALIZED AI GATEWAY & 4 MODELS */}
           {activeSubTab === 'ai_gateway' && (
             <div className="max-w-4xl space-y-6">

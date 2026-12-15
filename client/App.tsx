@@ -70,8 +70,14 @@ const PricingView = lazy(() =>
 const BillingSuccessView = lazy(() =>
   import('./components/BillingSuccessView').then((m) => ({ default: m.BillingSuccessView }))
 );
+const BillingDashboardView = lazy(() =>
+  import('./components/BillingDashboardView').then((m) => ({ default: m.BillingDashboardView }))
+);
 const AdminPanelView = lazy(() =>
   import('./components/AdminPanelView').then((m) => ({ default: m.AdminPanelView }))
+);
+const AdminPricingView = lazy(() =>
+  import('./components/AdminPricingView').then((m) => ({ default: m.AdminPricingView }))
 );
 const SharedView = lazy(() =>
   import('./components/SharedView').then((m) => ({ default: m.SharedView }))
@@ -212,7 +218,9 @@ type AppView =
   | 'games'
   | 'settings'
   | 'admin'
+  | 'admin_pricing'
   | 'pricing'
+  | 'billing_dashboard'
   | 'billing_success';
 
 const LazyFallback = () => (
@@ -239,6 +247,8 @@ export default function App() {
     const pathname = window.location.pathname;
     if (pathname === '/login' || pathname === '/signup') return 'auth';
     if (pathname === '/billing/success') return 'billing_success';
+    if (pathname === '/dashboard/billing') return 'billing_dashboard';
+    if (pathname === '/admin/pricing') return 'admin_pricing';
     if (pathname === '/pricing') return 'pricing';
     if (pathname === '/games') return 'games';
     if (pathname === '/video') return 'video';
@@ -302,6 +312,14 @@ export default function App() {
     if (nextView === 'pricing') {
       if (window.location.pathname !== '/pricing') {
         window.history.replaceState({}, '', '/pricing');
+      }
+    } else if (nextView === 'billing_dashboard') {
+      if (window.location.pathname !== '/dashboard/billing') {
+        window.history.replaceState({}, '', '/dashboard/billing');
+      }
+    } else if (nextView === 'admin_pricing') {
+      if (window.location.pathname !== '/admin/pricing') {
+        window.history.replaceState({}, '', '/admin/pricing');
       }
     } else if (nextView === 'games') {
       if (window.location.pathname !== '/games') {
@@ -562,7 +580,10 @@ export default function App() {
         if (!active) return;
         setSettings(guestSettings);
 
-        if (initialRequestedView !== 'hero') {
+        if (initialRequestedView === 'pricing') {
+          pricingReturnViewRef.current = 'hero';
+          navigateView('pricing');
+        } else if (initialRequestedView !== 'hero') {
           postAuthViewRef.current =
             initialRequestedView === 'auth' ? 'chat' : initialRequestedView;
           navigateView('auth');
@@ -838,8 +859,9 @@ export default function App() {
     );
   }
 
-  // Mandatory Auth Gate: unauthenticated visitors can only view Hero or AuthView
-  const showAuthScreen = view === 'auth' || (!currentUser && view !== 'hero');
+  // Mandatory Auth Gate: unauthenticated visitors can only view Hero, public Pricing, or AuthView
+  const showAuthScreen =
+    view === 'auth' || (!currentUser && view !== 'hero' && view !== 'pricing');
 
   if (showAuthScreen) {
     return (
@@ -882,10 +904,6 @@ export default function App() {
           onStartChat={handleStartChatFromHero}
           onOpenPricing={() => {
             pricingReturnViewRef.current = 'hero';
-            if (!currentUser) {
-              openAuthGate('login', 'pricing');
-              return;
-            }
             navigateView('pricing');
           }}
           onOpenSignIn={(mode = 'login') => {
@@ -893,6 +911,23 @@ export default function App() {
           }}
           onLogout={handleLogout}
         />
+      </div>
+    );
+  }
+
+  if (view === 'pricing' && !currentUser) {
+    return (
+      <div key="public-pricing-view" className="marco-view-fade h-screen w-full flex overflow-hidden bg-[#050507]">
+        <Suspense fallback={<LazyFallback />}>
+          <PricingView
+            currentUser={null}
+            billing={null}
+            language={settings.language}
+            onClose={() => navigateView('hero')}
+            onOpenSignIn={() => openAuthGate('login', 'pricing')}
+            onOpenSettings={() => openAuthGate('login', 'settings')}
+          />
+        </Suspense>
       </div>
     );
   }
@@ -932,6 +967,7 @@ export default function App() {
           pricingReturnViewRef.current = 'chat';
           navigateView('pricing');
         }}
+        onOpenBillingDashboard={() => navigateView('billing_dashboard')}
         onOpenSettings={() => navigateView('settings')}
         onOpenAdmin={() => navigateView('admin')}
         onOpenSignIn={() => openAuthGate('login', 'chat')}
@@ -954,6 +990,10 @@ export default function App() {
             onOpenMobileMenu={() => setOpenMobileSidebar(true)}
             onOpenSettings={() => navigateView('settings')}
           />
+        </Suspense>
+      ) : view === 'admin_pricing' && currentUser?.role === 'admin' ? (
+        <Suspense fallback={<LazyFallback />}>
+          <AdminPricingView onClose={() => navigateView('chat')} />
         </Suspense>
       ) : view === 'admin' && currentUser?.role === 'admin' ? (
         <Suspense fallback={<LazyFallback />}>
@@ -981,8 +1021,24 @@ export default function App() {
             language={settings.language}
             onClose={() => navigateView(pricingReturnViewRef.current)}
             onOpenSignIn={() => openAuthGate('login', 'pricing')}
+            onOpenBillingDashboard={() => navigateView('billing_dashboard')}
             onOpenSettings={() => navigateView('settings')}
+            onPaymentCompleted={() => navigateView('billing_success')}
             onRefreshBilling={() => {
+              refreshBilling().catch(() => undefined);
+            }}
+          />
+        </Suspense>
+      ) : view === 'billing_dashboard' ? (
+        <Suspense fallback={<LazyFallback />}>
+          <BillingDashboardView
+            currentUser={currentUser}
+            onClose={() => navigateView('chat')}
+            onOpenPricing={() => {
+              pricingReturnViewRef.current = 'chat';
+              navigateView('pricing');
+            }}
+            onBillingChanged={() => {
               refreshBilling().catch(() => undefined);
             }}
           />
@@ -997,6 +1053,7 @@ export default function App() {
             onOpenSignIn={() => openAuthGate('login', 'billing_success')}
             onGoChat={() => navigateView('chat')}
             onGoSettings={() => navigateView('settings')}
+            onGoBillingDashboard={() => navigateView('billing_dashboard')}
           />
         </Suspense>
       ) : view === 'settings' ? (

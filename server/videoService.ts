@@ -1,5 +1,12 @@
+import crypto from 'node:crypto';
 import { getMarcoDb } from './db';
 import { ProviderFriendlyError } from './adapters/types';
+import {
+  refundReservedCredits,
+  reserveCreditsIdempotent,
+  resolveCreditsRequired,
+  settleReservedCredits,
+} from './creditService';
 import { getDbCredentialRow, resolveDecryptedProviderKey } from './providerRegistry';
 
 export interface VideoGenRequest {
@@ -12,6 +19,7 @@ export interface VideoGenRequest {
   duration?: '5' | '10';
   resolution?: '720p' | '1080p';
   byokKey?: string;
+  requestId?: string;
 }
 
 export interface VideoRecord {
@@ -381,26 +389,55 @@ export async function generateAiVideo(userId: string, reqBody: VideoGenRequest):
     );
   }
 
-  const result =
-    providerId === 'replicate'
-      ? await runReplicateVideoGeneration({
-          apiKey,
-          modelId,
-          prompt,
-          negativePrompt,
-          imageUrl,
-          aspectRatio,
-        })
-      : await runFalVideoGeneration({
-          apiKey,
-          modelId,
-          prompt,
-          negativePrompt,
-          imageUrl,
-          aspectRatio,
-          duration,
-          resolution,
-        });
+  const creditsRequired = resolveCreditsRequired({
+    featureType: 'video',
+    modelId,
+    durationSec: duration,
+  });
+  const reserveKey = reqBody.requestId?.trim() || `vidreq-${crypto.randomUUID()}`;
+
+  reserveCreditsIdempotent({
+    userId,
+    amount: creditsRequired,
+    featureType: 'video',
+    modelId,
+    reserveKey,
+    description: `Reserved ${creditsRequired} credits for video (${modelId}, ${duration}s)`,
+  });
+
+  let result: { videoUrl: string; effectiveModelId: string };
+  try {
+    result =
+      providerId === 'replicate'
+        ? await runReplicateVideoGeneration({
+            apiKey,
+            modelId,
+            prompt,
+            negativePrompt,
+            imageUrl,
+            aspectRatio,
+          })
+        : await runFalVideoGeneration({
+            apiKey,
+            modelId,
+            prompt,
+            negativePrompt,
+            imageUrl,
+            aspectRatio,
+            duration,
+            resolution,
+          });
+  } catch (err) {
+    refundReservedCredits({
+      userId,
+      amount: creditsRequired,
+      featureType: 'video',
+      modelId,
+      reserveKey,
+      description: `Refunded ${creditsRequired} credits after failed video generation (${modelId})`,
+    });
+    throw err;
+  }
 
   const recordId = `vid-${crypto.randomUUID()}`;
   const now = new Date().toISOString();
@@ -433,6 +470,16 @@ export async function generateAiVideo(userId: string, reqBody: VideoGenRequest):
     record.duration || null,
     record.createdAt
   );
+
+  settleReservedCredits({
+    userId,
+    amount: creditsRequired,
+    featureType: 'video',
+    modelId: result.effectiveModelId,
+    reserveKey,
+    referenceId: record.id,
+    description: `Video generated (${result.effectiveModelId}, ${duration}s) — ${creditsRequired} credits`,
+  });
 
   return record;
 }

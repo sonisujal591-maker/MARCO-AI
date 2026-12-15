@@ -87,6 +87,7 @@ export const chatRequestSchema = z.object({
   byokKey: z.string().trim().min(8).max(512).optional(),
   searchKey: z.string().trim().min(8).max(512).optional(),
   searchProvider: z.enum(['tavily', 'brave']).optional(),
+  requestId: z.string().trim().min(4).max(140).optional(),
 });
 
 export const imageGenSchema = z.object({
@@ -98,6 +99,7 @@ export const imageGenSchema = z.object({
   size: z.enum(['1024x1024', '1792x1024', '1024x1792']).default('1024x1024'),
   referenceImageUrl: z.string().max(12_000_000).optional(),
   byokKey: z.string().trim().min(8).max(512).optional(),
+  requestId: z.string().trim().min(4).max(140).optional(),
 });
 
 export const videoGenSchema = z.object({
@@ -109,6 +111,7 @@ export const videoGenSchema = z.object({
   aspectRatio: z.enum(['16:9', '9:16', '1:1']).default('16:9'),
   duration: z.enum(['5', '10']).default('5'),
   resolution: z.enum(['720p', '1080p']).default('720p'),
+  requestId: z.string().trim().min(4).max(140).optional(),
 });
 
 export const weatherExtrasSchema = z.object({
@@ -310,3 +313,143 @@ export const adminCentralAiConfigSchema = z
     message: 'At least one AI model must remain enabled.',
     path: ['models'],
   });
+
+/* --------------------- Pricing, Credits & Razorpay Schemas ----------------- */
+
+export const paidPlanIdSchema = z.enum(['basic', 'pro', 'ultra']);
+export const billingCycleSchema = z.enum(['monthly', 'yearly']);
+
+export const validateCouponSchema = z.object({
+  code: z.string().trim().min(2).max(40),
+  planId: paidPlanIdSchema,
+  billingCycle: billingCycleSchema.default('monthly'),
+});
+
+export const createRazorpayOrderSchema = z.object({
+  planId: paidPlanIdSchema,
+  billingCycle: billingCycleSchema.default('monthly'),
+  couponCode: z.string().trim().max(40).optional(),
+  recurringConsent: z.boolean().optional().default(false),
+  customerGstin: z.string().trim().max(20).optional(),
+  customerState: z.string().trim().max(60).optional(),
+});
+
+export const verifyRazorpayPaymentSchema = z.object({
+  orderId: z.string().trim().min(3).max(120),
+  razorpay_order_id: z.string().trim().max(120).optional(),
+  razorpay_subscription_id: z.string().trim().max(120).optional(),
+  razorpay_payment_id: z.string().trim().min(4).max(120),
+  razorpay_signature: z.string().trim().min(16).max(256),
+  customerGstin: z.string().trim().max(20).optional(),
+  customerState: z.string().trim().max(60).optional(),
+});
+
+export const reportPaymentFailureSchema = z.object({
+  orderId: z.string().trim().min(3).max(120),
+  razorpay_payment_id: z.string().trim().max(120).optional(),
+  reason: z.string().trim().min(1).max(400),
+});
+
+export const switchPlanSchema = z.object({
+  targetPlanId: paidPlanIdSchema,
+  billingCycle: billingCycleSchema.default('monthly'),
+  couponCode: z.string().trim().max(40).optional(),
+  recurringConsent: z.boolean().optional().default(false),
+});
+
+export const adminPlanUpsertSchema = z.object({
+  id: z.enum(['free', 'basic', 'pro', 'ultra']),
+  name: z.string().trim().min(1).max(60),
+  nameGu: z.string().trim().max(60).optional().default(''),
+  tagline: z.string().trim().min(1).max(200),
+  monthlyPriceInrPaise: z.number().int().min(0).max(50_000_000),
+  yearlyPriceInrPaise: z.number().int().min(0).max(500_000_000),
+  monthlyDiscountPct: z.number().int().min(0).max(95).default(0),
+  yearlyDiscountPct: z.number().int().min(0).max(95).default(20),
+  monthlyCredits: z.number().int().min(0).max(10_000_000),
+  dailyMessageLimit: z.number().int().min(1).max(1_000_000),
+  maxUploadBytes: z.number().int().min(1024).max(100 * 1024 * 1024),
+  imageLimitMonthly: z.number().int().min(0).max(1_000_000),
+  videoLimitMonthly: z.number().int().min(0).max(1_000_000),
+  modelCategories: z.array(z.string().trim().min(1).max(40)).min(1).max(10),
+  maxImageResolution: z.string().trim().min(1).max(60),
+  maxVideoDurationSec: z.number().int().min(0).max(300),
+  storageLimitMb: z.number().int().min(10).max(10_000_000),
+  priorityQueue: z.boolean(),
+  commercialRights: z.boolean(),
+  supportLevel: z.string().trim().min(1).max(80),
+  razorpayMonthlyPlanId: z.string().trim().max(120).nullable().optional(),
+  razorpayYearlyPlanId: z.string().trim().max(120).nullable().optional(),
+  isRecommended: z.boolean(),
+  enabled: z.boolean(),
+  sortOrder: z.number().int().min(0).max(100),
+  features: z
+    .array(
+      z.object({
+        id: z.string().trim().max(120).optional(),
+        label: z.string().trim().min(1).max(180),
+        comparisonKey: z.string().trim().max(60).nullable().optional(),
+        comparisonValue: z.string().trim().max(120).nullable().optional(),
+        included: z.boolean().default(true),
+      })
+    )
+    .max(40)
+    .optional(),
+});
+
+export const adminCreditRateSchema = z.object({
+  id: z.string().trim().min(2).max(100),
+  category: z.enum(['basic_chat', 'advanced_chat', 'image', 'video']),
+  modelPattern: z.string().trim().min(1).max(140),
+  displayName: z.string().trim().min(1).max(120),
+  creditsPerUnit: z.number().int().min(1).max(10000),
+  durationMultipliers: z.record(z.string(), z.number().min(0.5).max(20)).optional().default({ '5': 1, '10': 2 }),
+  enabled: z.boolean().default(true),
+});
+
+export const adminCouponSchema = z.object({
+  id: z.string().trim().max(120).optional(),
+  code: z
+    .string()
+    .trim()
+    .min(2)
+    .max(40)
+    .regex(/^[A-Za-z0-9_-]+$/, 'Coupon code can only use letters, numbers, - and _.'),
+  discountType: z.enum(['percentage', 'fixed_inr']),
+  discountValue: z.number().int().min(1).max(5_000_000),
+  applicablePlans: z.array(z.string().trim().min(1).max(40)).max(10).default([]),
+  firstPurchaseOnly: z.boolean().default(false),
+  maxRedemptions: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  expiresAt: z.string().trim().max(80).nullable().optional(),
+  enabled: z.boolean().default(true),
+});
+
+export const adminPaymentSettingsSchema = z.object({
+  mode: z.enum(['test', 'live']),
+  razorpayKeyId: z.string().trim().max(120).optional(),
+  razorpayKeySecret: z.string().trim().max(256).optional(),
+  razorpayWebhookSecret: z.string().trim().max(256).optional(),
+  recurringEnabled: z.boolean(),
+  promoBadgeEnabled: z.boolean(),
+  promoBadgeText: z.string().trim().max(120),
+});
+
+export const adminGstSettingsSchema = z.object({
+  businessName: z.string().trim().min(1).max(160),
+  businessAddress: z.string().trim().min(1).max(400),
+  gstin: z.string().trim().max(30),
+  stateCode: z.string().trim().min(1).max(10),
+  gstRatePct: z.number().min(0).max(50),
+  invoicePrefix: z.string().trim().min(1).max(30),
+});
+
+export const adminRefundSchema = z.object({
+  reason: z.string().trim().min(2).max(300).default('Admin issued refund'),
+  revokePlan: z.boolean().default(true),
+});
+
+export const adminCreditAdjustSchema = z.object({
+  userId: z.string().trim().min(1).max(120),
+  delta: z.number().int().min(-1_000_000).max(1_000_000).refine((v) => v !== 0, 'Adjustment cannot be 0'),
+  reason: z.string().trim().min(2).max(200),
+});

@@ -12,6 +12,7 @@ import {
   Pencil,
   Pin,
   Plus,
+  Receipt,
   Search,
   Settings,
   ShieldCheck,
@@ -57,6 +58,7 @@ interface SidebarProps {
   onOpenVideo: () => void;
   onOpenHero?: () => void;
   onOpenPricing: () => void;
+  onOpenBillingDashboard?: () => void;
   onOpenSettings: () => void;
   onOpenAdmin: () => void;
   onOpenSignIn: () => void;
@@ -102,6 +104,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenVideo,
   onOpenHero,
   onOpenPricing,
+  onOpenBillingDashboard,
   onOpenSettings,
   onOpenAdmin,
   onOpenSignIn,
@@ -451,7 +454,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {currentUser && billing && (
             <span
               className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold uppercase shrink-0 ${
-                billing.plan === 'pro'
+                billing.plan === 'pro' || billing.plan === 'ultra' || billing.plan === 'basic'
                   ? 'bg-[#E8805A] text-white'
                   : 'bg-slate-200 dark:bg-white/[0.08] text-slate-600 dark:text-slate-300'
               }`}
@@ -460,6 +463,31 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </span>
           )}
         </button>
+
+        {currentUser && onOpenBillingDashboard && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenBillingDashboard();
+              onCloseMobile();
+            }}
+            className={`w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 transition-colors cursor-pointer ${
+              activeView === 'billing_dashboard'
+                ? 'bg-[#E8805A]/14 text-[#c85e38] dark:text-[#F4A284] font-medium'
+                : 'text-slate-700 dark:text-[#A3AFC7] hover:bg-slate-200/60 dark:hover:bg-white/[0.04] hover:text-slate-900 dark:hover:text-[#F5F6FA]'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <Receipt className="w-3.5 h-3.5 text-[#E8805A] shrink-0" />
+              <span className="truncate">Billing &amp; Credits</span>
+            </span>
+            {billing?.credits && (
+              <span className="text-[10px] font-mono-code font-semibold text-[#E8805A] tabular-nums shrink-0">
+                {billing.credits.availableCredits.toLocaleString('en-IN')}
+              </span>
+            )}
+          </button>
+        )}
 
         <button
           type="button"

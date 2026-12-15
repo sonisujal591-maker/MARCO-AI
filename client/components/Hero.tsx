@@ -916,13 +916,13 @@ export const Hero: React.FC<HeroProps> = ({
 
         {/* SECTION 9: PRICING PLANS */}
         <section id="hero-pricing" className="px-4 sm:px-8 py-16 border-t border-white/[0.06]">
-          <div className="max-w-5xl mx-auto space-y-8">
+          <div className="max-w-6xl mx-auto space-y-8">
             <div className="text-center space-y-3">
               <div className="text-[11px] font-semibold tracking-[0.22em] uppercase text-[#38BDF8]">
                 07 · PRICING
               </div>
               <h2 className="text-2xl sm:text-4xl font-bold tracking-tight text-white">
-                Flexible Plans for Every Workspace
+                Choose Your Power. Create Without Limits.
               </h2>
               <div className="pt-2 flex justify-center">
                 <div className="inline-flex rounded-full border border-white/10 bg-[#0B0D14] p-1">
@@ -952,70 +952,63 @@ export const Hero: React.FC<HeroProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {/* Free Plan */}
-              <div className="marco-cosmoq-card rounded-[24px] p-6 sm:p-7 flex flex-col justify-between space-y-6">
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xl font-bold text-white">{PLANS.free.name}</h3>
-                    <span className="rounded-full border border-white/10 px-3 py-0.5 text-[11px] text-[#909BB3]">
-                      Starter
-                    </span>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              {(['basic', 'pro', 'ultra'] as const).map((planId) => {
+                const plan = PLANS[planId];
+                const isRec = planId === 'pro';
+                return (
+                  <div
+                    key={planId}
+                    className={`marco-cosmoq-card rounded-[24px] p-6 sm:p-7 flex flex-col justify-between space-y-6 ${
+                      isRec ? 'border-[#E8805A]/55' : ''
+                    }`}
+                  >
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xl font-bold text-white">{plan.name}</h3>
+                        {isRec && (
+                          <span className="rounded-full marco-cta-gradient px-3 py-0.5 text-[11px] font-semibold text-white">
+                            Recommended
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-2xl sm:text-3xl font-bold text-white tabular-nums">
+                        {billingCycle === 'yearly' ? plan.priceYearlyLabel : plan.priceLabel}
+                      </div>
+                      <ul className="space-y-2.5 text-xs text-[#CBD4E6]">
+                        {plan.featureList.map((f) => (
+                          <li key={f} className="flex items-start gap-2">
+                            <Check className="w-4 h-4 text-[#E8805A] shrink-0 mt-0.5" />
+                            <span>{f}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onOpenPricing}
+                      className={`w-full rounded-full py-2.5 text-xs font-semibold cursor-pointer ${
+                        isRec
+                          ? 'marco-cta-gradient text-white'
+                          : 'border border-white/15 hover:border-[#E8805A] text-white'
+                      }`}
+                    >
+                      Get {plan.name}
+                    </button>
                   </div>
-                  <div className="text-3xl font-bold text-white tabular-nums">
-                    {billingCycle === 'yearly' ? PLANS.free.priceYearlyLabel : PLANS.free.priceLabel}
-                  </div>
-                  <ul className="space-y-2.5 text-xs text-[#909BB3]">
-                    {PLANS.free.featureList.map((f) => (
-                      <li key={f} className="flex items-start gap-2">
-                        <Check className="w-4 h-4 text-[#E8805A] shrink-0 mt-0.5" />
-                        <span>{f}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onStartChat()}
-                  className="w-full rounded-full border border-white/15 hover:border-[#E8805A] py-2.5 text-xs font-semibold text-white transition-colors cursor-pointer"
-                >
-                  Start Free
-                </button>
-              </div>
+                );
+              })}
+            </div>
 
-              {/* Pro Plan */}
-              <div className="marco-cosmoq-card rounded-[24px] p-6 sm:p-7 flex flex-col justify-between space-y-6 border-[#E8805A]/45 relative overflow-hidden">
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-[#E8805A]/15 via-[#2563EB]/10 to-transparent"
-                />
-                <div className="relative z-10 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-xl font-bold text-white">{PLANS.pro.name}</h3>
-                    <span className="rounded-full marco-cta-gradient px-3 py-0.5 text-[11px] font-semibold text-white">
-                      Pro Studio
-                    </span>
-                  </div>
-                  <div className="text-3xl font-bold text-white tabular-nums">
-                    {billingCycle === 'yearly' ? '$180 / year ($15 / mo)' : PLANS.pro.priceLabel}
-                  </div>
-                  <ul className="space-y-2.5 text-xs text-[#CBD4E6]">
-                    {PLANS.pro.featureList.map((f) => (
-                      <li key={f} className="flex items-start gap-2">
-                        <Check className="w-4 h-4 text-[#38BDF8] shrink-0 mt-0.5" />
-                        <span>{f}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-                <button
-                  type="button"
-                  onClick={onOpenPricing}
-                  className="relative z-10 w-full rounded-full marco-cta-gradient py-2.5 text-xs font-semibold text-white cursor-pointer"
-                >
-                  View Pro Plan
-                </button>
-              </div>
+            <div className="text-center">
+              <button
+                type="button"
+                onClick={onOpenPricing}
+                className="inline-flex items-center gap-2 text-xs font-semibold text-[#F4BE88] hover:text-white transition-colors cursor-pointer"
+              >
+                <span>Open Full Pricing, Credit Calculator &amp; Feature Matrix</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
         </section>
