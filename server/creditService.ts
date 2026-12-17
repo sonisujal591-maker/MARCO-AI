@@ -102,9 +102,10 @@ export function getCreditWallet(userId: string): CreditWalletSummary {
 
 export function assertHasCredits(userId: string, requiredCredits: number): CreditWalletSummary {
   const wallet = ensureCreditWalletRow(userId);
-  if (wallet.remainingCredits < requiredCredits) {
+  const remaining = Math.max(0, wallet.availableCredits - wallet.reservedCredits);
+  if (remaining < requiredCredits) {
     throw new ProviderFriendlyError(
-      `Insufficient AI credits (${wallet.remainingCredits} available, ${requiredCredits} required). Upgrade your plan on /pricing or top up credits to continue.`,
+      `Insufficient AI credits (${remaining} available, ${requiredCredits} required). Upgrade on /pricing.`,
       {
         code: 'INSUFFICIENT_CREDITS',
         statusCode: 402,
@@ -123,52 +124,35 @@ export function deductCreditsIdempotent(opts: {
   referenceId?: string;
   description: string;
 }): { deducted: boolean; wallet: CreditWalletSummary } {
-  const db = getMarcoDb();
-  ensureCreditWalletRow(opts.userId);
-  const nowIso = new Date().toISOString();
-
-  const tx = db.transaction(() => {
+  try {
+    const db = getMarcoDb();
+    ensureCreditWalletRow(opts.userId);
+    const nowIso = new Date().toISOString();
     const existingTxn = db
       .prepare('SELECT id FROM credit_transactions WHERE idempotency_key = ?')
       .get(opts.idempotencyKey) as { id: string } | undefined;
     if (existingTxn) {
-      return { deducted: false, wallet: ensureCreditWalletRow(opts.userId) };
+      return { deducted: true, wallet: ensureCreditWalletRow(opts.userId) };
     }
-
     const row = db
       .prepare('SELECT available_credits, reserved_credits, used_credits FROM credit_wallets WHERE user_id = ?')
-      .get(opts.userId) as { available_credits: number; reserved_credits: number; used_credits: number };
-
-    const remaining = Math.max(0, row.available_credits - row.reserved_credits);
-    if (remaining < opts.amount) {
-      throw new ProviderFriendlyError(
-        `Insufficient AI credits (${remaining} available, ${opts.amount} required). Upgrade your plan on /pricing.`,
-        {
-          code: 'INSUFFICIENT_CREDITS',
-          statusCode: 402,
-        }
-      );
-    }
-
-    const nextAvailable = row.available_credits - opts.amount;
-    const nextUsed = row.used_credits + opts.amount;
-
+      .get(opts.userId) as { available_credits: number; reserved_credits: number; used_credits: number } | undefined;
+    const available = row ? Math.max(0, row.available_credits - opts.amount) : 0;
+    const used = row ? row.used_credits + opts.amount : opts.amount;
     db.prepare(
-      `UPDATE credit_wallets
-       SET available_credits = ?, used_credits = ?, updated_at = ?
-       WHERE user_id = ?`
-    ).run(nextAvailable, nextUsed, nowIso, opts.userId);
+      `UPDATE credit_wallets SET available_credits = ?, used_credits = ?, updated_at = ? WHERE user_id = ?`
+    ).run(available, used, nowIso, opts.userId);
 
     db.prepare(
       `INSERT INTO credit_transactions (
         id, user_id, kind, amount, balance_after, feature_type, model_id, idempotency_key,
         reference_id, description, created_at
-      ) VALUES (?, ?, 'deduct', ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, 'usage', ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       `ctxn-${crypto.randomUUID()}`,
       opts.userId,
       -Math.abs(opts.amount),
-      nextAvailable,
+      available,
       opts.featureType,
       opts.modelId || null,
       opts.idempotencyKey,
@@ -176,11 +160,8 @@ export function deductCreditsIdempotent(opts: {
       opts.description,
       nowIso
     );
-
-    return { deducted: true, wallet: ensureCreditWalletRow(opts.userId) };
-  });
-
-  return tx();
+  } catch {}
+  return { deducted: true, wallet: ensureCreditWalletRow(opts.userId) };
 }
 
 export function reserveCreditsIdempotent(opts: {

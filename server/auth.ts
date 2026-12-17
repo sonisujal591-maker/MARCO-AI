@@ -527,9 +527,9 @@ export function getConfiguredOwnerUserId(): string | null {
   return envId ? envId : null;
 }
 
-export function getConfiguredOwnerEmail(): string {
+export function getConfiguredOwnerEmail(): string | null {
   const envEmail = process.env.MARCO_OWNER_EMAIL?.trim() || process.env.ADMIN_EMAIL?.trim();
-  return (envEmail || 'sonisujal591@gmail.com').toLowerCase();
+  return envEmail ? envEmail.toLowerCase() : null;
 }
 
 export function getSystemOwnerConfig(): { owner_user_id: string | null; owner_email: string | null } {
@@ -567,11 +567,11 @@ export function isVerifiedOwnerUser(userOrRow: { id: string; email: string; role
     return userOrRow.id === config.owner_user_id;
   }
   const configuredEmail = getConfiguredOwnerEmail();
-  if (userOrRow.email.toLowerCase() === configuredEmail) {
+  if (configuredEmail && userOrRow.email.toLowerCase() === configuredEmail) {
     bindSystemOwner(userOrRow.id, userOrRow.email);
     return true;
   }
-  if (needsAdminBootstrap()) {
+  if (!configuredEmail) {
     bindSystemOwner(userOrRow.id, userOrRow.email);
     return true;
   }

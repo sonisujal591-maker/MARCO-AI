@@ -274,9 +274,12 @@ export function classifyModel(
     };
   }
 
-  // Gemini supportedGenerationMethods check: hide models without generateContent
+  const isAgentOrInteraction = /antigravity|agent|interactions/i.test(id) || (Array.isArray(meta?.supportedGenerationMethods) && meta.supportedGenerationMethods.some(m => /interactions|agent/i.test(m)));
+
+  // Gemini supportedGenerationMethods check: hide models without generateContent (unless agent/interaction)
   if (
     providerId === 'gemini' &&
+    !isAgentOrInteraction &&
     Array.isArray(meta?.supportedGenerationMethods) &&
     !meta.supportedGenerationMethods.includes('generateContent')
   ) {

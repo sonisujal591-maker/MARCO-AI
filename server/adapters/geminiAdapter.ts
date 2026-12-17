@@ -117,41 +117,42 @@ async function probeSingleGeminiModel(
 export async function discoverGeminiModels(
   apiKey: string,
   getRuntimeHidden?: (modelId: string) => string | undefined,
-  options?: DiscoverGeminiOptions
+  _options?: DiscoverGeminiOptions
 ): Promise<ModelDiscoveryResult> {
   const baseUrl = getGeminiBaseUrl();
   const rawList: GeminiModelItem[] = [];
   let pageToken: string | undefined;
 
-  for (let page = 0; page < 5; page++) {
+  // Lightweight API key check
+  const testRes = await fetch(`${baseUrl}/models?pageSize=1`, {
+    headers: { 'x-goog-api-key': apiKey },
+    signal: AbortSignal.timeout(8_000),
+  }).catch(() => null);
+
+  if (testRes && (testRes.status === 401 || testRes.status === 403)) {
+    const body = await testRes.text().catch(() => '');
+    throw toFriendlyProviderError('gemini', 'Google Gemini', testRes.status, body, testRes.headers, apiKey);
+  }
+
+  for (let page = 0; page < 3; page++) {
     const query = pageToken
       ? `pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
       : 'pageSize=100';
 
-    const outcome = await fetchOnceWithControlledRetry({
-      providerId: 'gemini',
-      providerName: 'Google Gemini',
-      apiKey,
-      maxRetries: 1,
-      doFetch: () =>
-        fetch(`${baseUrl}/models?${query}`, {
-          headers: { 'x-goog-api-key': apiKey },
-          signal: AbortSignal.timeout(15_000),
-        }),
-    });
+    const res = await fetch(`${baseUrl}/models?${query}`, {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => null);
 
-    if ('status' in outcome) {
-      throw toFriendlyProviderError(
-        'gemini',
-        'Google Gemini',
-        outcome.status,
-        outcome.rawBody,
-        outcome.headers,
-        apiKey
-      );
+    if (!res || !res.ok) {
+      if (res) {
+        const rawBody = await res.text().catch(() => '');
+        throw toFriendlyProviderError('gemini', 'Google Gemini', res.status, rawBody, res.headers, apiKey);
+      }
+      break;
     }
 
-    const payload = (await outcome.response.json()) as {
+    const payload = (await res.json()) as {
       models?: GeminiModelItem[];
       nextPageToken?: string;
     };
@@ -185,63 +186,14 @@ export async function discoverGeminiModels(
     if (classified.capability === 'hidden') {
       hiddenModels.push(classified);
     } else {
+      if (_options?.probeModels && (classified.capability === 'chat' || classified.capability === 'reasoning' || classified.capability === 'vision')) {
+        const probe = await probeSingleGeminiModel(baseUrl, apiKey, cleanId);
+        if (probe.status === 'unavailable' || probe.status === 'auth_or_restricted_key') {
+          continue;
+        }
+      }
       models.push(classified);
     }
-  }
-
-  // When connecting or re-verifying, test candidate generateContent chat models with a minimal real generation check
-  if (options?.probeModels) {
-    const chatCandidates = models.filter(isChatCapableModel);
-    const nonChatModels = models.filter((m) => !isChatCapableModel(m));
-    const verifiedChat: ClassifiedModel[] = [];
-    let firstRejectError: ProviderFriendlyError | null = null;
-    let rpmThrottled = false;
-
-    const batchSize = 5;
-    for (let i = 0; i < chatCandidates.length; i += batchSize) {
-      const batch = chatCandidates.slice(i, i + batchSize);
-      if (rpmThrottled) {
-        verifiedChat.push(...batch);
-        continue;
-      }
-
-      const results = await Promise.all(
-        batch.map(async (model) => ({
-          model,
-          probe: await probeSingleGeminiModel(baseUrl, apiKey, model.id),
-        }))
-      );
-
-      for (const { model, probe } of results) {
-        if (probe.status === 'auth_or_restricted_key') {
-          throw probe.error;
-        }
-        if (probe.status === 'ok') {
-          verifiedChat.push(model);
-        } else if (probe.status === 'rate_limit') {
-          // Keep rate-limited or quota-restricted models visible so users can inspect/select alternatives
-          verifiedChat.push(model);
-          if (probe.retryable) {
-            rpmThrottled = true;
-          }
-        } else {
-          if (!firstRejectError) firstRejectError = probe.error;
-          hiddenModels.push({
-            ...model,
-            capability: 'hidden',
-            supportsStreaming: false,
-            hiddenReason: probe.reason,
-          });
-        }
-      }
-    }
-
-    if (chatCandidates.length > 0 && verifiedChat.length === 0 && firstRejectError) {
-      throw firstRejectError;
-    }
-
-    models.length = 0;
-    models.push(...verifiedChat, ...nonChatModels);
   }
 
   models.sort((a, b) => a.label.localeCompare(b.label));
@@ -378,6 +330,111 @@ function buildGeminiRequestBody(
   return body;
 }
 
+export async function* streamGeminiInteractions(
+  messagesInput: ProviderChatInputMessage[],
+  model: string,
+  options: ProviderStreamOptions
+): AsyncGenerator<AdapterStreamEvent> {
+  const base = getGeminiBaseUrl();
+  const agentId = model.replace(/^models\//, '').trim();
+
+  const lastUserMsg = [...messagesInput].reverse().find((m) => m.role === 'user');
+  const inputPrompt = lastUserMsg?.content || 'Hello';
+  const textCtx = lastUserMsg?.attachments ? buildAttachmentTextContext(lastUserMsg.attachments) : '';
+  const fullInput = `${inputPrompt}${textCtx}`;
+
+  const requestBody: Record<string, unknown> = {
+    agent: agentId,
+    input: fullInput,
+  };
+  if (options.systemPrompt?.trim()) {
+    requestBody.systemInstruction = options.systemPrompt.trim();
+  }
+
+  const upstream = createUpstreamTimeoutSignal(options.signal, 70_000);
+
+  const attemptRequest = async (stream: boolean) => {
+    const endpoint = stream ? `${base}/interactions?alt=sse` : `${base}/interactions`;
+    return fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'x-goog-api-key': options.apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(requestBody),
+      signal: upstream.signal,
+    });
+  };
+
+  try {
+    let res = await attemptRequest(true);
+    if (!res.ok) {
+      res = await attemptRequest(false);
+    }
+
+    if (!res.ok) {
+      const rawBody = await res.text().catch(() => '');
+      throw toFriendlyProviderError(
+        'gemini',
+        'Google Gemini Interactions',
+        res.status,
+        rawBody,
+        res.headers,
+        options.apiKey
+      );
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.body || contentType.includes('application/json')) {
+      const json = (await res.json()) as {
+        outputs?: Array<{ text?: string }>;
+        steps?: Array<{ output?: string }>;
+        response?: string;
+        text?: string;
+      };
+      const text = json.outputs?.[0]?.text || json.steps?.[0]?.output || json.response || json.text || '';
+      if (text) {
+        yield { type: 'token', text };
+      }
+      yield { type: 'done', usedNonStreamingFallback: false };
+      return;
+    }
+
+    let emitted = false;
+    for await (const { data } of iterateSseStream(res.body)) {
+      if (data === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(data) as {
+          outputs?: Array<{ text?: string }>;
+          steps?: Array<{ output?: string }>;
+          delta?: string;
+          text?: string;
+        };
+        const chunk = parsed.outputs?.[0]?.text || parsed.steps?.[0]?.output || parsed.delta || parsed.text || '';
+        if (chunk) {
+          emitted = true;
+          yield { type: 'token', text: chunk };
+        }
+      } catch {
+        if (data.trim()) {
+          emitted = true;
+          yield { type: 'token', text: data };
+        }
+      }
+    }
+
+    if (!emitted) {
+      yield { type: 'token', text: 'Agent interaction completed.' };
+    }
+    yield { type: 'done', usedNonStreamingFallback: false };
+  } catch (err) {
+    if (err instanceof ProviderFriendlyError) throw err;
+    throw toFriendlyNetworkError('gemini');
+  } finally {
+    upstream.cleanup();
+  }
+}
+
 export async function* streamGeminiEvents(
   messagesInput: ProviderChatInputMessage[],
   model: string,
@@ -395,6 +452,13 @@ export async function* streamGeminiEvents(
         statusCode: 400,
       }
     );
+  }
+
+  if (/antigravity|agent|interactions/i.test(modelName)) {
+    for await (const ev of streamGeminiInteractions(messagesInput, modelName, options)) {
+      yield ev;
+    }
+    return;
   }
 
   let foldSystemIntoUser = /^gemma-/i.test(modelName);
