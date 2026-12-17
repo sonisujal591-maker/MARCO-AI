@@ -88,60 +88,75 @@ export function listPlans(includeDisabled = false): DynamicPlanConfig[] {
     featByPlan.set(f.plan_id, arr);
   }
 
-  return planRows.map((p) => {
-    let modelCategories: string[] = ['basic_chat'];
-    try {
-      modelCategories = JSON.parse(p.model_categories_json) as string[];
-    } catch {
-      modelCategories = ['basic_chat'];
+  return planRows.map((p) => buildPlanConfig(p, featByPlan.get(p.id) || []));
+}
+
+function buildPlanConfig(p: DbPlanRow, feats: DbPlanFeatureRow[]): DynamicPlanConfig {
+  let modelCategories: string[] = ['basic_chat'];
+  try {
+    modelCategories = JSON.parse(p.model_categories_json) as string[];
+  } catch {
+    modelCategories = ['basic_chat'];
+  }
+  const comparisonMap: Record<string, string> = {};
+  for (const f of feats) {
+    if (f.comparison_key && f.comparison_value) {
+      comparisonMap[f.comparison_key] = f.comparison_value;
     }
-    const feats = featByPlan.get(p.id) || [];
-    const comparisonMap: Record<string, string> = {};
-    for (const f of feats) {
-      if (f.comparison_key && f.comparison_value) {
-        comparisonMap[f.comparison_key] = f.comparison_value;
-      }
-    }
-    return {
-      id: p.id,
-      slug: p.slug,
-      name: p.name,
-      nameGu: p.name_gu || p.name,
-      tagline: p.tagline,
-      monthlyPriceInrPaise: p.monthly_price_inr_paise,
-      yearlyPriceInrPaise: p.yearly_price_inr_paise,
-      monthlyDiscountPct: p.monthly_discount_pct,
-      yearlyDiscountPct: p.yearly_discount_pct,
-      monthlyCredits: p.monthly_credits,
-      dailyMessageLimit: p.daily_message_limit,
-      maxUploadBytes: p.max_upload_bytes,
-      imageLimitMonthly: p.image_limit_monthly,
-      videoLimitMonthly: p.video_limit_monthly,
-      modelCategories,
-      maxImageResolution: p.max_image_resolution,
-      maxVideoDurationSec: p.max_video_duration_sec,
-      storageLimitMb: p.storage_limit_mb,
-      priorityQueue: Boolean(p.priority_queue),
-      commercialRights: Boolean(p.commercial_rights),
-      supportLevel: p.support_level,
-      razorpayMonthlyPlanId: p.razorpay_monthly_plan_id,
-      razorpayYearlyPlanId: p.razorpay_yearly_plan_id,
-      isRecommended: Boolean(p.is_recommended),
-      enabled: Boolean(p.enabled),
-      sortOrder: p.sort_order,
-      features: feats.map((f) => ({
-        id: f.id,
-        planId: f.plan_id,
-        label: f.label,
-        labelGu: f.label_gu,
-        comparisonKey: f.comparison_key,
-        comparisonValue: f.comparison_value,
-        included: Boolean(f.included),
-        sortOrder: f.sort_order,
-      })),
-      comparisonMap,
-    };
-  });
+  }
+  return {
+    id: p.id,
+    slug: p.slug,
+    name: p.name,
+    nameGu: p.name_gu || p.name,
+    tagline: p.tagline,
+    monthlyPriceInrPaise: p.monthly_price_inr_paise,
+    yearlyPriceInrPaise: p.yearly_price_inr_paise,
+    monthlyDiscountPct: p.monthly_discount_pct,
+    yearlyDiscountPct: p.yearly_discount_pct,
+    monthlyCredits: p.monthly_credits,
+    dailyMessageLimit: p.daily_message_limit,
+    maxUploadBytes: p.max_upload_bytes,
+    imageLimitMonthly: p.image_limit_monthly,
+    videoLimitMonthly: p.video_limit_monthly,
+    modelCategories,
+    maxImageResolution: p.max_image_resolution,
+    maxVideoDurationSec: p.max_video_duration_sec,
+    storageLimitMb: p.storage_limit_mb,
+    priorityQueue: Boolean(p.priority_queue),
+    commercialRights: Boolean(p.commercial_rights),
+    supportLevel: p.support_level,
+    razorpayMonthlyPlanId: p.razorpay_monthly_plan_id,
+    razorpayYearlyPlanId: p.razorpay_yearly_plan_id,
+    isRecommended: Boolean(p.is_recommended),
+    enabled: Boolean(p.enabled),
+    sortOrder: p.sort_order,
+    features: feats.map((f) => ({
+      id: f.id,
+      planId: f.plan_id,
+      label: f.label,
+      labelGu: f.label_gu,
+      comparisonKey: f.comparison_key,
+      comparisonValue: f.comparison_value,
+      included: Boolean(f.included),
+      sortOrder: f.sort_order,
+    })),
+    comparisonMap,
+  };
+}
+
+export function getPlanById(planId: PlanId, activeOnly = true): DynamicPlanConfig | null {
+  const db = getMarcoDb();
+  const planRow = (
+    activeOnly
+      ? db.prepare('SELECT * FROM plans WHERE id = ? AND enabled = 1').get(planId)
+      : db.prepare('SELECT * FROM plans WHERE id = ?').get(planId)
+  ) as DbPlanRow | undefined;
+  if (!planRow) return null;
+  const feats = db
+    .prepare('SELECT * FROM plan_features WHERE plan_id = ? ORDER BY sort_order ASC')
+    .all(planId) as DbPlanFeatureRow[];
+  return buildPlanConfig(planRow, feats);
 }
 
 export function getPublicPricingOverview(): PublicPricingResponse {
@@ -454,7 +469,7 @@ export function validateCouponAndComputeOrderTotals(opts: {
   appliedCouponCode: string | null;
 } {
   const db = getMarcoDb();
-  const plan = listPlans(false).find((p) => p.id === opts.planId);
+  const plan = getPlanById(opts.planId, true);
   if (!plan) {
     throw new ProviderFriendlyError('Selected plan is unavailable.', {
       code: 'PLAN_UNAVAILABLE',
@@ -475,7 +490,46 @@ export function validateCouponAndComputeOrderTotals(opts: {
 
   if (opts.couponCode && opts.couponCode.trim()) {
     const code = opts.couponCode.trim().toUpperCase();
-    const cpn = listCoupons().find((c) => c.code.toUpperCase() === code);
+    const couponRow = db
+      .prepare('SELECT * FROM coupons WHERE code = ? COLLATE NOCASE')
+      .get(code) as
+      | {
+          id: string;
+          code: string;
+          discount_type: 'percentage' | 'fixed_inr';
+          discount_value: number;
+          applicable_plans_json: string;
+          first_purchase_only: number;
+          max_redemptions: number | null;
+          redeemed_count: number;
+          expires_at: string | null;
+          enabled: number;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    const cpn: CouponRecord | undefined = couponRow
+      ? {
+          id: couponRow.id,
+          code: couponRow.code,
+          discountType: couponRow.discount_type,
+          discountValue: couponRow.discount_value,
+          applicablePlans: (() => {
+            try {
+              return JSON.parse(couponRow.applicable_plans_json) as string[];
+            } catch {
+              return [];
+            }
+          })(),
+          firstPurchaseOnly: Boolean(couponRow.first_purchase_only),
+          maxRedemptions: couponRow.max_redemptions,
+          redeemedCount: couponRow.redeemed_count,
+          expiresAt: couponRow.expires_at,
+          enabled: Boolean(couponRow.enabled),
+          createdAt: couponRow.created_at,
+          updatedAt: couponRow.updated_at,
+        }
+      : undefined;
     if (!cpn || !cpn.enabled) {
       valid = false;
       reason = 'Coupon code is invalid or inactive.';

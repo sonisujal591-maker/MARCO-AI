@@ -23,8 +23,10 @@ import {
 import type { CentralAiAdminConfig, CentralModelSlot, ModelCapability } from '../../shared/types';
 import {
   fetchAdminCentralAiConfig,
+  fetchAdminUsersList,
   testAdminCentralAiConfig,
   updateAdminCentralAiConfig,
+  updateAdminUserStatus,
 } from '../services/api';
 import { AdminPricingView } from './AdminPricingView';
 import { MarcoLogo } from './MarcoLogo';
@@ -176,13 +178,14 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
   useEffect(() => {
     if (activeSubTab !== 'users') return;
+    let active = true;
     setUsersLoading(true);
-    fetch('/api/admin/users', { credentials: 'include' })
-      .then((res) => res.json())
+    fetchAdminUsersList()
       .then((data) => {
+        if (!active) return;
         if (data.users) {
           setUsersList(
-            data.users.map((u: any) => ({
+            data.users.map((u) => ({
               id: u.id,
               name: u.name || u.email.split('@')[0],
               email: u.email,
@@ -195,26 +198,21 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         }
       })
       .catch(() => {})
-      .finally(() => setUsersLoading(false));
+      .finally(() => {
+        if (active) setUsersLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [activeSubTab]);
 
   const handleToggleUserStatus = async (userId: string, disabled: boolean) => {
     try {
-      const res = await fetch(`/api/admin/users/${userId}/status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ disabled }),
-        credentials: 'include',
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setModalAlert(data.error || 'Failed to update user status.');
-        return;
-      }
+      await updateAdminUserStatus(userId, disabled);
       setUsersList((prev) => prev.map((u) => (u.id === userId ? { ...u, disabled } : u)));
       showToast('User status updated.');
-    } catch {
-      setModalAlert('Network error updating user status.');
+    } catch (err) {
+      setModalAlert(err instanceof Error ? err.message : 'Failed to update user status.');
     }
   };
 

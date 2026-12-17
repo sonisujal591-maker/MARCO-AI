@@ -35,7 +35,7 @@ import {
   deductCreditsIdempotent,
   resolveCreditsRequired,
 } from './server/creditService';
-import { getMarcoDb } from './server/db';
+import { getMarcoDb, closeMarcoDb } from './server/db';
 import { logError, logInfo } from './server/logger';
 import { createRateLimiter, getClientIp } from './server/rateLimit';
 import {
@@ -46,12 +46,7 @@ import {
 import { createWorkspaceRouter } from './server/workspaceRoutes';
 import { createVideoRouter } from './server/videoRoutes';
 import { getProvidersStatus } from './server/providerService.js';
-import {
-  getConnectedImageCatalog,
-  getConnectedVideoCatalog,
-  getDbProviderSummaries,
-  listActiveCatalogModelsPublic,
-} from './server/providerRegistry';
+import { loadUserProviderCatalogSnapshot } from './server/providerRegistry';
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -199,14 +194,19 @@ export async function createMarcoApp(options?: {
     const start = Date.now();
     const userId = req.authUser!.id;
     try {
-      const centralAi = getCentralAiPublicConfig(userId);
-      const dbSummaries = getDbProviderSummaries(userId);
-      const centralProvider = dbSummaries.get('openrouter') || getCentralProviderSummary(userId);
-      const { providers: envProviders, envKeys } = await getEnvProvidersOverview(userId);
+      const snapshot = loadUserProviderCatalogSnapshot(userId);
+      const openRouterCred = snapshot.credById.get('openrouter');
+      const hasOpenRouterKey = Boolean(
+        openRouterCred && openRouterCred.status === 'connected' && openRouterCred.encrypted_api_key
+      );
+      const centralAi = getCentralAiPublicConfig(userId, hasOpenRouterKey);
+      const centralProvider =
+        snapshot.dbSummaries.get('openrouter') || getCentralProviderSummary(userId, centralAi);
+      const { providers: envProviders, envKeys } = await getEnvProvidersOverview(userId, snapshot);
       const providers = [centralProvider, ...envProviders];
-      const catalogModels = listActiveCatalogModelsPublic(userId);
-      const imageModels = getConnectedImageCatalog(userId);
-      const videoModels = getConnectedVideoCatalog(userId);
+      const catalogModels = snapshot.activeModels;
+      const imageModels = snapshot.imageModels;
+      const videoModels = snapshot.videoModels;
 
       const capabilities = {
         chat: centralAi.configured || providers.some((p) => p.connected && p.models.length > 0),
@@ -238,7 +238,7 @@ export async function createMarcoApp(options?: {
         centralAi,
         providers,
         envKeys,
-        config: getStatelessWorkspaceConfig(userId),
+        config: getStatelessWorkspaceConfig(userId, centralAi.configured),
         catalogModels,
         imageModels,
         videoModels,
@@ -866,7 +866,7 @@ async function startServer() {
   const app = await createMarcoApp({ attachFrontend: true });
   const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = app.listen(port, '0.0.0.0', () => {
     logInfo('marco_proxy_listening', {
       statusCode: 200,
       provider: 'server',
@@ -875,6 +875,25 @@ async function startServer() {
       port,
     });
   });
+
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceTimer = setTimeout(() => {
+      closeMarcoDb();
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+    httpServer.close(() => {
+      closeMarcoDb();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
+  };
+
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 const isTestEnv =

@@ -1593,21 +1593,16 @@ export function updateCatalogModel(
   };
 }
 
-export function getDbProviderSummaries(userId?: string): Map<LlmProviderId, ProviderSummary> {
-  if (!userId) return new Map();
-  const db = getMarcoDb();
-  const creds = db
-    .prepare("SELECT * FROM provider_credentials WHERE user_id = ? AND status = 'connected'")
-    .all(userId) as ProviderCredentialRow[];
-  const credMap = new Map(creds.map((c) => [c.provider_id, c]));
-  const activeModels = listActiveCatalogModelsPublic(userId);
-
+function buildProviderSummariesMap(
+  credMap: Map<IntegrationKeyId, ProviderCredentialRow>,
+  activeModels: MarcoCatalogModel[]
+): Map<LlmProviderId, ProviderSummary> {
   const summaries = new Map<LlmProviderId, ProviderSummary>();
   const llmIds: LlmProviderId[] = ['openrouter', 'groq', 'openai', 'anthropic', 'gemini'];
 
   for (const pid of llmIds) {
     const cred = credMap.get(pid);
-    if (!cred) continue;
+    if (!cred || cred.status !== 'connected') continue;
     const meta = UNIVERSAL_PROVIDERS.find((u) => u.providerId === pid)!;
     const provModels = activeModels.filter(
       (m) => m.providerId === pid && (m.category === 'chat' || m.capability === 'image-gen')
@@ -1644,16 +1639,7 @@ export function getDbProviderSummaries(userId?: string): Map<LlmProviderId, Prov
   return summaries;
 }
 
-export function getDbEnvKeyStatuses(userId?: string): IntegrationKeyStatus[] {
-  const connectedDb = new Set<IntegrationKeyId>();
-  if (userId) {
-    const db = getMarcoDb();
-    const creds = db
-      .prepare("SELECT provider_id, status FROM provider_credentials WHERE user_id = ? AND status = 'connected'")
-      .all(userId) as Array<{ provider_id: IntegrationKeyId; status: string }>;
-    creds.forEach((c) => connectedDb.add(c.provider_id));
-  }
-
+function buildEnvKeyStatusesFromSet(connectedDb: Set<IntegrationKeyId>): IntegrationKeyStatus[] {
   return INTEGRATIONS.map((item) => {
     const inDb = connectedDb.has(item.id);
     return {
@@ -1666,6 +1652,108 @@ export function getDbEnvKeyStatuses(userId?: string): IntegrationKeyStatus[] {
       description: item.description,
     };
   });
+}
+
+export interface UserProviderCatalogSnapshot {
+  credById: Map<IntegrationKeyId, ProviderCredentialRow>;
+  connectedIds: Set<IntegrationKeyId>;
+  activeModels: MarcoCatalogModel[];
+  imageModels: MarcoCatalogModel[];
+  videoModels: MarcoCatalogModel[];
+  dbSummaries: Map<LlmProviderId, ProviderSummary>;
+  envKeys: IntegrationKeyStatus[];
+}
+
+export function loadUserProviderCatalogSnapshot(userId: string): UserProviderCatalogSnapshot {
+  if (!userId) {
+    return {
+      credById: new Map(),
+      connectedIds: new Set(),
+      activeModels: [],
+      imageModels: [],
+      videoModels: [],
+      dbSummaries: new Map(),
+      envKeys: buildEnvKeyStatusesFromSet(new Set()),
+    };
+  }
+  const db = getMarcoDb();
+  const creds = db
+    .prepare('SELECT * FROM provider_credentials WHERE user_id = ?')
+    .all(userId) as ProviderCredentialRow[];
+  const credById = new Map<IntegrationKeyId, ProviderCredentialRow>();
+  const connectedIds = new Set<IntegrationKeyId>();
+  for (const c of creds) {
+    credById.set(c.provider_id, c);
+    if (c.status === 'connected') {
+      connectedIds.add(c.provider_id);
+    }
+  }
+
+  const activeRows = db
+    .prepare(
+      `SELECT m.*
+       FROM provider_models m
+       JOIN provider_credentials c
+         ON c.user_id = m.user_id AND c.provider_id = m.provider_id
+       WHERE m.user_id = ? AND c.status = 'connected' AND m.enabled = 1
+       ORDER BY m.category ASC, m.is_default DESC, m.display_name ASC`
+    )
+    .all(userId) as ProviderModelRow[];
+
+  const activeModels: MarcoCatalogModel[] = activeRows.map((r) => ({
+    id: r.id,
+    providerId: r.provider_id,
+    rawModelId: r.raw_model_id,
+    displayName: r.display_name,
+    category: r.category,
+    capability: r.capability,
+    endpoint: r.endpoint,
+    supportedModes: safeParseJsonArray(r.supported_modes_json),
+    enabled: true,
+    isDefault: Boolean(r.is_default),
+  }));
+
+  const imageModels = activeModels.filter(
+    (m) => m.category === 'image' || m.capability === 'image-gen'
+  );
+  const videoModels = activeModels.filter(
+    (m) => m.category === 'video' || m.capability === 'video-gen'
+  );
+  const dbSummaries = buildProviderSummariesMap(credById, activeModels);
+  const envKeys = buildEnvKeyStatusesFromSet(connectedIds);
+
+  return {
+    credById,
+    connectedIds,
+    activeModels,
+    imageModels,
+    videoModels,
+    dbSummaries,
+    envKeys,
+  };
+}
+
+export function getDbProviderSummaries(userId?: string): Map<LlmProviderId, ProviderSummary> {
+  if (!userId) return new Map();
+  const db = getMarcoDb();
+  const creds = db
+    .prepare("SELECT * FROM provider_credentials WHERE user_id = ? AND status = 'connected'")
+    .all(userId) as ProviderCredentialRow[];
+  const credMap = new Map(creds.map((c) => [c.provider_id, c]));
+  const activeModels = listActiveCatalogModelsPublic(userId);
+  return buildProviderSummariesMap(credMap, activeModels);
+}
+
+export function getDbEnvKeyStatuses(userId?: string): IntegrationKeyStatus[] {
+  const connectedDb = new Set<IntegrationKeyId>();
+  if (userId) {
+    const db = getMarcoDb();
+    const creds = db
+      .prepare("SELECT provider_id, status FROM provider_credentials WHERE user_id = ? AND status = 'connected'")
+      .all(userId) as Array<{ provider_id: IntegrationKeyId; status: string }>;
+    creds.forEach((c) => connectedDb.add(c.provider_id));
+  }
+  return buildEnvKeyStatusesFromSet(connectedDb);
 }
 
 export function getConnectedVideoCatalog(userId?: string): MarcoCatalogModel[] {

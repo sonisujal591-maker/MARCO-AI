@@ -67,9 +67,7 @@ function readOpenRouterDbKey(userId: string): string | null {
   return null;
 }
 
-export function resolveCentralGateway(userId?: string): ResolvedCentralGateway {
-  const apiKey = userId ? readOpenRouterDbKey(userId) : null;
-
+function resolveGatewayEndpointMeta(): { gateway: 'openrouter' | 'groq' | 'custom'; baseUrl: string } {
   const explicitBaseUrl = (
     process.env.CENTRAL_AI_BASE_URL ||
     process.env.OPENROUTER_API_BASE ||
@@ -83,6 +81,13 @@ export function resolveCentralGateway(userId?: string): ResolvedCentralGateway {
     baseUrl = explicitBaseUrl.replace(/\/+$/, '');
     gateway = baseUrl.includes('openrouter.ai') ? 'openrouter' : 'custom';
   }
+
+  return { gateway, baseUrl };
+}
+
+export function resolveCentralGateway(userId?: string): ResolvedCentralGateway {
+  const apiKey = userId ? readOpenRouterDbKey(userId) : null;
+  const { gateway, baseUrl } = resolveGatewayEndpointMeta();
 
   return {
     configured: Boolean(apiKey),
@@ -156,11 +161,19 @@ function readAdminOverridesFromDb(userId: string): { defaultModelId: string; mod
   }
 }
 
-export function getCentralAiPublicConfig(userId?: string): CentralAiPublicConfig {
-  const gw = resolveCentralGateway(userId);
-  if (!userId || !gw.configured) {
+export function getCentralAiPublicConfig(
+  userId?: string,
+  preloadedConfigured?: boolean
+): CentralAiPublicConfig {
+  const { gateway } = resolveGatewayEndpointMeta();
+  const isConfigured =
+    preloadedConfigured !== undefined
+      ? preloadedConfigured
+      : Boolean(userId && resolveCentralGateway(userId).configured);
+
+  if (!userId || !isConfigured) {
     return {
-      gateway: gw.gateway,
+      gateway,
       configured: false,
       defaultModelId: '',
       models: [],
@@ -179,8 +192,8 @@ export function getCentralAiPublicConfig(userId?: string): CentralAiPublicConfig
     enabledModels.find((m) => m.id === requestedDefault) || enabledModels[0] || models[0];
 
   return {
-    gateway: gw.gateway,
-    configured: Boolean(gw.configured && models.length > 0),
+    gateway,
+    configured: Boolean(isConfigured && models.length > 0),
     defaultModelId: defaultModel?.id || '',
     models,
   };
@@ -237,8 +250,11 @@ export function saveCentralAiAdminConfig(
   return getCentralAiAdminConfig(userId);
 }
 
-export function getCentralProviderSummary(userId?: string): ProviderSummary {
-  const cfg = getCentralAiPublicConfig(userId);
+export function getCentralProviderSummary(
+  userId?: string,
+  preloadedConfig?: CentralAiPublicConfig
+): ProviderSummary {
+  const cfg = preloadedConfig ?? getCentralAiPublicConfig(userId);
   const enabledSlots = cfg.models.filter((m) => m.enabled);
   const models: ClassifiedModel[] = enabledSlots.map((slot) => {
     const base = classifyModel('openrouter', slot.id);

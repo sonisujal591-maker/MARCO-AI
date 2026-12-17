@@ -3391,7 +3391,110 @@ test('end-to-end pricing, coupons, Razorpay payment verification, webhook idempo
   }
 });
 
+test('audit optimizations preserve correctness: snapshot loader, session touch throttling, getPlanById, and rate limiter', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { closeMarcoDb, getMarcoDb } = await import('./db');
+  const { getPlanById } = await import('./billingService');
+  const { createRateLimiter } = await import('./rateLimit');
+  const {
+    loadUserProviderCatalogSnapshot,
+    getDbProviderSummaries,
+    listActiveCatalogModelsPublic,
+  } = await import('./providerRegistry');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'marco-test-audit-opt-'));
+  process.env.MARCO_DB_PATH = path.join(tmpDir, 'marco.sqlite');
 
+  const app = await createMarcoApp({ attachFrontend: false });
+  const apiServer = http.createServer(app);
+  await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', () => resolve()));
+  const { port } = apiServer.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${port}`;
 
+  try {
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'marco-ai' },
+      body: JSON.stringify({
+        name: 'Audit Admin',
+        email: 'audit@marco.test',
+        password: 'StrongPassword123!',
+        confirmPassword: 'StrongPassword123!',
+      }),
+    });
+    assert.equal(bootRes.status, 201);
+    const bootJson = (await bootRes.json()) as { user: { id: string } };
+    const userId = bootJson.user.id;
+    const cookie = extractCookieValue(bootRes, 'marco_session')!;
 
+    // 1. Session last_seen_at is throttled within 60s across rapid authenticated reads
+    const db = getMarcoDb();
+    const s1 = db
+      .prepare('SELECT last_seen_at FROM sessions WHERE user_id = ? LIMIT 1')
+      .get(userId) as { last_seen_at: string };
+
+    await fetch(`${baseUrl}/api/models`, { headers: { Cookie: cookie } });
+    await fetch(`${baseUrl}/api/conversations`, { headers: { Cookie: cookie } });
+
+    const s2 = db
+      .prepare('SELECT last_seen_at FROM sessions WHERE user_id = ? LIMIT 1')
+      .get(userId) as { last_seen_at: string };
+    assert.equal(s2.last_seen_at, s1.last_seen_at);
+
+    // 2. loadUserProviderCatalogSnapshot matches legacy individual queries
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO provider_credentials (user_id, provider_id, category, encrypted_api_key, key_hint, status, capabilities_json, updated_at)
+       VALUES (?, 'openai', 'chat', 'enc', '••••1234', 'connected', '["chat","image"]', ?)`
+    ).run(userId, nowIso);
+    db.prepare(
+      `INSERT INTO provider_models (id, user_id, provider_id, raw_model_id, display_name, category, capability, endpoint, supported_modes_json, enabled, is_default, created_at, updated_at)
+       VALUES (?, ?, 'openai', 'gpt-4o', 'GPT-4o', 'chat', 'vision', 'chat', '["vision"]', 1, 1, ?, ?)`
+    ).run(`${userId}:openai:gpt-4o`, userId, nowIso, nowIso);
+
+    const snapshot = loadUserProviderCatalogSnapshot(userId);
+    assert.equal(snapshot.activeModels.length, listActiveCatalogModelsPublic(userId).length);
+    assert.equal(
+      snapshot.dbSummaries.get('openai')?.models.length,
+      getDbProviderSummaries(userId).get('openai')?.models.length
+    );
+
+    // 3. Targeted getPlanById returns valid plan
+    const proPlan = getPlanById('pro', true);
+    assert.ok(proPlan && proPlan.id === 'pro' && proPlan.features.length > 0);
+    assert.equal(getPlanById('nonexistent' as never, true), null);
+
+    // 4. Rate limiter enforces per-key quota cleanly
+    const limiter = createRateLimiter({
+      windowMs: 60_000,
+      max: 2,
+      keyPrefix: 'test-cap',
+      keyFn: (r) => String(r.headers['x-test-ip'] || '1.1.1.1'),
+    });
+    let blockedCount = 0;
+    for (let i = 0; i < 3; i++) {
+      let calledNext = false;
+      const fakeReq = { headers: { 'x-test-ip': '10.0.0.1' }, socket: {} } as unknown as import('express').Request;
+      const fakeRes = {
+        setHeader: () => undefined,
+        status: () => ({
+          json: () => {
+            blockedCount++;
+          },
+        }),
+      } as unknown as import('express').Response;
+      limiter(fakeReq, fakeRes, () => {
+        calledNext = true;
+      });
+      if (i < 2) assert.equal(calledNext, true);
+    }
+    assert.equal(blockedCount, 1);
+  } finally {
+    closeMarcoDb();
+    delete process.env.MARCO_DB_PATH;
+    apiServer.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

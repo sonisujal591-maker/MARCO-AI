@@ -93,7 +93,10 @@ interface ChatViewProps {
   draftInsertText: string | null;
   focusComposerSignal?: number;
   onConsumeDraftInsert: () => void;
-  onUpdateConversation: (conv: Conversation) => void;
+  onUpdateConversation: (
+    conv: Conversation,
+    options?: { persist?: boolean; skipBillingRefresh?: boolean }
+  ) => void;
   onModelChange: (providerId: LlmProviderId, modelId: string) => void;
   onSyncModels: () => Promise<void>;
   onRefreshBilling: () => void;
@@ -439,7 +442,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     assistantMsgId: string;
     comparePeerId?: string;
     signal: AbortSignal;
-    onUpdateConv: (updater: (c: Conversation) => Conversation) => void;
+    onUpdateConv: (updater: (c: Conversation) => Conversation, persist?: boolean) => void;
   }) => {
     const startedAt = Date.now();
     let accText = '';
@@ -480,12 +483,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
           setHasFirstToken(true);
         }
         accReasoning += chunk;
-        opts.onUpdateConv((c) => ({
-          ...c,
-          messages: c.messages.map((msg) =>
-            msg.id === opts.assistantMsgId ? { ...msg, reasoning: accReasoning } : msg
-          ),
-        }));
+        opts.onUpdateConv(
+          (c) => ({
+            ...c,
+            messages: c.messages.map((msg) =>
+              msg.id === opts.assistantMsgId ? { ...msg, reasoning: accReasoning } : msg
+            ),
+          }),
+          false
+        );
       },
       onChunk: (chunk) => {
         setRetryingNotice(null);
@@ -494,20 +500,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
           setHasFirstToken(true);
         }
         accText += chunk;
-        opts.onUpdateConv((c) => ({
-          ...c,
-          messages: c.messages.map((msg) =>
-            msg.id === opts.assistantMsgId ? { ...msg, content: accText } : msg
-          ),
-        }));
+        opts.onUpdateConv(
+          (c) => ({
+            ...c,
+            messages: c.messages.map((msg) =>
+              msg.id === opts.assistantMsgId ? { ...msg, content: accText } : msg
+            ),
+          }),
+          false
+        );
       },
       onSources: (sources) => {
-        opts.onUpdateConv((c) => ({
-          ...c,
-          messages: c.messages.map((msg) =>
-            msg.id === opts.assistantMsgId ? { ...msg, sources } : msg
-          ),
-        }));
+        opts.onUpdateConv(
+          (c) => ({
+            ...c,
+            messages: c.messages.map((msg) =>
+              msg.id === opts.assistantMsgId ? { ...msg, sources } : msg
+            ),
+          }),
+          false
+        );
       },
     });
 
@@ -515,26 +527,29 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const completionTokens = completion.completionTokens ?? estimateTokens(accText);
     const cost = estimateMessageCostUsd(promptTokens, completionTokens, modelMeta);
 
-    opts.onUpdateConv((c) => ({
-      ...c,
-      updatedAt: new Date().toISOString(),
-      messages: c.messages.map((msg) =>
-        msg.id === opts.assistantMsgId
-          ? {
-              ...msg,
-              content: accText || msg.content,
-              reasoning: accReasoning || msg.reasoning,
-              sources: completion.sources.length > 0 ? completion.sources : msg.sources,
-              metrics: {
-                promptTokens,
-                completionTokens,
-                estimatedCostUsd: cost,
-                responseTimeMs: completion.responseTimeMs || Date.now() - startedAt,
-              },
-            }
-          : msg
-      ),
-    }));
+    opts.onUpdateConv(
+      (c) => ({
+        ...c,
+        updatedAt: new Date().toISOString(),
+        messages: c.messages.map((msg) =>
+          msg.id === opts.assistantMsgId
+            ? {
+                ...msg,
+                content: accText || msg.content,
+                reasoning: accReasoning || msg.reasoning,
+                sources: completion.sources.length > 0 ? completion.sources : msg.sources,
+                metrics: {
+                  promptTokens,
+                  completionTokens,
+                  estimatedCostUsd: cost,
+                  responseTimeMs: completion.responseTimeMs || Date.now() - startedAt,
+                },
+              }
+            : msg
+        ),
+      }),
+      true
+    );
   };
 
   const handleSend = async (overridePrompt?: string, replaceHistory?: ChatMessage[]) => {
@@ -759,7 +774,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         : [...baseMessages, userMsg, ...placeholderMessages],
     };
 
-    onUpdateConversation(workingConv);
+    onUpdateConversation(workingConv, { persist: true, skipBillingRefresh: true });
     if (!overridePrompt && !replaceHistory) {
       setInput('');
       setAttachments([]);
@@ -771,9 +786,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const applyUpdate = (updater: (c: Conversation) => Conversation) => {
+    const applyUpdate = (
+      updater: (c: Conversation) => Conversation,
+      persist = false
+    ) => {
       workingConv = updater(workingConv);
-      onUpdateConversation(workingConv);
+      onUpdateConversation(workingConv, { persist, skipBillingRefresh: true });
     };
 
     try {
@@ -837,14 +855,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
           if (parts.length > 0) meta = parts.join(' • ');
         }
         raiseChatError(title, errMsg, { providerMessage, meta });
-        applyUpdate((c) => ({
-          ...c,
-          messages: c.messages.filter(
-            (m) =>
-              (m.id !== primaryAssistantId && m.id !== secondaryAssistantId) ||
-              m.content.trim().length > 0
-          ),
-        }));
+        applyUpdate(
+          (c) => ({
+            ...c,
+            messages: c.messages.filter(
+              (m) =>
+                (m.id !== primaryAssistantId && m.id !== secondaryAssistantId) ||
+                m.content.trim().length > 0
+            ),
+          }),
+          true
+        );
+      } else {
+        applyUpdate(
+          (c) => ({
+            ...c,
+            updatedAt: new Date().toISOString(),
+            messages: c.messages.filter(
+              (m) =>
+                (m.id !== primaryAssistantId && m.id !== secondaryAssistantId) ||
+                m.content.trim().length > 0
+            ),
+          }),
+          true
+        );
       }
     } finally {
       setRetryingNotice(null);

@@ -393,7 +393,7 @@ export default function App() {
   }, []);
 
   const hydrateAuthenticatedWorkspace = useCallback(
-    async (user: UserPublic, latestEnvProviders?: ProviderSummary[]) => {
+    async (user: UserPublic) => {
       const [
         fetchedEnvRes,
         serverConvsRes,
@@ -409,16 +409,7 @@ export default function App() {
         localGuestPrompts,
         localUserSettings,
       ] = await Promise.all([
-        latestEnvProviders
-          ? Promise.resolve({
-              providers: latestEnvProviders,
-              centralAi,
-              catalogModels,
-              imageModels,
-              videoModels,
-              capabilities,
-            })
-          : refreshEnvModels(),
+        refreshEnvModels(),
         listServerConversations().catch(() => ({ conversations: [] as Conversation[] })),
         listServerProjects().catch(() => ({ projects: [] as Project[] })),
         listServerPrompts().catch(() => ({ prompts: [] as PromptTemplate[] })),
@@ -520,7 +511,7 @@ export default function App() {
 
       return mergedProv;
     },
-    [capabilities, catalogModels, centralAi, imageModels, refreshEnvModels, videoModels]
+    [refreshEnvModels]
   );
 
   const refreshBilling = useCallback(async (): Promise<BillingStatusResponse | null> => {
@@ -631,30 +622,37 @@ export default function App() {
   }, [projects, activeConversation.projectId, activeProjectId]);
 
   const handleUpdateConversation = useCallback(
-    (updated: Conversation) => {
+    (
+      updated: Conversation,
+      options?: { persist?: boolean; skipBillingRefresh?: boolean }
+    ) => {
+      const shouldPersist = options?.persist !== false;
+      const shouldCheckBilling = shouldPersist && options?.skipBillingRefresh !== true;
       let increasedAssistantTurn = false;
       setConversations((prev) => {
-        const prevTarget = prev.find((c) => c.id === updated.id);
-        const prevAssistantCount =
-          prevTarget?.messages.filter((m) => m.role === 'assistant' && m.content.trim()).length ?? 0;
-        const nextAssistantCount = updated.messages.filter(
-          (m) => m.role === 'assistant' && m.content.trim()
-        ).length;
-        if (nextAssistantCount > prevAssistantCount) {
-          increasedAssistantTurn = true;
+        if (shouldCheckBilling) {
+          const prevTarget = prev.find((c) => c.id === updated.id);
+          const prevAssistantCount =
+            prevTarget?.messages.filter((m) => m.role === 'assistant' && m.content.trim()).length ?? 0;
+          const nextAssistantCount = updated.messages.filter(
+            (m) => m.role === 'assistant' && m.content.trim()
+          ).length;
+          if (nextAssistantCount > prevAssistantCount) {
+            increasedAssistantTurn = true;
+          }
         }
-        const exists = Boolean(prevTarget);
+        const exists = prev.some((c) => c.id === updated.id);
         return exists
           ? prev.map((c) => (c.id === updated.id ? updated : c))
           : [updated, ...prev];
       });
-      if (updated.messages.length > 0) {
+      if (shouldPersist && updated.messages.length > 0) {
         saveLocalConversation(userId, updated).catch(() => undefined);
         if (currentUser) {
           saveServerConversation(updated).catch(() => undefined);
         }
       }
-      if (increasedAssistantTurn && currentUser) {
+      if (shouldCheckBilling && increasedAssistantTurn && currentUser) {
         fetchServerBillingStatus()
           .then((res) => setBilling(res.billing))
           .catch(() => undefined);

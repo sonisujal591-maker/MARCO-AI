@@ -610,6 +610,12 @@ function runAdditiveMigrations(db: Database.Database): void {
       ON payments(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_invoices_user
       ON invoices(user_id, issued_at);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires
+      ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created
+      ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_webhook_events_processed
+      ON webhook_events(processed_at);
   `);
 
   seedBillingDefaults(db);
@@ -799,6 +805,10 @@ export function getMarcoDb(): Database.Database {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+  db.pragma('synchronous = NORMAL');
+  db.pragma('cache_size = -16000');
+  db.pragma('temp_store = MEMORY');
   runAdditiveMigrations(db);
 
   dbInstance = db;
@@ -808,6 +818,11 @@ export function getMarcoDb(): Database.Database {
 
 export function closeMarcoDb(): void {
   if (dbInstance) {
+    try {
+      dbInstance.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Ignore checkpoint error on read-only/closing db
+    }
     try {
       dbInstance.close();
     } catch {

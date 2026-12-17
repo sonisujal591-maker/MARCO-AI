@@ -20,6 +20,8 @@ export function getClientIp(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
+
 export function createRateLimiter(options: RateLimitOptions) {
   const store = new Map<string, Bucket>();
 
@@ -38,6 +40,15 @@ export function createRateLimiter(options: RateLimitOptions) {
     const bucket = store.get(key);
 
     if (!bucket || bucket.resetAt <= now) {
+      if (!bucket && store.size >= MAX_RATE_LIMIT_BUCKETS) {
+        for (const [k, v] of store.entries()) {
+          if (v.resetAt <= now) store.delete(k);
+        }
+        if (store.size >= MAX_RATE_LIMIT_BUCKETS) {
+          const oldestKey = store.keys().next().value;
+          if (oldestKey !== undefined) store.delete(oldestKey);
+        }
+      }
       store.set(key, { count: 1, resetAt: now + options.windowMs });
       return next();
     }

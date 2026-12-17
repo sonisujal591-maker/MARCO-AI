@@ -1,12 +1,21 @@
 import crypto from 'node:crypto';
+import { logError } from './logger';
 
 const ALGORITHM = 'aes-256-gcm';
+let warnedMissingSecret = false;
 
 function getEncryptionKey(): Buffer {
-  const secret =
-    process.env.MARCO_ENC_KEY ||
-    process.env.SESSION_SECRET ||
-    'marco-default-master-encryption-key-32-bytes!!';
+  const envSecret = process.env.MARCO_ENC_KEY || process.env.SESSION_SECRET;
+  if (!envSecret && process.env.NODE_ENV === 'production' && !warnedMissingSecret) {
+    warnedMissingSecret = true;
+    logError('encryption_fallback_key_warning', {
+      statusCode: 500,
+      provider: 'security',
+      latencyMs: 0,
+      errorType: 'MARCO_ENC_KEY_UNSET',
+    });
+  }
+  const secret = envSecret || 'marco-default-master-encryption-key-32-bytes!!';
   return crypto.createHash('sha256').update(secret).digest();
 }
 

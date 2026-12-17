@@ -24,10 +24,10 @@ import {
   streamCentralAiChat,
 } from '../centralAiService';
 import {
+  type UserProviderCatalogSnapshot,
   getConnectedImageCatalog,
   getDbCredentialRow,
-  getDbEnvKeyStatuses,
-  getDbProviderSummaries,
+  loadUserProviderCatalogSnapshot,
   resolveDecryptedProviderKey,
 } from '../providerRegistry';
 import { getMarcoDb } from '../db';
@@ -46,12 +46,18 @@ export function getEnvApiKeyForIntegration(userId: string, id: IntegrationKeyId)
   return resolveDecryptedProviderKey(userId, id);
 }
 
-export function getStatelessWorkspaceConfig(userId?: string): GuestConfig {
+export function getStatelessWorkspaceConfig(
+  userId?: string,
+  precomputedCentralConfigured?: boolean
+): GuestConfig {
   const rawLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || process.env.GUEST_RATE_LIMIT || '30');
   const rateLimitPerHour = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 30;
-  const central = resolveCentralGateway(userId);
+  const centralConfigured =
+    precomputedCentralConfigured !== undefined
+      ? precomputedCentralConfigured
+      : resolveCentralGateway(userId).configured;
   return {
-    mode: central.configured ? 'admin' : 'byok',
+    mode: centralConfigured ? 'admin' : 'byok',
     rateLimitPerHour,
     allowImageGen: true,
     allowWebSearch: true,
@@ -126,19 +132,22 @@ export async function runStatelessModelDiscovery(
  * Resolves providers strictly from the user's encrypted SQLite credential registry.
  * Never falls back to environment variables or another user's keys.
  */
-export async function getEnvProvidersOverview(userId: string): Promise<{
+export async function getEnvProvidersOverview(
+  userId: string,
+  preloadedSnapshot?: UserProviderCatalogSnapshot
+): Promise<{
   providers: ProviderSummary[];
   envKeys: IntegrationKeyStatus[];
 }> {
-  const dbSummaries = getDbProviderSummaries(userId);
+  const snapshot = preloadedSnapshot ?? loadUserProviderCatalogSnapshot(userId);
 
   const providers = LLM_PROVIDER_ORDER.map((providerId): ProviderSummary => {
-    const dbSummary = dbSummaries.get(providerId);
+    const dbSummary = snapshot.dbSummaries.get(providerId);
     if (dbSummary) {
       return dbSummary;
     }
 
-    const dbCred = getDbCredentialRow(userId, providerId);
+    const dbCred = snapshot.credById.get(providerId);
     const adapter = PROVIDER_ADAPTERS[providerId];
     if (dbCred && dbCred.status !== 'connected') {
       return {
@@ -170,8 +179,7 @@ export async function getEnvProvidersOverview(userId: string): Promise<{
     };
   });
 
-  const envKeys: IntegrationKeyStatus[] = getDbEnvKeyStatuses(userId);
-  return { providers, envKeys };
+  return { providers, envKeys: snapshot.envKeys };
 }
 
 async function verifyOptionalIntegrationKey(id: IntegrationKeyId, apiKey: string): Promise<void> {

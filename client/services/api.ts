@@ -874,6 +874,20 @@ export function deleteVideoHistoryItem(id: string): Promise<{ ok: boolean }> {
   });
 }
 
+export function fetchAdminUsersList(): Promise<{ users: UserPublic[] }> {
+  return requestJson('/api/admin/users');
+}
+
+export function updateAdminUserStatus(
+  userId: string,
+  disabled: boolean
+): Promise<{ ok: boolean }> {
+  return requestJson(`/api/admin/users/${encodeURIComponent(userId)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ disabled }),
+  });
+}
+
 export async function fetchAdminCentralAiConfig(): Promise<CentralAiAdminConfig> {
   const res = await requestJson<{ config: CentralAiAdminConfig }>('/api/admin/ai-config');
   return res.config;

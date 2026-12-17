@@ -8,10 +8,14 @@ import { getClientIp } from './rateLimit';
 
 export const SESSION_COOKIE_NAME = 'marco_session';
 const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+const SESSION_TOUCH_INTERVAL_MS = 60 * 1000; // Update last_seen_at at most once per 60s
+const EXPIRED_SWEEP_INTERVAL_MS = 15 * 60 * 1000; // Sweep expired sessions at most once per 15m
 const LOCKOUT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
 const LOCKOUT_MAX_ATTEMPTS = 8;
 const BCRYPT_ROUNDS = 12;
+
+let lastExpiredSweepAt = 0;
 
 export interface AuthenticatedRequest extends Request {
   authUser?: UserPublic;
@@ -176,15 +180,22 @@ export function clearLoginLockout(scopeKey: string): void {
   db.prepare('DELETE FROM login_lockouts WHERE scope_key = ?').run(scopeKey);
 }
 
-export function dbRowToUserPublic(row: DbUserRow): UserPublic {
-  const db = getMarcoDb();
-  const sub = db
-    .prepare(
-      `SELECT plan, status, billing_cycle, current_period_start, current_period_end,
-              cancel_at_period_end, razorpay_subscription_id, manual_grant_reason
-       FROM subscriptions WHERE user_id = ?`
-    )
-    .get(row.id) as
+interface PreloadedSubscriptionRow {
+  sub_plan: PlanId | null;
+  sub_status: SubscriptionStatus | null;
+  sub_billing_cycle: 'monthly' | 'yearly' | null;
+  sub_current_period_start: string | null;
+  sub_current_period_end: string | null;
+  sub_cancel_at_period_end: number | null;
+  sub_razorpay_subscription_id: string | null;
+  sub_manual_grant_reason: string | null;
+}
+
+export function dbRowToUserPublic(
+  row: DbUserRow & Partial<PreloadedSubscriptionRow>,
+  hasPreloadedSub = false
+): UserPublic {
+  let sub:
     | {
         plan: PlanId;
         status: SubscriptionStatus;
@@ -196,6 +207,30 @@ export function dbRowToUserPublic(row: DbUserRow): UserPublic {
         manual_grant_reason: string | null;
       }
     | undefined;
+
+  if (hasPreloadedSub) {
+    if (row.sub_plan) {
+      sub = {
+        plan: row.sub_plan,
+        status: row.sub_status || 'free',
+        billing_cycle: row.sub_billing_cycle || 'monthly',
+        current_period_start: row.sub_current_period_start || null,
+        current_period_end: row.sub_current_period_end ?? null,
+        cancel_at_period_end: row.sub_cancel_at_period_end ?? 0,
+        razorpay_subscription_id: row.sub_razorpay_subscription_id || null,
+        manual_grant_reason: row.sub_manual_grant_reason ?? null,
+      };
+    }
+  } else {
+    const db = getMarcoDb();
+    sub = db
+      .prepare(
+        `SELECT plan, status, billing_cycle, current_period_start, current_period_end,
+                cancel_at_period_end, razorpay_subscription_id, manual_grant_reason
+         FROM subscriptions WHERE user_id = ?`
+      )
+      .get(row.id) as typeof sub;
+  }
 
   return {
     id: row.id,
@@ -471,14 +506,40 @@ export function resolveAuthenticatedSession(req: Request): {
   const tokenHash = hashSessionToken(raw);
   const now = Date.now();
 
+  if (now - lastExpiredSweepAt > EXPIRED_SWEEP_INTERVAL_MS) {
+    lastExpiredSweepAt = now;
+    try {
+      db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now);
+    } catch {
+      // Ignore transient sweep errors
+    }
+  }
+
   const row = db
     .prepare(
-      `SELECT s.id as session_id, s.expires_at, u.*
+      `SELECT s.id as session_id, s.expires_at, s.last_seen_at as session_last_seen_at,
+              u.*,
+              sub.plan as sub_plan,
+              sub.status as sub_status,
+              sub.billing_cycle as sub_billing_cycle,
+              sub.current_period_start as sub_current_period_start,
+              sub.current_period_end as sub_current_period_end,
+              sub.cancel_at_period_end as sub_cancel_at_period_end,
+              sub.razorpay_subscription_id as sub_razorpay_subscription_id,
+              sub.manual_grant_reason as sub_manual_grant_reason
        FROM sessions s
        JOIN users u ON u.id = s.user_id
+       LEFT JOIN subscriptions sub ON sub.user_id = u.id
        WHERE s.token_hash = ?`
     )
-    .get(tokenHash) as ({ session_id: string; expires_at: number } & DbUserRow) | undefined;
+    .get(tokenHash) as
+    | ({
+        session_id: string;
+        expires_at: number;
+        session_last_seen_at: string | null;
+      } & DbUserRow &
+        PreloadedSubscriptionRow)
+    | undefined;
 
   if (!row) return null;
   if (now > row.expires_at || row.disabled) {
@@ -486,13 +547,16 @@ export function resolveAuthenticatedSession(req: Request): {
     return null;
   }
 
-  db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(
-    new Date(now).toISOString(),
-    row.session_id
-  );
+  const lastSeenMs = row.session_last_seen_at ? Date.parse(row.session_last_seen_at) : 0;
+  if (!Number.isFinite(lastSeenMs) || now - lastSeenMs >= SESSION_TOUCH_INTERVAL_MS) {
+    db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(
+      new Date(now).toISOString(),
+      row.session_id
+    );
+  }
 
   return {
-    user: dbRowToUserPublic(row),
+    user: dbRowToUserPublic(row, true),
     sessionId: row.session_id,
     expiresAt: new Date(row.expires_at).toISOString(),
   };
